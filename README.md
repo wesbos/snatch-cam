@@ -1,3 +1,5 @@
+<img src="assets/AppIcon.png" width="128" alt="Snatch Cam icon">
+
 # Snatch Cam
 
 A multi-source video recorder for macOS, for people who make videos and can't afford to lose a take.
