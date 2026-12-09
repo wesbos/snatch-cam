@@ -55,6 +55,8 @@ final class AppModel {
 
     private let ci = CIContext(options: [.cacheIntermediates: false])
     private var ticker: Timer?
+    /// Free space on the volume that takes are written to (refreshed every 3 s).
+    var diskFree: Int64?
     private var tick = 0
 
     init() throws {
@@ -87,6 +89,10 @@ final class AppModel {
     /// Recover crashed takes, then start monitoring so previews and meters are live.
     func launch() async {
         await PowerAssertion.wakeDisplays(expecting: 1, timeout: 3)
+        // Nothing is transcribing yet in this process: anything marked as running was cut off when the app quit.
+        try? library.markInterruptedPipelines()
+        // Keys saved by an earlier build trust only that program: re-save them so the app and CLI share them (once).
+        if !snapshotting { Credentials.shareExistingKeys() }
         let recovered = await controller.recoverAll()
         if !recovered.isEmpty { message = "Recovered \(recovered.count) interrupted take\(recovered.count == 1 ? "" : "s")" }
         reload()
@@ -291,6 +297,10 @@ final class AppModel {
                 for v in h.video { fps[v.name] = fps[v.name].map { $0 * 0.5 + v.writtenFPS * 0.5 } ?? v.writtenFPS }
             }
             if !recording { fps = [:] }
+            if !recording && anyTranscribing { refreshTakes() }
+            if tick % 36 == 0 || diskFree == nil {
+                diskFree = HealthMonitor.diskFree(project.map { URL(fileURLWithPath: $0.folder) } ?? library.root)
+            }
             if tick % 36 == 0 {
                 let now = SourceCatalog.all()
                 let changed = now.map(\.id) != catalog.map(\.id)
@@ -330,6 +340,40 @@ final class AppModel {
 
     func rate(_ t: TakeRecord, _ r: TakeRating?) {
         _ = try? library.rate(take: t, t.rating == r ? nil : r)
+        takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
+    }
+
+    // MARK: Transcription
+
+    /// Takes in this project with no transcript: never run, failed, or interrupted.
+    var untranscribed: [TakeRecord] {
+        takes.filter { t in
+            guard let p = t.pipeline else { return true }
+            return p == PipelineStatus.interrupted || p.hasPrefix(PipelineStatus.failedPrefix)
+        }
+    }
+
+    var anyTranscribing: Bool { takes.contains { PipelineStatus.running.contains($0.pipeline ?? "") } }
+
+    /// Queues takes (one at a time, in order) with the provider from Settings, or `provider`.
+    func transcribe(_ ts: [TakeRecord], provider: String? = nil) {
+        for t in ts where !PipelineStatus.running.contains(t.pipeline ?? "") {
+            controller.processInBackground(folder: t.folder, provider: provider)
+        }
+        refreshTakes()
+    }
+
+    /// Every take, in every project, whose transcript wasn't made by `provider` (for "re-transcribe with the new key").
+    func takesNotTranscribed(by provider: String) -> [TakeRecord] {
+        ((try? library.projects()) ?? []).flatMap { p -> [TakeRecord] in
+            let by = (try? library.transcriptProviders(project: p.id)) ?? [:]
+            return ((try? library.takes(project: p.id)) ?? []).filter {
+                by[$0.id] != provider && !PipelineStatus.running.contains($0.pipeline ?? "") && $0.pipeline != PipelineStatus.noSpeech
+            }
+        }
+    }
+
+    func refreshTakes() {
         takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
     }
 

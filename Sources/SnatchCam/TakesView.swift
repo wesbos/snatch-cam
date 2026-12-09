@@ -84,6 +84,17 @@ struct TakesView: View {
             }
             .padding(2).background(RoundedRectangle(cornerRadius: 7).fill(Theme.bg)).padding(10)
 
+            let missing = model.untranscribed
+            if !missing.isEmpty {
+                Button { model.transcribe(missing) } label: {
+                    Label("Transcribe \(missing.count) take\(missing.count == 1 ? "" : "s") without a transcript", systemImage: "text.bubble")
+                        .font(Theme.ui(11)).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain).foregroundStyle(Theme.blue)
+                .padding(.horizontal, 14).padding(.bottom, 8)
+                .help("Queues them one at a time with the provider chosen in Settings (⌘,)")
+            }
+
             MaybeScroll {
                 VStack(spacing: 2) {
                     ForEach(filtered, id: \.id) { t in
@@ -139,8 +150,11 @@ struct TakeRow: View {
                     Text(model.duration(take.durationSeconds ?? 0)).font(Theme.mono(11)).foregroundStyle(Theme.muted)
                     if take.problems > 0 { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(Theme.amber) }
                     if take.status == "recovered" { Image(systemName: "bandage").font(.system(size: 10)).foregroundStyle(Theme.amber).help("Recovered after a crash") }
-                    if take.pipeline == "transcribing" || take.pipeline == "summarizing" {
-                        ProgressView().controlSize(.mini).help("Transcribing")
+                    if PipelineStatus.running.contains(take.pipeline ?? "") {
+                        ProgressView().controlSize(.mini).help(PipelineLabel.text(take.pipeline))
+                    } else if let p = take.pipeline, p == PipelineStatus.interrupted || p.hasPrefix(PipelineStatus.failedPrefix) {
+                        Image(systemName: "text.bubble.badge.exclamationmark").font(.system(size: 10)).foregroundStyle(Theme.amber)
+                            .help(PipelineLabel.text(p))
                     }
                 }
             }
@@ -151,6 +165,26 @@ struct TakeRow: View {
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Theme.hover : .clear))
         .contentShape(Rectangle())
+        .contextMenu {
+            Button(take.pipeline == nil ? "Transcribe" : "Re-transcribe") { model.transcribe([take]) }
+                .disabled(PipelineStatus.running.contains(take.pipeline ?? ""))
+        }
+    }
+}
+
+/// Human text for TakeRecord.pipeline.
+enum PipelineLabel {
+    static func text(_ p: String?) -> String {
+        switch p {
+        case nil: "Not transcribed"
+        case PipelineStatus.queued?: "Queued for transcription"
+        case PipelineStatus.transcribing?: "Transcribing…"
+        case PipelineStatus.summarizing?: "Summarizing…"
+        case PipelineStatus.done?: "Transcribed"
+        case PipelineStatus.noSpeech?: "No speech detected"
+        case PipelineStatus.interrupted?: "Transcription was interrupted (the app quit)"
+        case let p?: p.hasPrefix(PipelineStatus.failedPrefix) ? "Transcription failed: " + p.dropFirst(PipelineStatus.failedPrefix.count) : p
+        }
     }
 }
 
@@ -206,6 +240,13 @@ struct TakeDetail: View {
             side
         }
         .onAppear(perform: loadAll)
+        .onChange(of: take.pipeline) { old, new in
+            // Finished (or failed) while open: pick up the new transcript and summary.
+            if PipelineStatus.running.contains(old ?? ""), !PipelineStatus.running.contains(new ?? "") {
+                transcript = try? Transcript.load(folder)
+                summary = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8)
+            }
+        }
         .onDisappear { player.pause() }
     }
 
@@ -216,9 +257,8 @@ struct TakeDetail: View {
             VStack(alignment: .leading, spacing: 14) {
                 if let summary {
                     Text(.init(summary)).font(Theme.ui(12)).textSelection(.enabled)
-                } else {
-                    Text(take.pipeline.map { $0.hasPrefix("failed") ? $0 : "Transcribing…" } ?? "No transcript").font(Theme.ui(12)).foregroundStyle(Theme.muted)
                 }
+                transcriptStatus
                 if let problems = manifest?.report?.problems, !problems.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(problems, id: \.self) { p in
@@ -236,6 +276,40 @@ struct TakeDetail: View {
         .frame(width: 340)
         .background(Theme.panel)
         .overlay(alignment: .leading) { Theme.line.frame(width: 1) }
+    }
+
+    var running: Bool { PipelineStatus.running.contains(take.pipeline ?? "") }
+
+    /// What happened with this take's transcript and summary, and a way to (re)run it.
+    @ViewBuilder var transcriptStatus: some View {
+        let p = take.pipeline
+        let failed = p == PipelineStatus.interrupted || (p?.hasPrefix(PipelineStatus.failedPrefix) ?? false)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                if running { ProgressView().controlSize(.mini) }
+                Text(statusLine).font(Theme.ui(11)).foregroundStyle(failed ? Theme.amber : Theme.muted)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            if !running {
+                Button { model.transcribe([take]) } label: {
+                    Label(failed ? "Retry" : p == nil ? "Transcribe" : "Re-transcribe", systemImage: "text.bubble")
+                }
+                .controlSize(.small)
+                .help("Runs transcription and the summary again with the provider chosen in Settings (⌘,)")
+            }
+        }
+    }
+
+    var statusLine: String {
+        switch take.pipeline {
+        case PipelineStatus.done?:
+            let by = transcript.map { "Transcribed by \(Providers.info($0.provider)?.name ?? $0.provider)" } ?? "Transcribed"
+            return summary == nil ? by + ". No summary: no summary provider was available, or the take was too short." : by + "."
+        case PipelineStatus.noSpeech?:
+            return "No speech detected" + (transcript.map { " (\(Providers.info($0.provider)?.name ?? $0.provider))" } ?? "") + "."
+        default:
+            return PipelineLabel.text(take.pipeline)
+        }
     }
 
     func loadAll() {

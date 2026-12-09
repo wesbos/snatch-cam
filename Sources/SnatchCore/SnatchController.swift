@@ -19,10 +19,18 @@ public final class SnatchController: @unchecked Sendable {
     }
 
     /// Transcribes and summarises a finished take in the background (status in TakeRecord.pipeline).
-    public func processInBackground(folder: String) {
+    /// Takes are processed one at a time, in order: a batch re-transcription doesn't upload ten files at once.
+    public func processInBackground(folder: String, provider: String? = nil) {
         guard let t = try? library.take(folder: folder) else { return }
-        let task = Task.detached { [pipeline] in _ = try? await pipeline.process(t) }
-        lock.withLock { postTasks.append(task) }
+        try? library.setPipeline(PipelineStatus.queued, take: t.id)
+        lock.withLock {
+            let previous = postTasks.last
+            let task = Task.detached { [pipeline] in
+                await previous?.value
+                _ = try? await pipeline.process(t, provider: provider)
+            }
+            postTasks.append(task)
+        }
     }
 
     /// Waits for background post-take work (e.g. before the process exits).

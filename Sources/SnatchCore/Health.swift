@@ -33,7 +33,7 @@ public struct TakeHealth: Codable, Sendable {
 }
 
 /// Turns cumulative engine counters into per-interval rates and warnings.
-final class HealthMonitor {
+public final class HealthMonitor {
     private var last: [String: Int] = [:]
     private var lastTime: Double?
     /// Counts consecutive intervals a condition held, so one-off blips don't warn.
@@ -63,7 +63,7 @@ final class HealthMonitor {
         return files.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
     }
 
-    static func diskFree(_ url: URL) -> Int64? {
+    public static func diskFree(_ url: URL) -> Int64? {
         let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         return v?.volumeAvailableCapacityForImportantUsage ?? v?.volumeAvailableCapacity.map(Int64.init)
     }

@@ -31,44 +31,6 @@ public protocol Summarizer: Sendable {
     func summarize(_ transcript: Transcript, context: String) async throws -> String
 }
 
-// MARK: - Credentials
-
-/// The xAI key: XAI_API_KEY in the environment, else the login Keychain (set in Settings ⌘, or with `snatch config xai-key`).
-public enum Credentials {
-    static let service = "Snatch Cam xAI API key"
-
-    public static var xaiKey: String? {
-        if let k = ProcessInfo.processInfo.environment["XAI_API_KEY"], !k.isEmpty { return k }
-        if let k = read(service) { return k }
-        // Saved before the rename ("Recorder"): move it to the new item.
-        if let k = read(legacyService) {
-            try? setXAIKey(k)
-            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: legacyService] as CFDictionary)
-            return k
-        }
-        return nil
-    }
-    static let legacyService = "Recorder xAI API key"
-
-    static func read(_ service: String) -> String? {
-        var out: CFTypeRef?
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        return String(data: d, encoding: .utf8)
-    }
-
-    public static func setXAIKey(_ key: String?) throws {
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
-        SecItemDelete(base as CFDictionary)
-        guard let key, !key.isEmpty else { return }
-        var add = base
-        add[kSecValueData as String] = Data(key.utf8)
-        let st = SecItemAdd(add as CFDictionary, nil)
-        guard st == errSecSuccess else { throw SnatchError.permission("keychain \(st)") }
-    }
-}
-
 // MARK: - xAI
 
 /// xAI speech-to-text: POST https://api.x.ai/v1/stt (multipart; `file` must be the last field; ≤ 500 MB).
@@ -84,7 +46,7 @@ public struct XAITranscriber: TranscriptionProvider {
         defer { try? FileManager.default.removeItem(at: flac) }
         try AudioPrep.speechFLAC(from: audio, to: flac)
 
-        let boundary = "recorder-\(UUID().uuidString)"
+        let boundary = "snatch-\(UUID().uuidString)"
         var body = Data()
         func field(_ name: String, _ value: String) {
             body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
@@ -114,36 +76,6 @@ public struct XAITranscriber: TranscriptionProvider {
         let r = try JSONDecoder().decode(R.self, from: data)
         return Transcript(provider: name, language: r.language, durationSeconds: r.duration, source: audio.lastPathComponent, text: r.text,
                           words: (r.words ?? []).map { .init(text: $0.text, start: $0.start, end: $0.end, speaker: $0.speaker) })
-    }
-}
-
-/// Grok chat completions for the take summary.
-public struct XAISummarizer: Summarizer {
-    public let name = "xai"
-    let key: String
-    let model: String
-    public init(key: String, model: String = ProcessInfo.processInfo.environment["SNATCH_XAI_MODEL"] ?? "grok-4") {
-        self.key = key; self.model = model
-    }
-
-    public func summarize(_ transcript: Transcript, context: String) async throws -> String {
-        var req = URLRequest(url: URL(string: "https://api.x.ai/v1/chat/completions")!)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 180
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = ["model": model, "messages": [
-            ["role": "system", "content": SummaryPrompt.instructions],
-            ["role": "user", "content": SummaryPrompt.prompt(transcript, context: context)],
-        ]]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200,
-              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let msg = ((obj["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any])?["content"] as? String else {
-            throw SnatchError.writer("xAI chat HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0): \(String(decoding: data.prefix(500), as: UTF8.self))")
-        }
-        return msg
     }
 }
 
@@ -247,6 +179,32 @@ enum SummaryPrompt {
 // MARK: - Audio prep
 
 enum AudioPrep {
+    /// The audio as consecutive 16 kHz mono FLAC files of at most `seconds` each, with each chunk's start offset.
+    static func speechFLACChunks(from src: URL, seconds: Double, in dir: URL) throws -> [(url: URL, offset: Double, duration: Double)] {
+        let whole = dir.appendingPathComponent("all.flac")
+        try speechFLAC(from: src, to: whole)
+        let input = try AVAudioFile(forReading: whole)
+        let rate = input.processingFormat.sampleRate
+        let perChunk = AVAudioFrameCount(seconds * rate)
+        if input.length <= AVAudioFramePosition(perChunk) { return [(whole, 0, Double(input.length) / rate)] }
+        var out: [(URL, Double, Double)] = []
+        let buf = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: perChunk)!
+        var i = 0
+        while input.framePosition < input.length {
+            let offset = Double(input.framePosition) / rate
+            try input.read(into: buf, frameCount: perChunk)
+            if buf.frameLength == 0 { break }
+            let url = dir.appendingPathComponent("chunk-\(i).flac")
+            let file = try AVAudioFile(forWriting: url, settings: [
+                AVFormatIDKey: kAudioFormatFLAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
+            ], commonFormat: .pcmFormatFloat32, interleaved: false)
+            try file.write(from: buf)
+            out.append((url, offset, Double(buf.frameLength) / rate))
+            i += 1
+        }
+        return out
+    }
+
     /// Any audio file → 16 kHz mono FLAC (speech bandwidth, lossless).
     static func speechFLAC(from src: URL, to dst: URL) throws {
         let input = try AVAudioFile(forReading: src)

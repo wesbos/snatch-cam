@@ -1,5 +1,18 @@
 import Foundation
 
+/// Values of TakeRecord.pipeline. Anything starting with "failed: " carries the error.
+public enum PipelineStatus {
+    public static let queued = "queued"
+    public static let transcribing = "transcribing"
+    public static let summarizing = "summarizing"
+    public static let done = "done"
+    public static let noSpeech = "no speech"
+    /// Was running when the app or process quit.
+    public static let interrupted = "interrupted"
+    public static let failedPrefix = "failed: "
+    public static let running: Set<String> = [queued, transcribing, summarizing]
+}
+
 /// After a take: transcribe the mic (word level), write transcript.json/.srt/.txt, summarise to summary.md, index for search.
 /// xAI is used when a key is configured (PLAN decision); otherwise Apple's on-device models, so it always works offline.
 public final class PostTakePipeline: @unchecked Sendable {
@@ -9,22 +22,15 @@ public final class PostTakePipeline: @unchecked Sendable {
 
     public init(library: Library) { self.library = library }
 
-    public static func transcriber(_ preference: String? = nil) throws -> any TranscriptionProvider {
-        switch preference ?? (Credentials.xaiKey != nil ? "xai" : "apple") {
-        case "xai":
-            guard let key = Credentials.xaiKey else { throw SnatchError.permission("no xAI key: add one in Snatch Cam › Settings (⌘,), run `snatch config xai-key KEY`, or set XAI_API_KEY") }
-            return XAITranscriber(key: key)
-        case "apple": return AppleTranscriber()
-        case let other: throw SnatchError.capture("unknown transcription provider \(other) (xai, apple)")
-        }
+    /// The provider for a take: `preference` (an id) or the configured one from Settings.
+    public static func transcriber(_ preference: String? = nil, library: Library? = nil) throws -> any TranscriptionProvider {
+        let settings = library?.transcriptionSettings ?? TranscriptionSettings()
+        return try ProviderFactory.transcriber(preference ?? settings.effectiveTranscription, settings: settings)
     }
 
-    public static func summarizer(_ preference: String? = nil) -> (any Summarizer)? {
-        switch preference ?? (Credentials.xaiKey != nil ? "xai" : "apple") {
-        case "xai": return Credentials.xaiKey.map { XAISummarizer(key: $0) }
-        case "apple": return AppleSummarizer.isAvailable ? AppleSummarizer() : nil
-        default: return nil
-        }
+    public static func summarizer(_ preference: String? = nil, library: Library? = nil) -> (any Summarizer)? {
+        let settings = library?.transcriptionSettings ?? TranscriptionSettings()
+        return ProviderFactory.summarizer(preference ?? settings.effectiveSummary, settings: settings)
     }
 
     /// The audio to transcribe: the mic WAV, else any WAV in the take.
@@ -49,17 +55,17 @@ public final class PostTakePipeline: @unchecked Sendable {
     public func process(_ take: TakeRecord, provider: String? = nil, summary summaryPref: String? = nil) async throws -> Output {
         let folder = URL(fileURLWithPath: take.folder)
         do {
-            try library.setPipeline("transcribing", take: take.id)
+            try library.setPipeline(PipelineStatus.transcribing, take: take.id)
             let audio = try Self.speechAudio(in: folder)
-            let transcript = try await Self.transcriber(provider).transcribe(audio, language: language)
+            let transcript = try await Self.transcriber(provider, library: library).transcribe(audio, language: language)
             try transcript.write(to: folder)
             var out = Output(take: take.number, provider: transcript.provider, words: transcript.words.count)
 
             var summary: String?
             // A near-silent take (room tone, a stray "you") has nothing to summarise.
             if transcript.words.count >= 5 || (transcript.words.isEmpty && transcript.text.split(separator: " ").count >= 5),
-               let s = Self.summarizer(summaryPref) {
-                try library.setPipeline("summarizing", take: take.id)
+               let s = Self.summarizer(summaryPref, library: library) {
+                try library.setPipeline(PipelineStatus.summarizing, take: take.id)
                 let project = (try? library.project(id: take.projectID))?.name ?? ""
                 let context = String(format: "Project: %@. Take %03d, %.0f seconds.", project, take.number, take.durationSeconds ?? 0)
                 do {
@@ -68,8 +74,11 @@ public final class PostTakePipeline: @unchecked Sendable {
                     out.summaryProvider = s.name
                 } catch { out.summaryError = "\(error)" }
             }
+            // A summary left from an earlier run describes the old transcript.
+            if summary == nil { try? FileManager.default.removeItem(at: folder.appendingPathComponent("summary.md")) }
             try library.saveTranscript(transcript, summary: summary, take: take.id)
-            try library.setPipeline("done", take: take.id)
+            let silent = transcript.words.isEmpty && transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            try library.setPipeline(silent ? PipelineStatus.noSpeech : PipelineStatus.done, take: take.id)
             return out
         } catch {
             try? library.setPipeline("failed: \(error)", take: take.id)

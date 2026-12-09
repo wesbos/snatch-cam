@@ -25,7 +25,7 @@ open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + 
 **Main window:**
 - Sources are listed on the left. Click the circle to arm one. Hover an armed source and click **⋯** for its settings: name, codec, bitrate, fps, size, bit depth.
 - Previews are live before you record. Record reuses the open devices, so a take starts in under a second. The camera tile has grid overlays (thirds, centre, safe).
-- The footer has the meters, Record, a timer, disk time left, and health.
+- The footer has labelled meters, Record, a timer, the size of 10 minutes with the current outputs (hover for each file, and time left on the disk), and health. While recording it shows the disk time left at the real data rate.
 
 **Shortcuts:**
 
@@ -108,9 +108,42 @@ Defaults:
 ## Transcripts and summaries
 
 After each take (`--no-post` to skip), the mic is transcribed with word-level timings, and a summary is written to `summary.md`, including restarts and false starts.
-- With an xAI key (Settings ⌘, in the app, `snatch config xai-key KEY`, or `XAI_API_KEY`), both use xAI. Transcription goes to `POST /v1/stt`. The summary model is set with `SNATCH_XAI_MODEL` (default `grok-4`).
-- Without a key, both run on-device with Apple's SpeechAnalyzer and Foundation Models.
-- To re-run a take, or switch provider: `snatch transcribe N --provider xai|apple`.
+
+Choose the services in **Settings (⌘,)**, with `snatch config`, or over MCP (`update_transcription_settings`):
+
+| Provider | Transcription | Summaries | Notes |
+|---|---|---|---|
+| Apple (on-device) | ✓ | ✓ (Apple Intelligence) | No key, nothing leaves the Mac |
+| xAI (Grok) | ✓ | ✓ | |
+| OpenAI | ✓ `whisper-1` | ✓ | 10-minute chunks (25 MB limit) |
+| Groq | ✓ `whisper-large-v3-turbo` | ✓ | |
+| Deepgram | ✓ `nova-3` | | |
+| AssemblyAI | ✓ `universal` | | |
+| ElevenLabs Scribe | ✓ | | |
+| Google Cloud Speech | ✓ `latest_long` | | API key with Speech-to-Text enabled; 4-minute chunks |
+| Anthropic (Claude) | | ✓ | |
+| Custom | ✓ | ✓ | Any OpenAI-compatible base URL (self-hosted Whisper, proxies) |
+
+- **Automatic** (the default) uses the first provider with a key, else Apple on-device.
+- Keys live in the login Keychain, one item per provider, readable by the app and the CLI. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
+- Every model can be overridden per provider.
+
+```sh
+snatch config                                   # what's chosen, which keys are set
+snatch config key deepgram KEY                  # or --clear
+snatch config transcription deepgram            # or auto
+snatch config summary anthropic
+snatch config model openai gpt-4o-transcribe    # --summary for the summary model
+snatch config custom-url http://localhost:8000/v1
+snatch transcribe 7                             # re-run one take (--provider ID)
+snatch transcribe --missing                     # every take without a transcript (--all for every take)
+```
+
+In the app:
+- Takes shows each take's transcription status: queued, transcribing, done (by which provider), no speech, failed, or interrupted.
+- **Transcribe / Re-transcribe** is in the side panel and the right-click menu. Takes without a transcript can be queued in one click.
+- After adding a key, Settings offers to re-transcribe past takes with it.
+- Takes run one at a time. Takes cut off by quitting are marked *interrupted*, with Retry.
 
 ## MCP (Claude Code and other agents)
 

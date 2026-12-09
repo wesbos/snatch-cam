@@ -1,0 +1,666 @@
+import Foundation
+import Security
+
+// MARK: - Registry
+
+/// A hosted (or on-device) service that transcribes takes and/or writes their summaries.
+public struct ProviderInfo: Sendable, Identifiable, Hashable {
+    public enum Capability: String, Sendable { case transcription, summary }
+    public var id: String
+    public var name: String
+    public var capabilities: Set<Capability>
+    /// Default models, overridable per provider in Settings (`<id>.model` / `<id>.summary_model`).
+    public var transcriptionModel: String?
+    public var summaryModel: String?
+    /// Environment variable that overrides the stored key.
+    public var envKey: String?
+    public var keyURL: String?
+    /// The custom provider needs a base URL; Apple needs nothing.
+    public var needsKey = true
+    public var needsBaseURL = false
+    /// False when the provider returns no word timings (click-to-seek and subtitles then use segment timings).
+    public var wordTimestamps = true
+    public var note: String?
+}
+
+public enum Providers {
+    public static let apple = ProviderInfo(
+        id: "apple", name: "Apple (on-device)", capabilities: [.transcription, .summary], needsKey: false,
+        note: "Private and free. Summaries need Apple Intelligence.")
+    public static let xai = ProviderInfo(
+        id: "xai", name: "xAI (Grok)", capabilities: [.transcription, .summary], summaryModel: "grok-4",
+        envKey: "XAI_API_KEY", keyURL: "https://console.x.ai")
+    public static let openai = ProviderInfo(
+        id: "openai", name: "OpenAI", capabilities: [.transcription, .summary], transcriptionModel: "whisper-1", summaryModel: "gpt-5-mini",
+        envKey: "OPENAI_API_KEY", keyURL: "https://platform.openai.com/api-keys",
+        note: "whisper-1 gives word timings; gpt-4o-transcribe models give text and segments only.")
+    public static let groq = ProviderInfo(
+        id: "groq", name: "Groq", capabilities: [.transcription, .summary], transcriptionModel: "whisper-large-v3-turbo",
+        summaryModel: "llama-3.3-70b-versatile", envKey: "GROQ_API_KEY", keyURL: "https://console.groq.com/keys")
+    public static let deepgram = ProviderInfo(
+        id: "deepgram", name: "Deepgram", capabilities: [.transcription], transcriptionModel: "nova-3",
+        envKey: "DEEPGRAM_API_KEY", keyURL: "https://console.deepgram.com")
+    public static let assemblyai = ProviderInfo(
+        id: "assemblyai", name: "AssemblyAI", capabilities: [.transcription], transcriptionModel: "universal",
+        envKey: "ASSEMBLYAI_API_KEY", keyURL: "https://www.assemblyai.com/app/api-keys")
+    public static let elevenlabs = ProviderInfo(
+        id: "elevenlabs", name: "ElevenLabs Scribe", capabilities: [.transcription], transcriptionModel: "scribe_v1",
+        envKey: "ELEVENLABS_API_KEY", keyURL: "https://elevenlabs.io/app/settings/api-keys")
+    public static let google = ProviderInfo(
+        id: "google", name: "Google Cloud Speech", capabilities: [.transcription], transcriptionModel: "latest_long",
+        envKey: "GOOGLE_API_KEY", keyURL: "https://console.cloud.google.com/apis/credentials",
+        note: "An API key with the Cloud Speech-to-Text API enabled on its project.")
+    public static let anthropic = ProviderInfo(
+        id: "anthropic", name: "Anthropic (Claude)", capabilities: [.summary], summaryModel: "claude-opus-5-5",
+        envKey: "ANTHROPIC_API_KEY", keyURL: "https://platform.claude.com/settings/keys")
+    public static let custom = ProviderInfo(
+        id: "custom", name: "Custom (OpenAI-compatible)", capabilities: [.transcription, .summary],
+        transcriptionModel: "whisper-1", summaryModel: nil, envKey: "SNATCH_CUSTOM_API_KEY", needsBaseURL: true,
+        note: "Any server with /audio/transcriptions and /chat/completions: a local or self-hosted Whisper, a proxy, another vendor.")
+
+    public static let all = [apple, xai, openai, groq, deepgram, assemblyai, elevenlabs, google, anthropic, custom]
+    public static func info(_ id: String) -> ProviderInfo? { all.first { $0.id == id } }
+    public static var transcription: [ProviderInfo] { all.filter { $0.capabilities.contains(.transcription) } }
+    public static var summary: [ProviderInfo] { all.filter { $0.capabilities.contains(.summary) } }
+}
+
+// MARK: - Credentials
+
+/// API keys: the provider's environment variable, else the login Keychain (one item per provider).
+///
+/// macOS asks "allow access to this item?" whenever a program not on the item's access list reads its secret.
+/// So: checking whether a key exists reads only attributes (never prompts); a secret is read at most once per run
+/// and kept in memory; and keys are saved with both the app and the `snatch` CLI on the access list.
+public enum Credentials {
+    static let legacyService = "Recorder xAI API key"
+    nonisolated(unsafe) private static var cache: [String: String?] = [:]
+    private static let lock = NSLock()
+
+    static func service(_ provider: String) -> String {
+        provider == "xai" ? "Snatch Cam xAI API key" : "Snatch Cam API key: \(provider)"
+    }
+
+    /// The key, reading the Keychain secret only the first time in this process.
+    public static func key(_ provider: String) -> String? {
+        if let env = Providers.info(provider)?.envKey, let k = ProcessInfo.processInfo.environment[env], !k.isEmpty { return k }
+        if let cached = lock.withLock({ cache[provider] }) { return cached }
+        var k = readSecret(service(provider))
+        // Saved before the rename ("Recorder"): move it to the new item.
+        if k == nil, provider == "xai", exists(legacyService), let old = readSecret(legacyService) {
+            try? setKey(old, for: "xai")
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: legacyService] as CFDictionary)
+            k = old
+        }
+        lock.withLock { cache[provider] = .some(k) }
+        return k
+    }
+
+    /// Whether a key is set, without reading the secret (no Keychain prompt).
+    public static func hasKey(_ provider: String) -> Bool {
+        if keyFromEnvironment(provider) { return true }
+        if let cached = lock.withLock({ cache[provider] }) { return cached != nil }
+        return exists(service(provider)) || (provider == "xai" && exists(legacyService))
+    }
+
+    public static func keyFromEnvironment(_ provider: String) -> Bool {
+        guard let env = Providers.info(provider)?.envKey else { return false }
+        return !(ProcessInfo.processInfo.environment[env] ?? "").isEmpty
+    }
+
+    public static func setKey(_ key: String?, for provider: String) throws {
+        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service(provider)]
+        SecItemDelete(base as CFDictionary)
+        lock.withLock { cache[provider] = .some(key.flatMap { $0.isEmpty ? nil : $0 }) }
+        guard let key, !key.isEmpty else { return }
+        var add = base
+        add[kSecValueData as String] = Data(key.utf8)
+        add[kSecAttrLabel as String] = service(provider)
+        if let access = sharedAccess(provider) { add[kSecAttrAccess as String] = access }
+        let st = SecItemAdd(add as CFDictionary, nil)
+        guard st == errSecSuccess else { throw SnatchError.permission("keychain \(st)") }
+    }
+
+    /// An access list naming this program and its sibling (the app and the CLI live in the same bundle folder),
+    /// so either can read the key without asking.
+    private static func sharedAccess(_ provider: String) -> SecAccess? {
+        guard let me = Bundle.main.executableURL ?? URL(string: "file://" + CommandLine.arguments[0]) else { return nil }
+        let dir = me.deletingLastPathComponent()
+        var apps: [SecTrustedApplication] = []
+        for path in Set([me.path, dir.appendingPathComponent("snatch").path, dir.appendingPathComponent("SnatchCam").path]) {
+            var app: SecTrustedApplication?
+            if FileManager.default.fileExists(atPath: path), SecTrustedApplicationCreateFromPath(path, &app) == errSecSuccess, let app {
+                apps.append(app)
+            }
+        }
+        var access: SecAccess?
+        guard SecAccessCreate(service(provider) as CFString, apps as CFArray, &access) == errSecSuccess else { return nil }
+        return access
+    }
+
+    static func exists(_ service: String) -> Bool {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: CFTypeRef?
+        return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess
+    }
+
+    static func readSecret(_ service: String) -> String? {
+        var out: CFTypeRef?
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    /// Re-saves a key read from an item made before keys were shared, so the app and the CLI stop asking.
+    /// Runs once per provider (it may itself ask once).
+    public static func shareExistingKeys() {
+        let done = UserDefaults.standard
+        for p in Providers.all where p.needsKey && !keyFromEnvironment(p.id) && exists(service(p.id)) {
+            let flag = "keychainShared.\(p.id)"
+            guard !done.bool(forKey: flag), let k = key(p.id) else { continue }
+            if (try? setKey(k, for: p.id)) != nil { done.set(true, forKey: flag) }
+        }
+    }
+
+    // Kept for the CLI's `config xai-key` and older callers.
+    public static var xaiKey: String? { key("xai") }
+    public static func setXAIKey(_ key: String?) throws { try setKey(key, for: "xai") }
+}
+
+// MARK: - Settings
+
+/// Which providers to use, models and the custom endpoint. Stored in the library database so the app, the CLI
+/// and the MCP server agree. Keys are never stored here.
+public struct TranscriptionSettings: Codable, Sendable, Equatable {
+    /// nil = automatic: the first provider with a key (xAI, OpenAI, Deepgram, AssemblyAI, ElevenLabs, Groq, Google,
+    /// custom), else Apple on-device.
+    public var transcription: String?
+    public var summary: String?
+    /// Per provider: transcription model and summary model overrides.
+    public var models: [String: String] = [:]
+    public var summaryModels: [String: String] = [:]
+    public var customBaseURL: String?
+
+    public init() {}
+
+    static let autoOrder = ["xai", "openai", "deepgram", "assemblyai", "elevenlabs", "groq", "google", "custom"]
+
+    func usable(_ id: String) -> Bool {
+        guard let p = Providers.info(id) else { return false }
+        if p.needsBaseURL && (customBaseURL ?? "").isEmpty { return false }
+        return !p.needsKey || Credentials.hasKey(id) || (p.needsBaseURL && !(customBaseURL ?? "").isEmpty)
+    }
+
+    /// The provider that will transcribe the next take.
+    public var effectiveTranscription: String {
+        if let t = transcription, Providers.info(t) != nil { return t }
+        return Self.autoOrder.first { Providers.info($0)!.capabilities.contains(.transcription) && Credentials.hasKey($0) && usable($0) } ?? "apple"
+    }
+
+    public var effectiveSummary: String {
+        if let s = summary, Providers.info(s) != nil { return s }
+        let order = ["xai", "anthropic", "openai", "groq", "custom"]
+        return order.first { Credentials.hasKey($0) && usable($0) } ?? "apple"
+    }
+
+    public func transcriptionModel(_ id: String) -> String? {
+        models[id].flatMap { $0.isEmpty ? nil : $0 } ?? Providers.info(id)?.transcriptionModel
+    }
+
+    public func summaryModel(_ id: String) -> String? {
+        if id == "xai", let env = ProcessInfo.processInfo.environment["SNATCH_XAI_MODEL"], !env.isEmpty { return env }
+        return summaryModels[id].flatMap { $0.isEmpty ? nil : $0 } ?? Providers.info(id)?.summaryModel
+    }
+}
+
+extension Library {
+    public func setting(_ key: String) throws -> String? {
+        try db.query("SELECT value FROM settings WHERE key = ?", [key]).first?["value"]?.text
+    }
+
+    public func setSetting(_ key: String, _ value: String?) throws {
+        if let value {
+            try db.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, value])
+        } else {
+            try db.run("DELETE FROM settings WHERE key = ?", [key])
+        }
+    }
+
+    public var transcriptionSettings: TranscriptionSettings {
+        get {
+            guard let s = try? setting("transcription"), let d = s.data(using: .utf8),
+                  let v = try? JSONDecoder().decode(TranscriptionSettings.self, from: d) else { return TranscriptionSettings() }
+            return v
+        }
+    }
+
+    public func saveTranscriptionSettings(_ s: TranscriptionSettings) throws {
+        let d = try JSONEncoder().encode(s)
+        try setSetting("transcription", String(decoding: d, as: UTF8.self))
+    }
+}
+
+// MARK: - Factory
+
+extension ProviderInfo {
+    func baseURL(_ settings: TranscriptionSettings) -> String? {
+        switch id {
+        case "xai": "https://api.x.ai/v1"
+        case "openai": "https://api.openai.com/v1"
+        case "groq": "https://api.groq.com/openai/v1"
+        case "custom": settings.customBaseURL.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
+        default: nil
+        }
+    }
+}
+
+enum ProviderFactory {
+    static func transcriber(_ id: String, settings: TranscriptionSettings) throws -> any TranscriptionProvider {
+        guard let p = Providers.info(id), p.capabilities.contains(.transcription) else {
+            throw SnatchError.capture("unknown transcription provider \(id) (\(Providers.transcription.map(\.id).joined(separator: ", ")))")
+        }
+        if id == "apple" { return AppleTranscriber() }
+        let key = Credentials.key(id)
+        if p.needsKey && !p.needsBaseURL && key == nil {
+            throw SnatchError.permission("no \(p.name) API key: add one in Snatch Cam › Settings (⌘,), run `snatch config key \(id) KEY`\(p.envKey.map { ", or set \($0)" } ?? "")")
+        }
+        let model = settings.transcriptionModel(id)
+        switch id {
+        case "xai": return XAITranscriber(key: key!)
+        case "openai", "groq", "custom":
+            guard let base = p.baseURL(settings) else { throw SnatchError.capture("custom provider: set its base URL in Settings") }
+            // OpenAI and Groq accept 25 MB per request: ~10 minutes of 16 kHz FLAC is well under that.
+            return OpenAICompatibleTranscriber(name: id, baseURL: base, key: key, model: model ?? "whisper-1", chunkSeconds: 600)
+        case "deepgram": return DeepgramTranscriber(key: key!, model: model ?? "nova-3")
+        case "assemblyai": return AssemblyAITranscriber(key: key!, model: model ?? "universal")
+        case "elevenlabs": return ElevenLabsTranscriber(key: key!, model: model ?? "scribe_v1")
+        case "google": return GoogleSpeechTranscriber(key: key!, model: model ?? "latest_long")
+        default: throw SnatchError.capture("unknown transcription provider \(id)")
+        }
+    }
+
+    static func summarizer(_ id: String, settings: TranscriptionSettings) -> (any Summarizer)? {
+        guard let p = Providers.info(id), p.capabilities.contains(.summary) else { return nil }
+        if id == "apple" { return AppleSummarizer.isAvailable ? AppleSummarizer() : nil }
+        let key = Credentials.key(id)
+        guard key != nil || p.needsBaseURL, let model = settings.summaryModel(id) ?? (p.needsBaseURL ? nil : p.summaryModel) else { return nil }
+        if id == "anthropic" { return AnthropicSummarizer(key: key!, model: model) }
+        guard let base = p.baseURL(settings) else { return nil }
+        return OpenAICompatibleSummarizer(name: id, baseURL: base, key: key, model: model)
+    }
+}
+
+// MARK: - Key check
+
+public enum ProviderCheck {
+    /// A cheap authenticated request (listing models or projects): proves the key and endpoint work, costs nothing.
+    public static func test(_ id: String, key: String?, baseURL: String? = nil) async -> Result<String, Error> {
+        var settings = TranscriptionSettings(); settings.customBaseURL = baseURL
+        guard let p = Providers.info(id) else { return .failure(SnatchError.notFound(id)) }
+        var req: URLRequest
+        switch id {
+        case "xai", "openai", "groq", "custom":
+            guard let base = p.baseURL(settings), let url = URL(string: base + "/models") else {
+                return .failure(SnatchError.capture("set the base URL first"))
+            }
+            req = URLRequest(url: url)
+            if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        case "deepgram":
+            req = URLRequest(url: URL(string: "https://api.deepgram.com/v1/projects")!)
+            req.setValue("Token \(key ?? "")", forHTTPHeaderField: "Authorization")
+        case "assemblyai":
+            req = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/transcript?limit=1")!)
+            req.setValue(key ?? "", forHTTPHeaderField: "Authorization")
+        case "elevenlabs":
+            req = URLRequest(url: URL(string: "https://api.elevenlabs.io/v1/models")!)
+            req.setValue(key ?? "", forHTTPHeaderField: "xi-api-key")
+        case "google":
+            var c = URLComponents(string: "https://speech.googleapis.com/v1/operations")!
+            c.queryItems = [URLQueryItem(name: "key", value: key ?? ""), URLQueryItem(name: "pageSize", value: "1")]
+            req = URLRequest(url: c.url!)
+        case "anthropic":
+            req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models?limit=1")!)
+            req.setValue(key ?? "", forHTTPHeaderField: "x-api-key")
+            req.setValue(AnthropicSummarizer.apiVersion, forHTTPHeaderField: "anthropic-version")
+        default:
+            return .success("No key needed")
+        }
+        req.timeoutInterval = 15
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(code) { return .success("Key works") }
+            return .failure(SnatchError.permission("HTTP \(code): \(String(decoding: data.prefix(200), as: UTF8.self))"))
+        } catch { return .failure(error) }
+    }
+}
+
+// MARK: - HTTP helpers
+
+enum HTTP {
+    struct Multipart {
+        let boundary = "snatch-\(UUID().uuidString)"
+        var body = Data()
+        mutating func field(_ name: String, _ value: String) {
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
+        }
+        mutating func file(_ name: String, filename: String, type: String, data: Data) {
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"\(filename)\"\r\nContent-Type: \(type)\r\n\r\n".utf8))
+            body.append(data)
+            body.append(Data("\r\n".utf8))
+        }
+        mutating func finish() -> Data { body.append(Data("--\(boundary)--\r\n".utf8)); return body }
+        var contentType: String { "multipart/form-data; boundary=\(boundary)" }
+    }
+
+    /// Sends a request and returns the body, throwing with the provider's name and error text on a non-2xx status.
+    static func send(_ req: URLRequest, body: Data? = nil, _ who: String) async throws -> Data {
+        let (data, resp) = if let body { try await URLSession.shared.upload(for: req, from: body) } else { try await URLSession.shared.data(for: req) }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            throw SnatchError.writer("\(who) HTTP \(code): \(String(decoding: data.prefix(500), as: UTF8.self))")
+        }
+        return data
+    }
+
+    static func json(_ data: Data) throws -> [String: Any] {
+        guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw SnatchError.writer("unexpected response") }
+        return o
+    }
+}
+
+/// Splits audio into FLAC chunks for providers with upload limits, then joins the transcripts with time offsets.
+enum Chunked {
+    static func transcribe(_ audio: URL, chunkSeconds: Double, name: String,
+                           _ one: (URL) async throws -> (text: String, words: [Transcript.Word], language: String?)) async throws -> Transcript {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let chunks = try AudioPrep.speechFLACChunks(from: audio, seconds: chunkSeconds, in: dir)
+        var texts: [String] = [], words: [Transcript.Word] = [], language: String?
+        for c in chunks {
+            let r = try await one(c.url)
+            texts.append(r.text.trimmingCharacters(in: .whitespacesAndNewlines))
+            words += r.words.map { var w = $0; w.start += c.offset; w.end += c.offset; return w }
+            language = language ?? r.language
+        }
+        let duration = chunks.last.map { $0.offset + $0.duration }
+        return Transcript(provider: name, language: language, durationSeconds: duration, source: audio.lastPathComponent,
+                          text: texts.filter { !$0.isEmpty }.joined(separator: " "), words: words)
+    }
+}
+
+extension Transcript {
+    /// When a provider gives only segments, spread each segment's words evenly over its time span: coarse, but
+    /// click-to-seek and subtitles still land within a second or so.
+    static func words(fromSegments segments: [(text: String, start: Double, end: Double)]) -> [Word] {
+        segments.flatMap { seg -> [Word] in
+            let parts = seg.text.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard !parts.isEmpty else { return [] }
+            let step = max(seg.end - seg.start, 0.01) / Double(parts.count)
+            return parts.enumerated().map { i, p in Word(text: p, start: seg.start + Double(i) * step, end: seg.start + Double(i + 1) * step) }
+        }
+    }
+}
+
+// MARK: - OpenAI-compatible (OpenAI, Groq, custom)
+
+public struct OpenAICompatibleTranscriber: TranscriptionProvider {
+    public let name: String
+    let baseURL: String
+    let key: String?
+    let model: String
+    let chunkSeconds: Double
+
+    public func transcribe(_ audio: URL, language: String?) async throws -> Transcript {
+        // verbose_json (with word timings) is what Whisper models return; the gpt-4o transcribe models only do json.
+        let verbose = !model.hasPrefix("gpt-")
+        return try await Chunked.transcribe(audio, chunkSeconds: chunkSeconds, name: name) { chunk in
+            var form = HTTP.Multipart()
+            form.field("model", model)
+            if let language { form.field("language", language) }
+            form.field("response_format", verbose ? "verbose_json" : "json")
+            if verbose {
+                form.field("timestamp_granularities[]", "word")
+                form.field("timestamp_granularities[]", "segment")
+            }
+            form.file("file", filename: "audio.flac", type: "audio/flac", data: try Data(contentsOf: chunk))
+            var req = URLRequest(url: URL(string: baseURL + "/audio/transcriptions")!)
+            req.httpMethod = "POST"; req.timeoutInterval = 600
+            if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+            req.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
+            let o = try HTTP.json(try await HTTP.send(req, body: form.finish(), name))
+            let text = o["text"] as? String ?? ""
+            var words = (o["words"] as? [[String: Any]] ?? []).compactMap { w -> Transcript.Word? in
+                guard let t = w["word"] as? String, let s = w["start"] as? Double, let e = w["end"] as? Double else { return nil }
+                return .init(text: t.trimmingCharacters(in: .whitespaces), start: s, end: e)
+            }
+            if words.isEmpty, let segs = o["segments"] as? [[String: Any]] {
+                words = Transcript.words(fromSegments: segs.compactMap { s in
+                    guard let t = s["text"] as? String, let a = s["start"] as? Double, let b = s["end"] as? Double else { return nil }
+                    return (t, a, b)
+                })
+            }
+            return (text, words, o["language"] as? String)
+        }
+    }
+}
+
+public struct OpenAICompatibleSummarizer: Summarizer {
+    public let name: String
+    let baseURL: String
+    let key: String?
+    let model: String
+
+    public func summarize(_ transcript: Transcript, context: String) async throws -> String {
+        var req = URLRequest(url: URL(string: baseURL + "/chat/completions")!)
+        req.httpMethod = "POST"; req.timeoutInterval = 180
+        if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["model": model, "messages": [
+            ["role": "system", "content": SummaryPrompt.instructions],
+            ["role": "user", "content": SummaryPrompt.prompt(transcript, context: context)],
+        ]])
+        let o = try HTTP.json(try await HTTP.send(req, "\(name) chat"))
+        guard let msg = ((o["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any])?["content"] as? String else {
+            throw SnatchError.writer("\(name) chat: no message in response")
+        }
+        return msg
+    }
+}
+
+// MARK: - Anthropic (summaries)
+
+/// Claude Messages API over raw HTTP (there is no official Swift SDK).
+public struct AnthropicSummarizer: Summarizer {
+    public let name = "anthropic"
+    static let apiVersion = "2026-10-21"
+    let key: String
+    let model: String
+
+    public func summarize(_ transcript: Transcript, context: String) async throws -> String {
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
+        req.httpMethod = "POST"; req.timeoutInterval = 300
+        req.setValue(key, forHTTPHeaderField: "x-api-key")
+        req.setValue(Self.apiVersion, forHTTPHeaderField: "anthropic-version")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // If a safety classifier declines, the API re-runs the request on a fallback model inside the same call.
+        req.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": model,
+            "max_tokens": 16000,
+            "system": SummaryPrompt.instructions,
+            "messages": [["role": "user", "content": SummaryPrompt.prompt(transcript, context: context)]],
+            "fallbacks": "default",
+        ])
+        let o = try HTTP.json(try await HTTP.send(req, "Anthropic"))
+        if (o["stop_reason"] as? String) == "refusal" { throw SnatchError.writer("Anthropic declined to summarise this take") }
+        let text = (o["content"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined()
+        guard !text.isEmpty else { throw SnatchError.writer("Anthropic: empty response") }
+        return text
+    }
+}
+
+// MARK: - Deepgram
+
+public struct DeepgramTranscriber: TranscriptionProvider {
+    public let name = "deepgram"
+    let key: String
+    let model: String
+
+    public func transcribe(_ audio: URL, language: String?) async throws -> Transcript {
+        let flac = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+        defer { try? FileManager.default.removeItem(at: flac) }
+        try AudioPrep.speechFLAC(from: audio, to: flac)
+        var c = URLComponents(string: "https://api.deepgram.com/v1/listen")!
+        c.queryItems = [URLQueryItem(name: "model", value: model), URLQueryItem(name: "smart_format", value: "true"),
+                        URLQueryItem(name: "punctuate", value: "true")]
+        c.queryItems! += language.map { [URLQueryItem(name: "language", value: $0)] } ?? [URLQueryItem(name: "detect_language", value: "true")]
+        var req = URLRequest(url: c.url!)
+        req.httpMethod = "POST"; req.timeoutInterval = 900
+        req.setValue("Token \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue("audio/flac", forHTTPHeaderField: "Content-Type")
+        let o = try HTTP.json(try await HTTP.send(req, body: try Data(contentsOf: flac), "Deepgram"))
+        let results = o["results"] as? [String: Any]
+        let channel = (results?["channels"] as? [[String: Any]])?.first
+        let alt = (channel?["alternatives"] as? [[String: Any]])?.first
+        let words = (alt?["words"] as? [[String: Any]] ?? []).compactMap { w -> Transcript.Word? in
+            guard let t = (w["punctuated_word"] ?? w["word"]) as? String, let s = w["start"] as? Double, let e = w["end"] as? Double else { return nil }
+            return .init(text: t, start: s, end: e, speaker: w["speaker"] as? Int)
+        }
+        let meta = o["metadata"] as? [String: Any]
+        return Transcript(provider: name, language: channel?["detected_language"] as? String ?? language, durationSeconds: meta?["duration"] as? Double,
+                          source: audio.lastPathComponent, text: alt?["transcript"] as? String ?? "", words: words)
+    }
+}
+
+// MARK: - AssemblyAI
+
+public struct AssemblyAITranscriber: TranscriptionProvider {
+    public let name = "assemblyai"
+    let key: String
+    let model: String
+
+    public func transcribe(_ audio: URL, language: String?) async throws -> Transcript {
+        let flac = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+        defer { try? FileManager.default.removeItem(at: flac) }
+        try AudioPrep.speechFLAC(from: audio, to: flac)
+        func request(_ path: String, method: String = "GET") -> URLRequest {
+            var r = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/" + path)!)
+            r.httpMethod = method; r.timeoutInterval = 600
+            r.setValue(key, forHTTPHeaderField: "Authorization")
+            return r
+        }
+        var up = request("upload", method: "POST")
+        up.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        guard let uploadURL = try HTTP.json(try await HTTP.send(up, body: try Data(contentsOf: flac), "AssemblyAI upload"))["upload_url"] as? String else {
+            throw SnatchError.writer("AssemblyAI: no upload_url")
+        }
+        var create = request("transcript", method: "POST")
+        create.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body: [String: Any] = ["audio_url": uploadURL, "speech_model": model, "punctuate": true, "format_text": true]
+        if let language { body["language_code"] = language } else { body["language_detection"] = true }
+        create.httpBody = try JSONSerialization.data(withJSONObject: body)
+        guard let id = try HTTP.json(try await HTTP.send(create, "AssemblyAI"))["id"] as? String else { throw SnatchError.writer("AssemblyAI: no id") }
+        while true {
+            try await Task.sleep(for: .seconds(3))
+            let o = try HTTP.json(try await HTTP.send(request("transcript/\(id)"), "AssemblyAI"))
+            switch o["status"] as? String {
+            case "completed":
+                let words = (o["words"] as? [[String: Any]] ?? []).compactMap { w -> Transcript.Word? in
+                    guard let t = w["text"] as? String, let s = w["start"] as? Double, let e = w["end"] as? Double else { return nil }
+                    return .init(text: t, start: s / 1000, end: e / 1000)
+                }
+                return Transcript(provider: name, language: o["language_code"] as? String, durationSeconds: o["audio_duration"] as? Double,
+                                  source: audio.lastPathComponent, text: o["text"] as? String ?? "", words: words)
+            case "error": throw SnatchError.writer("AssemblyAI: \(o["error"] as? String ?? "failed")")
+            default: continue
+            }
+        }
+    }
+}
+
+// MARK: - ElevenLabs
+
+public struct ElevenLabsTranscriber: TranscriptionProvider {
+    public let name = "elevenlabs"
+    let key: String
+    let model: String
+
+    public func transcribe(_ audio: URL, language: String?) async throws -> Transcript {
+        let flac = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+        defer { try? FileManager.default.removeItem(at: flac) }
+        try AudioPrep.speechFLAC(from: audio, to: flac)
+        var form = HTTP.Multipart()
+        form.field("model_id", model)
+        form.field("timestamps_granularity", "word")
+        if let language { form.field("language_code", language) }
+        form.file("file", filename: "audio.flac", type: "audio/flac", data: try Data(contentsOf: flac))
+        var req = URLRequest(url: URL(string: "https://api.elevenlabs.io/v1/speech-to-text")!)
+        req.httpMethod = "POST"; req.timeoutInterval = 900
+        req.setValue(key, forHTTPHeaderField: "xi-api-key")
+        req.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
+        let o = try HTTP.json(try await HTTP.send(req, body: form.finish(), "ElevenLabs"))
+        let words = (o["words"] as? [[String: Any]] ?? []).compactMap { w -> Transcript.Word? in
+            guard (w["type"] as? String ?? "word") == "word", let t = w["text"] as? String,
+                  let s = w["start"] as? Double, let e = w["end"] as? Double else { return nil }
+            return .init(text: t, start: s, end: e)
+        }
+        return Transcript(provider: name, language: o["language_code"] as? String, durationSeconds: words.last?.end,
+                          source: audio.lastPathComponent, text: o["text"] as? String ?? "", words: words)
+    }
+}
+
+// MARK: - Google Cloud Speech-to-Text
+
+/// v1 long-running recognition with inline audio (≤ 10 MB per request, so 4-minute chunks) and an API key.
+public struct GoogleSpeechTranscriber: TranscriptionProvider {
+    public let name = "google"
+    let key: String
+    let model: String
+
+    public func transcribe(_ audio: URL, language: String?) async throws -> Transcript {
+        // Google wants a full BCP-47 tag: "en" → this Mac's region ("en-CA").
+        let current = Locale.current
+        var tag = language ?? current.language.languageCode?.identifier ?? "en"
+        if !tag.contains("-"), tag == current.language.languageCode?.identifier, let region = current.region?.identifier { tag += "-\(region)" }
+        if !tag.contains("-") { tag += tag == "en" ? "-US" : "" }
+        let lang = tag
+        return try await Chunked.transcribe(audio, chunkSeconds: 240, name: name) { chunk in
+            var c = URLComponents(string: "https://speech.googleapis.com/v1/speech:longrunningrecognize")!
+            c.queryItems = [URLQueryItem(name: "key", value: key)]
+            var req = URLRequest(url: c.url!)
+            req.httpMethod = "POST"; req.timeoutInterval = 300
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "config": ["encoding": "FLAC", "sampleRateHertz": 16_000, "languageCode": lang, "model": model,
+                           "enableWordTimeOffsets": true, "enableAutomaticPunctuation": true],
+                "audio": ["content": try Data(contentsOf: chunk).base64EncodedString()],
+            ])
+            guard let op = try HTTP.json(try await HTTP.send(req, "Google Speech"))["name"] as? String else {
+                throw SnatchError.writer("Google Speech: no operation")
+            }
+            var oc = URLComponents(string: "https://speech.googleapis.com/v1/operations/\(op)")!
+            oc.queryItems = [URLQueryItem(name: "key", value: key)]
+            while true {
+                try await Task.sleep(for: .seconds(2))
+                let o = try HTTP.json(try await HTTP.send(URLRequest(url: oc.url!), "Google Speech"))
+                if let err = o["error"] as? [String: Any] { throw SnatchError.writer("Google Speech: \(err["message"] as? String ?? "failed")") }
+                guard o["done"] as? Bool == true else { continue }
+                let results = (o["response"] as? [String: Any])?["results"] as? [[String: Any]] ?? []
+                var text: [String] = [], words: [Transcript.Word] = []
+                func secs(_ v: Any?) -> Double { (v as? String).flatMap { Double($0.replacingOccurrences(of: "s", with: "")) } ?? 0 }
+                for r in results {
+                    guard let alt = (r["alternatives"] as? [[String: Any]])?.first else { continue }
+                    text.append((alt["transcript"] as? String ?? "").trimmingCharacters(in: .whitespaces))
+                    words += (alt["words"] as? [[String: Any]] ?? []).compactMap { w in
+                        guard let t = w["word"] as? String else { return nil }
+                        return .init(text: t, start: secs(w["startTime"]), end: secs(w["endTime"]))
+                    }
+                }
+                return (text.joined(separator: " "), words, lang)
+            }
+        }
+    }
+}

@@ -25,10 +25,18 @@ snatch — multi-source recorder
   snatch take show N | rate N good|bad|clear [--note TEXT] | trash N
   snatch rescan [--project NAME]               rebuild the index from take.json files
   snatch recover [DIR]                         finish interrupted takes (all projects, or under DIR)
-  snatch transcribe N [--provider xai|apple]   (re)run transcript + summary for take N
+  snatch transcribe N|--missing|--all [--provider ID]
+                                              (re)run transcript + summary: take N, takes without a transcript,
+                                              or every take in the project
   snatch preview screen|camera|NAME [--out F]  JPEG of what a source sees now
   snatch search QUERY [--project NAME]         search what was said across takes
-  snatch config xai-key KEY | --clear          store the xAI API key in the Keychain
+  snatch config                                show providers, keys and models
+  snatch config key PROVIDER KEY | --clear     store an API key in the Keychain (xai, openai, groq, deepgram,
+                                              assemblyai, elevenlabs, google, anthropic, custom)
+  snatch config transcription PROVIDER|auto    which service transcribes takes (auto: first with a key, else apple)
+  snatch config summary PROVIDER|auto          which service writes summaries
+  snatch config model PROVIDER MODEL|default [--summary]   override a provider's model
+  snatch config custom-url URL                 base URL of an OpenAI-compatible server (…/v1)
   snatch mcp                                   MCP server on stdio (for Claude Code and other agents)
 
 SOURCE/ENCODING OPTIONS
@@ -207,7 +215,23 @@ case "transcribe":
     let lib = openLibrary()
     let p = projectArg(lib)
     let provider = option("--provider")
-    guard let n = args.first.flatMap(Int.init), let t = try lib.take(number: n, project: p.id) else { fail("snatch transcribe N") }
+    var batch: [TakeRecord]?
+    if flag("--all") { batch = try lib.takes(project: p.id) }
+    if flag("--missing") {
+        let done = try lib.transcriptProviders(project: p.id)
+        batch = try lib.takes(project: p.id).filter { done[$0.id] == nil && $0.pipeline != PipelineStatus.noSpeech }
+    }
+    if let batch {
+        if batch.isEmpty { print("nothing to transcribe") }
+        for t in batch {
+            do {
+                let o = try await PostTakePipeline(library: lib).process(t, provider: provider)
+                print("✓ take \(t.number): \(o.words) words (\(o.provider))")
+            } catch { print("✗ take \(t.number): \(error)") }
+        }
+        exit(0)
+    }
+    guard let n = args.first.flatMap(Int.init), let t = try lib.take(number: n, project: p.id) else { fail("snatch transcribe N|--missing|--all") }
     do {
         let o = try await PostTakePipeline(library: lib).process(t, provider: provider)
         print("✓ take \(n): \(o.words) words (\(o.provider))" + (o.summaryProvider.map { ", summary (\($0))" } ?? o.summaryError.map { ", summary failed: \($0)" } ?? ""))
@@ -224,10 +248,54 @@ case "search":
     for h in hits { print(String(format: "%@ %@ take %03d  %@", h.rating == .good ? "✓" : h.rating == .bad ? "✗" : "·", h.project, h.take, h.snippet)) }
 
 case "config":
-    guard args.first == "xai-key" else { fail("snatch config xai-key KEY | --clear") }
-    if flag("--clear") { try Credentials.setXAIKey(nil); print("xAI key removed") }
-    else if args.count >= 2 { try Credentials.setXAIKey(args[1]); print("xAI key saved to the Keychain") }
-    else { print(Credentials.xaiKey == nil ? "no xAI key set" : "xAI key is set") }
+    let lib = openLibrary()
+    var settings = lib.transcriptionSettings
+    func known(_ id: String) -> String {
+        guard Providers.info(id) != nil else { fail("unknown provider \(id) (\(Providers.all.map(\.id).joined(separator: ", ")))") }
+        return id
+    }
+    let clear = flag("--clear"), summaryModel = flag("--summary")
+    switch args.first {
+    case nil:
+        print("transcription: \(settings.transcription ?? "auto") → \(settings.effectiveTranscription)")
+        print("summary:       \(settings.summary ?? "auto") → \(settings.effectiveSummary)")
+        if let u = settings.customBaseURL { print("custom URL:    \(u)") }
+        for p in Providers.all {
+            let key = !p.needsKey ? "no key needed" : Credentials.keyFromEnvironment(p.id) ? "key from \(p.envKey!)" : Credentials.hasKey(p.id) ? "key saved" : "no key"
+            let models = [settings.transcriptionModel(p.id).map { "stt \($0)" }, settings.summaryModel(p.id).map { "summary \($0)" }].compactMap { $0 }
+            print(String(format: "  %-11@ %-16@ %@", p.id, key, models.joined(separator: ", ")))
+        }
+    case "xai-key"?:   // older spelling
+        if clear { try Credentials.setKey(nil, for: "xai"); print("xAI key removed") }
+        else if args.count >= 2 { try Credentials.setKey(args[1], for: "xai"); print("xAI key saved to the Keychain") }
+        else { print(Credentials.hasKey("xai") ? "xAI key is set" : "no xAI key set") }
+    case "key"?:
+        guard args.count >= 2 else { fail("snatch config key PROVIDER KEY | --clear") }
+        let id = known(args[1])
+        if clear { try Credentials.setKey(nil, for: id); print("\(id) key removed") }
+        else if args.count >= 3 { try Credentials.setKey(args[2], for: id); print("\(id) key saved to the Keychain") }
+        else { print(Credentials.hasKey(id) ? "\(id) key is set" : "no \(id) key set") }
+    case "transcription"?, "summary"?:
+        guard args.count >= 2 else { fail("snatch config \(args[0]) PROVIDER|auto") }
+        let v = args[1] == "auto" ? nil : known(args[1])
+        let cap: ProviderInfo.Capability = args[0] == "summary" ? .summary : .transcription
+        if let v, !Providers.info(v)!.capabilities.contains(cap) { fail("\(v) doesn't do \(cap.rawValue)") }
+        if args[0] == "summary" { settings.summary = v } else { settings.transcription = v }
+        try lib.saveTranscriptionSettings(settings)
+        print("\(args[0]): \(v ?? "auto")")
+    case "model"?:
+        guard args.count >= 3 else { fail("snatch config model PROVIDER MODEL|default [--summary]") }
+        let id = known(args[1]), m = args[2] == "default" ? nil : args[2]
+        if summaryModel { settings.summaryModels[id] = m } else { settings.models[id] = m }
+        try lib.saveTranscriptionSettings(settings)
+        print("\(id) \(summaryModel ? "summary" : "transcription") model: \(m ?? "default")")
+    case "custom-url"?:
+        guard args.count >= 2 else { fail("snatch config custom-url URL") }
+        settings.customBaseURL = args[1] == "none" ? nil : args[1]
+        try lib.saveTranscriptionSettings(settings)
+        print("custom URL: \(settings.customBaseURL ?? "none")")
+    default: fail("snatch config [key|transcription|summary|model|custom-url] …")
+    }
 
 case "preview":
     // snatch preview screen|camera|NAME [--out FILE.jpg]

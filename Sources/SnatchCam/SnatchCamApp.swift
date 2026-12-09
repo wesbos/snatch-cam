@@ -36,7 +36,7 @@ struct SnatchCamApp: App {
             }
         }
 
-        Settings { SettingsView() }
+        Settings { SettingsView(model: delegate.model) }
 
         MenuBarExtra {
             if let model = delegate.model { MenuBarMenu(model: model) }

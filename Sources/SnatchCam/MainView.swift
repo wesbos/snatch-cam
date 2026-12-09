@@ -391,11 +391,11 @@ struct Footer: View {
         HStack(spacing: 20) {
             VStack(spacing: model.scene.audios.count > 2 ? 4 : 7) {
                 ForEach(model.scene.audios.prefix(4)) { a in
-                    meter(a.kind == .systemAudio ? "desktopcomputer" : "mic", a.name)
+                    meter(a.kind == .systemAudio ? "desktopcomputer" : "mic", label: SourceRow.shortName(a.source), a.name)
                         .help("\(SourceRow.shortName(a.source)) → \(a.name).wav")
                 }
             }
-            .frame(maxWidth: 240)
+            .frame(maxWidth: 300)
             Spacer()
             HStack(spacing: 14) {
                 Button { model.toggleRecording() } label: {
@@ -423,8 +423,11 @@ struct Footer: View {
                     stat("cpu", "\(Int((load * 100).rounded()))%", tip: Self.loadTip(load),
                          color: load >= 1 ? Theme.red : load > 0.85 ? Theme.amber : Theme.muted)
                 }
-                if let m = model.health?.diskMinutesLeft {
-                    stat("internaldrive", m >= 60 ? "\(Int(m / 60))h" : "\(Int(m))m", tip: "Recording time left on disk", color: m < 15 ? Theme.red : Theme.muted)
+                if model.recording, let m = model.health?.diskMinutesLeft {
+                    stat("internaldrive", m >= 60 ? "\(Int(m / 60))h \(Int(m) % 60)m left" : "\(Int(m))m left",
+                         tip: "Recording time left on disk at the current data rate", color: m < 15 ? Theme.red : m < 30 ? Theme.amber : Theme.muted)
+                } else if !model.recording, !model.scene.isEmpty {
+                    estimate
                 }
                 health
             }
@@ -436,6 +439,29 @@ struct Footer: View {
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
     }
 
+    /// Before recording: the size of 10 minutes of every armed output, against free space.
+    @ViewBuilder var estimate: some View {
+        let perSec = model.scene.estimatedBytesPerSecond
+        let tenMin = perSec * 600
+        let minutesLeft = model.diskFree.map { Double($0) / max(perSec, 1) / 60 }
+        let color = minutesLeft.map { $0 < 10 ? Theme.red : $0 < 30 ? Theme.amber : Theme.muted } ?? Theme.muted
+        stat("internaldrive", "≈\(Scene.formatBytes(tenMin))/10m", tip: estimateTip(perSec, minutesLeft), color: color)
+    }
+
+    func estimateTip(_ perSec: Double, _ minutesLeft: Double?) -> String {
+        var lines = ["Estimated size of 10 minutes with the current outputs:"]
+        for b in model.scene.estimatedBreakdown {
+            lines.append("  \(b.name)  \(Scene.formatBytes(b.bytesPerSecond * 600))")
+        }
+        lines.append("Total ≈ \(Scene.formatBytes(perSec * 600)) per 10 min, \(Scene.formatBytes(perSec * 3600)) per hour")
+        if let free = model.diskFree, let m = minutesLeft {
+            let left = m >= 60 ? "\(Int(m / 60)) h \(Int(m) % 60) min" : "\(Int(m)) min"
+            lines.append("\(Scene.formatBytes(Double(free))) free: about \(left) of recording")
+            if m < 30 { lines.append("⚠ Low on space for a long take: free some up or move the project to a bigger drive.") }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     static func loadTip(_ load: Double) -> String {
         let head = "Video encoder load, estimated from the outputs' sizes and frame rates (100% = what this Mac's media engine kept up with in testing)."
         if load >= 1 { return head + "\nOver the limit: frames will queue up and motion can stutter. Lower a display's size to 2560, use 30 fps, or record a screen as ProRes (separate engine, much larger files)." }
@@ -443,9 +469,11 @@ struct Footer: View {
         return head
     }
 
-    @ViewBuilder func meter(_ symbol: String, _ name: String) -> some View {
+    @ViewBuilder func meter(_ symbol: String, label: String, _ name: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Theme.muted).frame(width: 14)
+            Text(label).font(Theme.ui(11)).foregroundStyle(Theme.chipText)
+                .lineLimit(1).truncationMode(.tail).frame(width: 96, alignment: .leading)
             LevelBar(dbfs: model.meters[name])
         }
     }

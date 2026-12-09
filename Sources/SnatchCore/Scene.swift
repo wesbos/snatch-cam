@@ -168,6 +168,49 @@ public struct Scene: Codable, Sendable {
         return px / Self.encoderBudget
     }
 
+    // MARK: - Disk estimate
+
+    /// Estimated bytes written per second by every output: each movie (video + the audio embedded in it) and each WAV.
+    /// Video: the bitrate for HEVC/H.264; ProRes from Apple's published rates, scaled by pixels and fps.
+    /// Audio: 48 kHz 24-bit stereo (an upper bound for mono mics).
+    public var estimatedBytesPerSecond: Double {
+        let pcm = 48_000.0 * 3 * 2
+        var bytes = 0.0
+        for o in videos {
+            bytes += Self.videoBytesPerSecond(o)
+            bytes += Double(o.audio.filter { self[$0] != nil }.count) * pcm
+        }
+        bytes += Double(audios.count) * pcm
+        return bytes
+    }
+
+    public func estimatedBytes(seconds: Double) -> Double { estimatedBytesPerSecond * seconds }
+
+    /// One output's estimated breakdown, for tooltips: (output name, bytes per second).
+    public var estimatedBreakdown: [(name: String, bytesPerSecond: Double)] {
+        let pcm = 48_000.0 * 3 * 2
+        return outputs.map { o in
+            o.isVideo ? (o.name + ".mov", Self.videoBytesPerSecond(o) + Double(o.audio.filter { self[$0] != nil }.count) * pcm)
+                      : (o.name + ".wav", pcm)
+        }
+    }
+
+    static func videoBytesPerSecond(_ o: SceneOutput) -> Double {
+        guard o.isProRes else { return Double(o.bitrate) / 8 }
+        let native = nativeSize(o.source.detail) ?? (1920, 1080)
+        let (w, h) = o.kind == .display ? encodedSize(o, native: native) : native
+        let fps = o.kind == .display ? Double(o.fps) : 30
+        // Apple's ProRes white paper: 1920×1080 @ 29.97 is 45 Mb/s (Proxy) and 102 Mb/s (LT).
+        let bitsPerPixel = (o.codec == .proresProxy ? 45e6 : 102e6) / (1920 * 1080 * 29.97)
+        return Double(w * h) * fps * bitsPerPixel / 8
+    }
+
+    /// "4.2 GB" style.
+    public static func formatBytes(_ b: Double) -> String {
+        let f = ByteCountFormatter(); f.countStyle = .file; f.allowedUnits = [.useMB, .useGB, .useTB]
+        return f.string(fromByteCount: Int64(b))
+    }
+
     /// Removes an output and every link to it.
     public mutating func remove(_ key: String) {
         outputs.removeAll { $0.key == key }

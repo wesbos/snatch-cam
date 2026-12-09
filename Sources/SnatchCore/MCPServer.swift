@@ -162,14 +162,19 @@ public final class MCPServer: @unchecked Sendable {
             return p
         },
 
-        Tool(name: "get_scene", description: "The project's sources and encoding settings, and how each source matches a connected device now.",
+        Tool(name: "get_scene", description: "The project's sources and encoding settings, how each source matches a connected device now, and the estimated size of 10 minutes of recording vs free disk space.",
              properties: ["project": Self.projectProp]) { [unowned self] a in
             let p = try project(a)
-            struct Out: Encodable { var project: String; var scene: Scene; var devices: [Scene.Resolution]?; var problem: String? }
+            struct Out: Encodable {
+                var project: String; var scene: Scene; var devices: [Scene.Resolution]?; var problem: String?
+                var estimatedBytesPer10Minutes: Int64; var diskFreeBytes: Int64?
+            }
+            let est = Int64(p.scene.estimatedBytes(seconds: 600))
+            let free = HealthMonitor.diskFree(URL(fileURLWithPath: p.folder))
             do {
                 let (_, res) = try p.scene.makeConfig(folder: URL(fileURLWithPath: "/tmp"))
-                return Out(project: p.name, scene: p.scene, devices: res)
-            } catch { return Out(project: p.name, scene: p.scene, problem: "\(error)") }
+                return Out(project: p.name, scene: p.scene, devices: res, estimatedBytesPer10Minutes: est, diskFreeBytes: free)
+            } catch { return Out(project: p.name, scene: p.scene, problem: "\(error)", estimatedBytesPer10Minutes: est, diskFreeBytes: free) }
         },
 
         Tool(name: "update_scene",
@@ -283,9 +288,57 @@ public final class MCPServer: @unchecked Sendable {
         Tool(name: "transcribe_take",
              description: "(Re)runs transcription + summary for a take. Runs automatically after each take; use this to retry or switch provider. Waits until done.",
              properties: ["project": Self.projectProp, "take": Self.takeProp,
-                          "provider": ["type": "string", "enum": ["xai", "apple"], "description": "Default: xai if a key is set, else on-device."]],
+                          "provider": ["type": "string", "enum": Providers.transcription.map(\.id), "description": "Default: the provider chosen in Settings (see get_transcription_settings)."]],
              required: ["take"]) { [unowned self] a in
             try await controller.pipeline.process(try take(a), provider: a["provider"] as? String)
+        },
+
+        Tool(name: "transcribe_takes",
+             description: "Queues transcription + summary for several takes of a project, one at a time in the background: those without a transcript (default), or all of them (e.g. after switching provider). Returns the queued take numbers; follow progress with list_takes (pipeline field).",
+             properties: ["project": Self.projectProp,
+                          "which": ["type": "string", "enum": ["missing", "all"]],
+                          "provider": ["type": "string", "enum": Providers.transcription.map(\.id)]]) { [unowned self] a in
+            let p = try project(a)
+            let done = try library.transcriptProviders(project: p.id)
+            let all = (a["which"] as? String) == "all"
+            let takes = try library.takes(project: p.id).filter {
+                !PipelineStatus.running.contains($0.pipeline ?? "") && (all || (done[$0.id] == nil && $0.pipeline != PipelineStatus.noSpeech))
+            }
+            for t in takes { controller.processInBackground(folder: t.folder, provider: a["provider"] as? String) }
+            struct Out: Encodable { var queued: [Int] }
+            return Out(queued: takes.map(\.number))
+        },
+
+        Tool(name: "get_transcription_settings",
+             description: "Transcription and summary providers: which is chosen (null = automatic), which will actually be used, models, the custom endpoint, and which providers have a key. Keys themselves are never returned.",
+             properties: [:]) { [unowned self] _ in
+            let s = library.transcriptionSettings
+            struct P: Encodable { var id: String; var name: String; var transcription: Bool; var summary: Bool; var hasKey: Bool
+                                  var transcriptionModel: String?; var summaryModel: String? }
+            struct Out: Encodable { var settings: TranscriptionSettings; var transcribesWith: String; var summarizesWith: String; var providers: [P] }
+            return Out(settings: s, transcribesWith: s.effectiveTranscription, summarizesWith: s.effectiveSummary,
+                       providers: Providers.all.map { P(id: $0.id, name: $0.name, transcription: $0.capabilities.contains(.transcription),
+                                                        summary: $0.capabilities.contains(.summary), hasKey: !$0.needsKey || Credentials.hasKey($0.id),
+                                                        transcriptionModel: s.transcriptionModel($0.id), summaryModel: s.summaryModel($0.id)) })
+        },
+
+        Tool(name: "update_transcription_settings",
+             description: "Choose the transcription and/or summary provider (\"auto\" = first provider with a key, else Apple on-device), a provider's model, or the custom OpenAI-compatible base URL. API keys are set by the user in the app's Settings, not here.",
+             properties: ["transcription": ["type": "string", "enum": ["auto"] + Providers.transcription.map(\.id)],
+                          "summary": ["type": "string", "enum": ["auto"] + Providers.summary.map(\.id)],
+                          "model": ["type": "object", "description": "{\"provider\": \"openai\", \"transcription\": \"whisper-1\", \"summary\": \"gpt-5-mini\"}; empty string resets to the default."],
+                          "custom_base_url": ["type": "string"]]) { [unowned self] a in
+            var s = library.transcriptionSettings
+            if let t = a["transcription"] as? String { s.transcription = t == "auto" ? nil : t }
+            if let t = a["summary"] as? String { s.summary = t == "auto" ? nil : t }
+            if let m = a["model"] as? [String: Any], let id = m["provider"] as? String {
+                guard Providers.info(id) != nil else { throw SnatchError.notFound("provider \(id)") }
+                if let v = m["transcription"] as? String { s.models[id] = v.isEmpty ? nil : v }
+                if let v = m["summary"] as? String { s.summaryModels[id] = v.isEmpty ? nil : v }
+            }
+            if let u = a["custom_base_url"] as? String { s.customBaseURL = u.isEmpty ? nil : u }
+            try library.saveTranscriptionSettings(s)
+            return s
         },
 
         Tool(name: "get_transcript", description: "A take's transcript text and summary; with words=true also word-level timings (seconds from take start).",

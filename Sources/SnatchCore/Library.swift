@@ -22,7 +22,8 @@ public struct TakeRecord: Codable, Sendable {
     public var rating: TakeRating?
     public var note: String?
     public var problems: Int
-    /// Post-take processing: nil (not started), "transcribing", "summarizing", "done", or "failed: …".
+    /// Post-take processing (PipelineStatus): nil (not started), "queued", "transcribing", "summarizing", "done",
+    /// "no speech", "interrupted", or "failed: …".
     public var pipeline: String?
     public var files: [String]
 }
@@ -264,6 +265,23 @@ public final class Library: @unchecked Sendable {
     }
 
     // MARK: Transcripts and search
+
+    /// Takes left queued/transcribing/summarizing by a process that quit: nothing is working on them now.
+    @discardableResult
+    public func markInterruptedPipelines() throws -> Int {
+        let stuck = try db.query("SELECT id FROM takes WHERE pipeline IN ('queued', 'transcribing', 'summarizing')").count
+        try db.run("UPDATE takes SET pipeline = 'interrupted' WHERE pipeline IN ('queued', 'transcribing', 'summarizing')")
+        return stuck
+    }
+
+    /// The provider that made each take's transcript (take id → "xai", "apple", …).
+    public func transcriptProviders(project id: Int) throws -> [Int: String] {
+        var out: [Int: String] = [:]
+        for r in try db.query("SELECT t.id AS id, x.provider AS provider FROM takes t JOIN transcripts x ON x.take_id = t.id WHERE t.project_id = ?", [id]) {
+            if let i = r["id"]?.int, let p = r["provider"]?.text { out[i] = p }
+        }
+        return out
+    }
 
     public func setPipeline(_ status: String?, take id: Int) throws {
         try db.run("UPDATE takes SET pipeline = ? WHERE id = ?", [status, id])

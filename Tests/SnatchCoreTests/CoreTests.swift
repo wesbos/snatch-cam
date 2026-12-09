@@ -1,4 +1,5 @@
 import AudioToolbox
+import AVFoundation
 import CoreMedia
 import Foundation
 import Testing
@@ -243,4 +244,66 @@ private func fakeCatalog() -> [SourceInfo] {
     try s.apply(["display": ["1", "2"]], catalog: cat)
     // 3 × 3840×2160 at 30 would be ≈746 M px/s, over the budget: the new display starts at 2560.
     #expect(s.outputs(.display).map(\.maxLongEdge) == [3840, 2560] && s.encoderLoad < 1)
+}
+
+@Test func diskEstimateCountsEveryFileAndEmbeddedAudio() throws {
+    var s = Scene()
+    try s.apply(["display": "1", "mic": "Volt", "screen_mbps": 60], catalog: fakeCatalog())
+    // 60 Mb/s video + one embedded 48k/24-bit stereo track in the movie + the same as MIC.wav.
+    let pcm = 48_000.0 * 3 * 2
+    #expect(abs(s.estimatedBytesPerSecond - (60_000_000 / 8 + 2 * pcm)) < 1)
+    #expect(s.estimatedBreakdown.map(\.name) == ["SCREEN.mov", "MIC.wav"])
+    // ProRes is sized from pixels × fps, not the bitrate field, and is far larger than HEVC.
+    s[s.videos[0].key]?.codec = .proresLT
+    #expect(Scene.videoBytesPerSecond(s.videos[0]) > 60_000_000 / 8 * 2)
+}
+
+@Test func transcriptionSettingsResolveProviders() throws {
+    var t = TranscriptionSettings()
+    t.transcription = "deepgram"
+    #expect(t.effectiveTranscription == "deepgram")
+    t.models["openai"] = "gpt-4o-transcribe"
+    #expect(t.transcriptionModel("openai") == "gpt-4o-transcribe" && t.transcriptionModel("groq") == "whisper-large-v3-turbo")
+    // The custom provider needs a base URL to be usable.
+    #expect(!t.usable("custom"))
+    t.customBaseURL = "http://localhost:8000/v1"
+    #expect(t.usable("custom"))
+    // Stored in the library and read back.
+    let lib = try Library(home: tempDir(), root: tempDir())
+    try lib.saveTranscriptionSettings(t)
+    #expect(lib.transcriptionSettings == t)
+    #expect(throws: (any Error).self) { _ = try ProviderFactory.transcriber("nope", settings: t) }
+}
+
+@Test func segmentsBecomeEvenlySpacedWords() {
+    let w = Transcript.words(fromSegments: [("hello there world", 1, 4), ("", 4, 5)])
+    #expect(w.map(\.text) == ["hello", "there", "world"])
+    #expect(w[0].start == 1 && abs(w[2].end - 4) < 0.001)
+}
+
+@Test func longAudioSplitsIntoChunksWithOffsets() throws {
+    let dir = tempDir()
+    let wav = dir.appendingPathComponent("tone.wav")
+    let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+    do {  // the file is finished when the writer goes away
+        let f = try AVAudioFile(forWriting: wav, settings: fmt.settings)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 48_000 * 25)!
+        buf.frameLength = buf.frameCapacity
+        try f.write(from: buf)
+    }
+    let chunks = try AudioPrep.speechFLACChunks(from: wav, seconds: 10, in: dir)
+    #expect(chunks.map(\.offset) == [0, 10, 20])
+    #expect(abs(chunks.map(\.duration).reduce(0, +) - 25) < 0.01)
+}
+
+@Test func interruptedPipelinesAreMarked() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "10:00:00:00", originHostSeconds: 1, durationSeconds: 3, files: []).save(to: folder)
+    let t = try lib.indexTake(folder: folder, project: p)
+    try lib.setPipeline(PipelineStatus.transcribing, take: t.id)
+    #expect(try lib.markInterruptedPipelines() == 1)
+    #expect(try lib.take(id: t.id)?.pipeline == PipelineStatus.interrupted)
 }

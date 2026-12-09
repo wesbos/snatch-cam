@@ -73,6 +73,9 @@ func describe(_ scene: Scene) -> String {
     if scene.encoderLoad > 0 {
         lines.append(String(format: "  encoder load ≈ %.0f%%%@", scene.encoderLoad * 100, scene.encoderLoad >= 1 ? "  ⚠ over what this Mac keeps up with; lower a display to 2560 (--screen-long-edge)" : ""))
     }
+    if !scene.isEmpty {
+        lines.append("  ≈ \(Scene.formatBytes(scene.estimatedBytes(seconds: 600))) per 10 min (\(Scene.formatBytes(scene.estimatedBytes(seconds: 3600))) per hour)")
+    }
     return lines.isEmpty ? "  (no sources)" : lines.joined(separator: "\n")
 }
 
