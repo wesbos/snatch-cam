@@ -5,6 +5,8 @@ import SwiftUI
 struct MainView: View {
     @Bindable var model: AppModel
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         VStack(spacing: 0) {
@@ -17,9 +19,18 @@ struct MainView: View {
                     else if let err = model.monitorError, !model.recording { MessageBar(text: err, problems: []) { model.monitorError = nil } }
                 }
             }
+            if model.takesPlacement == .drawer {
+                DrawerHandle(height: $model.drawerHeight)
+                TakesView(model: model, placement: .drawer).frame(height: model.drawerHeight)
+            }
             Footer(model: model)
         }
         .background(Theme.bg)
+        .onChange(of: model.takesPlacement) { old, new in
+            if new == .window { openWindow(id: "takes"); model.takesPrefersWindow = true }
+            if new == .drawer { model.takesPrefersWindow = false }
+            if old == .window && new != .window { dismissWindow(id: "takes") }
+        }
         .task {
             let a = CommandLine.arguments
             if let i = a.firstIndex(of: "--open"), i + 1 < a.count, a[i + 1] == "settings" { openSettings() }
@@ -69,7 +80,7 @@ struct Header: View {
             }
             IconButton(symbol: model.previewsOn ? "eye" : "eye.slash", label: model.previewsOn ? "Hide previews ⌘\\" : "Show previews ⌘\\",
                        tint: model.previewsOn ? Theme.muted : Theme.amber) { model.previewsOn.toggle() }
-            IconButton(symbol: "film.stack", label: "Takes ⌘T", badge: "\(model.takes.count)") { model.showTakes = true }
+            IconButton(symbol: "film.stack", label: "Takes ⌘T", tint: model.showTakes ? Theme.text : Theme.muted, badge: "\(model.takes.count)") { model.showTakes.toggle() }
             IconButton(symbol: "folder.badge.gearshape", label: "Open project folder") {
                 if let f = model.project?.folder { NSWorkspace.shared.open(URL(fileURLWithPath: f)) }
             }
@@ -431,7 +442,7 @@ struct Footer: View {
                 }
                 health
             }
-            .frame(maxWidth: 240, alignment: .trailing)
+            .frame(maxWidth: 320, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .frame(height: 64)
@@ -479,7 +490,7 @@ struct Footer: View {
     }
 
     func stat(_ symbol: String, _ text: String, tip: String, color: Color = Theme.muted) -> some View {
-        HStack(spacing: 6) { Image(systemName: symbol).font(.system(size: 12)); Text(text).font(Theme.mono(12)) }
+        HStack(spacing: 6) { Image(systemName: symbol).font(.system(size: 12)); Text(text).font(Theme.mono(12)).lineLimit(1).fixedSize() }
             .foregroundStyle(color).help(tip)
     }
 
@@ -534,5 +545,28 @@ struct MessageBar: View {
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
         copied = true
         Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+    }
+}
+
+/// Drag to resize the takes drawer.
+struct DrawerHandle: View {
+    @Binding var height: Double
+    @State private var start: Double?
+    var body: some View {
+        ZStack {
+            Theme.line.frame(height: 1)
+            Capsule().fill(Theme.off).frame(width: 36, height: 4)
+        }
+        .frame(height: 9).frame(maxWidth: .infinity)
+        .background(Theme.panel)
+        .contentShape(Rectangle())
+        .onHover { $0 ? NSCursor.resizeUpDown.push() : NSCursor.pop() }
+        .gesture(DragGesture(coordinateSpace: .global)
+            .onChanged { g in
+                if start == nil { start = height }
+                height = min(900, max(220, (start ?? height) - g.translation.height))
+            }
+            .onEnded { _ in start = nil })
+        .help("Drag to resize")
     }
 }

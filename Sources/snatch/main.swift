@@ -22,7 +22,7 @@ snatch — multi-source recorder
   snatch record --out DIR [OPTIONS]            ad-hoc take into DIR, no project
 
   snatch takes [--project NAME] [--json]
-  snatch take show N | rate N good|bad|clear [--note TEXT] | trash N
+  snatch take show N | rate N good|bad|clear [--note TEXT] | trash N [--yes]
   snatch rescan [--project NAME]               rebuild the index from take.json files
   snatch recover [DIR]                         finish interrupted takes (all projects, or under DIR)
   snatch transcribe N|--missing|--all [--provider ID]
@@ -206,6 +206,10 @@ case "take":
         let rating: TakeRating? = args[2] == "clear" ? nil : require(TakeRating(rawValue: args[2]), "good, bad or clear")
         print(formatTake(try lib.rate(take: t, rating, note: note)))
     case "trash":
+        if !flag("--yes") {
+            print("Move take \(n) (\(URL(fileURLWithPath: t.folder).lastPathComponent)) to the Trash? [y/N] ", terminator: "")
+            guard readLine()?.lowercased().hasPrefix("y") == true else { print("not deleted"); exit(1) }
+        }
         let where_ = try lib.trash(take: t)
         print("moved take \(n) to the Trash\(where_.map { ": \($0.path)" } ?? "")")
     default: fail("snatch take show|rate|trash N")

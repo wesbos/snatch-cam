@@ -7,11 +7,11 @@ enum TakeFilter: String, CaseIterable { case all, good, bad, unrated }
 /// Review takes: list with rating filters, player with angle switch, transcript + summary; G / B to rate.
 struct TakesView: View {
     @Bindable var model: AppModel
+    let placement: AppModel.TakesPlacement
     @State private var filter: TakeFilter = .all
     @State private var selectedID: Int?
     @State private var search = ""
     @State private var hits: Set<Int>?
-    @Environment(\.dismiss) private var dismiss
 
     var filtered: [TakeRecord] {
         model.takes.reversed().filter { t in
@@ -28,8 +28,8 @@ struct TakesView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                IconButton(symbol: "chevron.left", label: "Back to Record") { dismiss() }
-                Text(model.project?.name ?? "").font(Theme.ui(13, .medium))
+                Image(systemName: "film.stack").font(.system(size: 12)).foregroundStyle(Theme.muted).padding(.leading, 6)
+                Text("Takes · \(model.project?.name ?? "")").font(Theme.ui(13, .medium))
                 Spacer()
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
@@ -39,6 +39,12 @@ struct TakesView: View {
                 }
                 .padding(.horizontal, 8).frame(width: 260, height: 28)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Theme.bg))
+                if placement == .drawer {
+                    IconButton(symbol: "macwindow.on.rectangle", label: "Open in its own window") { model.takesPlacement = .window }
+                    IconButton(symbol: "chevron.down", label: "Close ⌘T") { model.takesPlacement = .hidden }
+                } else {
+                    IconButton(symbol: "rectangle.bottomthird.inset.filled", label: "Dock at the bottom of the main window") { model.takesPlacement = .drawer }
+                }
             }
             .padding(.horizontal, 10).frame(height: 44)
             .background(Theme.panel)
@@ -51,8 +57,17 @@ struct TakesView: View {
                 }
             }
         }
-        .frame(minWidth: 1100, minHeight: 680)
         .background(Theme.bg)
+        .alert("Move take \(model.pendingTrash.map { String(format: "%03d", $0.number) } ?? "") to the Trash?",
+               isPresented: Binding(get: { model.pendingTrash != nil }, set: { if !$0 { model.pendingTrash = nil } })) {
+            Button("Move to Trash", role: .destructive) {
+                if let t = model.pendingTrash { model.trash(t) }
+                model.pendingTrash = nil
+            }
+            Button("Cancel", role: .cancel) { model.pendingTrash = nil }
+        } message: {
+            Text("All of its files (every movie, WAV, transcript) go to the macOS Trash. You can put them back from there.")
+        }
         .foregroundStyle(Theme.text)
         .preferredColorScheme(.dark)
         .onKeyPress("g") { if let t = selected { model.rate(t, .good) }; return .handled }
@@ -131,12 +146,8 @@ struct TakeRow: View {
     let selected: Bool
 
     var title: String {
-        let folder = URL(fileURLWithPath: take.folder)
-        if let s = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8),
-           let line = s.split(separator: "\n").first(where: { !$0.hasPrefix("#") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
-            return String(line)
-        }
-        return take.startedAt?.formatted(date: .abbreviated, time: .shortened) ?? ""
+        TakeTitle.title(folder: URL(fileURLWithPath: take.folder), pipeline: take.pipeline)
+            ?? take.startedAt?.formatted(date: .abbreviated, time: .shortened) ?? ""
     }
 
     var body: some View {
@@ -166,8 +177,12 @@ struct TakeRow: View {
         .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Theme.hover : .clear))
         .contentShape(Rectangle())
         .contextMenu {
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: take.folder)]) }
+            Divider()
             Button(take.pipeline == nil ? "Transcribe" : "Re-transcribe") { model.transcribe([take]) }
                 .disabled(PipelineStatus.running.contains(take.pipeline ?? ""))
+            Divider()
+            Button("Move to Trash…", role: .destructive) { model.pendingTrash = take }
         }
     }
 }
@@ -209,7 +224,8 @@ struct TakeDetail: View {
                     if snapshotting {
                         Color.black.overlay { if let poster { Image(decorative: poster, scale: 1).resizable().aspectRatio(contentMode: .fit) } }
                     } else {
-                        PlayerView(player: player).background(Color.black)
+                        PlayerView(player: player, file: currentVideo.isEmpty ? nil : folder.appendingPathComponent(currentVideo)).background(Color.black)
+                            .frame(minHeight: 160)
                     }
                     if let tc = manifest?.startTimecode { Chip(text: tc, mono: true).padding(10) }
                 }
@@ -230,7 +246,7 @@ struct TakeDetail: View {
                     Spacer()
                     IconButton(symbol: "checkmark", label: "Good · G", tint: take.rating == .good ? Theme.green : Theme.muted) { model.rate(take, .good) }
                     IconButton(symbol: "xmark", label: "Bad · B", tint: take.rating == .bad ? Theme.red : Theme.muted) { model.rate(take, .bad) }
-                    IconButton(symbol: "trash", label: "Move to Trash") { model.trash(take) }
+                    IconButton(symbol: "trash", label: "Move to Trash…") { model.pendingTrash = take }
                     Theme.line.frame(width: 1, height: 16)
                     IconButton(symbol: "folder", label: "Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
                 }
@@ -256,7 +272,8 @@ struct TakeDetail: View {
         MaybeScroll {
             VStack(alignment: .leading, spacing: 14) {
                 if let summary {
-                    Text(.init(summary)).font(Theme.ui(12)).textSelection(.enabled)
+                    if let t = SummaryText.title(summary) { Text(t).font(Theme.ui(14, .semibold)).textSelection(.enabled) }
+                    Text(.init(SummaryText.body(summary))).font(Theme.ui(12)).textSelection(.enabled)
                 }
                 transcriptStatus
                 if let problems = manifest?.report?.problems, !problems.isEmpty {
@@ -272,6 +289,20 @@ struct TakeDetail: View {
                 }
             }
             .padding(14)
+        }
+        .contextMenu {
+            Button("Show Transcript in Finder") {
+                let f = folder.appendingPathComponent("transcript.txt")
+                NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: f.path) ? f : folder])
+            }
+            if FileManager.default.fileExists(atPath: folder.appendingPathComponent("summary.md").path) {
+                Button("Show Summary in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder.appendingPathComponent("summary.md")]) }
+            }
+            Button("Copy Transcript") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(transcript?.text ?? "", forType: .string)
+            }
+            .disabled(transcript?.text.isEmpty ?? true)
         }
         .frame(width: 340)
         .background(Theme.panel)
@@ -360,15 +391,64 @@ struct TranscriptText: View {
 /// fails to initialise), so the takes browser hosts AVPlayerView directly.
 struct PlayerView: NSViewRepresentable {
     let player: AVPlayer
-    func makeNSView(context: Context) -> AVPlayerView {
-        let v = AVPlayerView()
+    /// The file playing, for "Show in Finder" in the right-click menu.
+    var file: URL?
+    func makeNSView(context: Context) -> RevealingPlayerView {
+        let v = RevealingPlayerView()
         v.player = player
-        v.controlsStyle = .floating
+        // Inline, not floating: the floating controls' auxiliary bar loops on layout in a short drawer and crashes AppKit.
+        v.controlsStyle = .inline
         v.showsFullScreenToggleButton = true
         v.allowsMagnification = true
+        v.file = file
         return v
     }
-    func updateNSView(_ v: AVPlayerView, context: Context) {
+    func updateNSView(_ v: RevealingPlayerView, context: Context) {
         if v.player !== player { v.player = player }
+        v.file = file
+    }
+}
+
+/// AVPlayerView with "Show in Finder" added to its own right-click menu.
+final class RevealingPlayerView: AVPlayerView {
+    var file: URL?
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        if let file {
+            let item = NSMenuItem(title: "Show “\(file.lastPathComponent)” in Finder", action: #selector(reveal), keyEquivalent: "")
+            item.target = self
+            menu.insertItem(item, at: 0)
+            if menu.items.count > 1 { menu.insertItem(.separator(), at: 1) }
+        }
+        return menu
+    }
+    @objc private func reveal() { if let file { NSWorkspace.shared.activateFileViewerSelecting([file]) } }
+}
+
+/// The short title shown for a take: the summary's "## Title", else its first sentence, else the first words said.
+enum TakeTitle {
+    nonisolated(unsafe) private static var cache: [String: (key: String, title: String?)] = [:]
+
+    static func title(folder: URL, pipeline: String?) -> String? {
+        let summaryURL = folder.appendingPathComponent("summary.md")
+        let stamp = ((try? summaryURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970).map { "\($0)" } ?? "none"
+        let key = stamp + (pipeline ?? "")
+        if let c = cache[folder.path], c.key == key { return c.title }
+        var title: String?
+        if let s = try? String(contentsOf: summaryURL, encoding: .utf8) {
+            title = SummaryText.title(s) ?? SummaryText.firstSentence(s).map { short($0, 60) }
+        }
+        if title == nil, let t = try? Transcript.load(folder), !t.text.isEmpty {
+            title = "“" + short(t.text, 48) + "”"
+        }
+        cache[folder.path] = (key, title)
+        return title
+    }
+
+    static func short(_ s: String, _ n: Int) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count > n else { return t }
+        let cut = t.prefix(n)
+        return String(cut[..<(cut.lastIndex(of: " ") ?? cut.endIndex)]) + "…"
     }
 }

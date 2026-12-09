@@ -271,8 +271,11 @@ public final class MCPServer: @unchecked Sendable {
             return try library.rate(take: try take(a), rating, note: a["note"] as? String)
         },
 
-        Tool(name: "trash_take", description: "Moves a take's folder to the macOS Trash (recoverable) and removes it from the list.",
-             properties: ["project": Self.projectProp, "take": Self.takeProp], required: ["take"]) { [unowned self] a in
+        Tool(name: "trash_take", description: "Moves a take's folder to the macOS Trash (recoverable) and removes it from the list. Only when the user asked to delete this take: confirm the take number with them first, then pass confirm: true.",
+             properties: ["project": Self.projectProp, "take": Self.takeProp,
+                          "confirm": ["type": "boolean", "description": "Must be true: the user confirmed deleting this take."]],
+             required: ["take", "confirm"]) { [unowned self] a in
+            guard a["confirm"] as? Bool == true else { throw SnatchError.capture("not deleted: pass confirm: true after the user confirms") }
             let t = try take(a)
             if controller.status().folder == t.folder { throw SnatchError.capture("that take is recording") }
             let url = try library.trash(take: t)

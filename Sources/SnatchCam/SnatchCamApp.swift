@@ -12,7 +12,6 @@ struct SnatchCamApp: App {
             if let model = delegate.model {
                 MainView(model: model)
                     .frame(minWidth: 980, minHeight: 620)
-                    .sheet(isPresented: Binding(get: { model.showTakes }, set: { model.showTakes = $0 })) { TakesView(model: model) }
                     .sheet(isPresented: Binding(get: { model.showPermissions }, set: { model.showPermissions = $0 })) { PermissionsView(model: model) }
             } else {
                 Text(delegate.startupError ?? "Starting…").padding(40)
@@ -23,7 +22,7 @@ struct SnatchCamApp: App {
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Switch Project…") { delegate.model?.showProjects = true }.keyboardShortcut("p")
-                Button("Takes") { delegate.model?.showTakes = true }.keyboardShortcut("t")
+                Button(delegate.model?.showTakes == true ? "Hide Takes" : "Show Takes") { delegate.model?.showTakes.toggle() }.keyboardShortcut("t")
                 Button("Permissions…") { delegate.model?.showPermissions = true }
             }
             CommandMenu("Record") {
@@ -37,6 +36,16 @@ struct SnatchCamApp: App {
         }
 
         Settings { SettingsView(model: delegate.model) }
+
+        // Takes popped out of the main window's drawer.
+        Window("Takes", id: "takes") {
+            if let model = delegate.model {
+                TakesView(model: model, placement: .window)
+                    .frame(minWidth: 900, minHeight: 520)
+                    .onDisappear { if model.takesPlacement == .window { model.takesPlacement = .hidden } }
+            }
+        }
+        .defaultSize(width: 1200, height: 760)
 
         MenuBarExtra {
             if let model = delegate.model { MenuBarMenu(model: model) }
@@ -146,7 +155,7 @@ enum Snapshot {
                 ForEach(model.scene.videos.prefix(3)) { o in SourceSettings(model: model, key: o.key) }
             }.padding(12).background(Theme.bg))
         } else {
-            view = takes ? AnyView(TakesView(model: model).frame(width: 1440, height: 900))
+            view = takes ? AnyView(TakesView(model: model, placement: .window).frame(width: 1440, height: 900))
                          : AnyView(MainView(model: model).frame(width: 1440, height: 900))
         }
         let r = ImageRenderer(content: view.environment(\.colorScheme, .dark).environment(\.snapshotting, true))

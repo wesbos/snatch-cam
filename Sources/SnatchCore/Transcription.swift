@@ -136,12 +136,49 @@ public struct AppleSummarizer: Summarizer {
     }
 }
 
+/// Reading summary.md files.
+public enum SummaryText {
+    /// The "## Title" section's text, if the summary has one.
+    public static func title(_ md: String) -> String? {
+        section("Title", md).flatMap { $0.split(separator: "\n").first.map(String.init) }
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \"“”.*#")) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// The summary without its title section (the title is shown elsewhere).
+    public static func body(_ md: String) -> String {
+        guard let r = md.range(of: "## Title") else { return md }
+        let rest = md[r.upperBound...]
+        guard let next = rest.range(of: "\n## ") else { return md }
+        return String(md[..<r.lowerBound]) + String(rest[rest.index(after: next.lowerBound)...])
+    }
+
+    /// First sentence of the "## Summary" section (or the first plain line), for summaries written before titles.
+    public static func firstSentence(_ md: String) -> String? {
+        let text = section("Summary", md) ?? md.split(separator: "\n").first { !$0.hasPrefix("#") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init)
+        guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        if let end = t.firstIndex(where: { ".!?".contains($0) }) { return String(t[...end]) }
+        return t
+    }
+
+    static func section(_ name: String, _ md: String) -> String? {
+        guard let r = md.range(of: "## \(name)") else { return nil }
+        let rest = md[r.upperBound...]
+        let end = rest.range(of: "\n## ")?.lowerBound ?? rest.endIndex
+        let t = rest[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+}
+
 enum SummaryPrompt {
     static let instructions = """
     You summarise raw video-recording takes so the person who recorded them can triage takes quickly. \
     Be brief and concrete, and only report what is in the transcript.
 
     Reply in Markdown using exactly this template:
+
+    ## Title
+    <3 to 7 words naming what this take is about, no quotes, no trailing period>
 
     ## Summary
     <one to three sentences on what was said>

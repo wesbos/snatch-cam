@@ -41,7 +41,22 @@ final class AppModel {
     /// Smoothed written fps per video output, for the tile chips.
     var fps: [String: Double] = [:]
 
-    var showTakes = false
+    enum TakesPlacement: String { case hidden, drawer, window }
+    /// Takes browse as a drawer under the previews, or popped out into their own window.
+    var takesPlacement: TakesPlacement = .hidden
+    /// Where ⌘T opens Takes: the last place they were shown.
+    var takesPrefersWindow = UserDefaults.standard.bool(forKey: "takesPrefersWindow") {
+        didSet { UserDefaults.standard.set(takesPrefersWindow, forKey: "takesPrefersWindow") }
+    }
+    var drawerHeight: Double = UserDefaults.standard.object(forKey: "takesDrawerHeight") as? Double ?? 380 {
+        didSet { UserDefaults.standard.set(drawerHeight, forKey: "takesDrawerHeight") }
+    }
+    var showTakes: Bool {
+        get { takesPlacement != .hidden }
+        set { takesPlacement = newValue ? (takesPrefersWindow ? .window : .drawer) : .hidden }
+    }
+    /// A take waiting for the user to confirm it goes to the Trash.
+    var pendingTrash: TakeRecord?
     var showProjects = false
     var showPermissions = false
     /// Headless snapshot runs never show sheets.
