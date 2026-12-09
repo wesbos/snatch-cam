@@ -171,27 +171,20 @@ public enum SummaryText {
 }
 
 enum SummaryPrompt {
+    /// Only a title: the take list shows it, and that's all a take needs (#11).
     static let instructions = """
-    You summarise raw video-recording takes so the person who recorded them can triage takes quickly. \
-    Be brief and concrete, and only report what is in the transcript.
-
-    Reply in Markdown using exactly this template:
-
-    ## Title
-    <3 to 7 words naming what this take is about, no quotes, no trailing period>
-
-    ## Summary
-    <one to three sentences on what was said>
-
-    ## Topics
-    - <topic>   (at most six bullets)
-
-    ## Take notes
-    - 0:12 — <a restart, false start, "let me do that again", or the take ending mid-sentence>
-
-    If there are no take notes, write the single line "Clean take." under Take notes instead of bullets. \
-    Never write "Clean take." when there are take notes.
+    You name raw video-recording takes so the person who recorded them can find them in a list. \
+    Reply with a title of 3 to 7 words naming what was said or done in the take. \
+    Use only what is in the transcript. Reply with the title alone: no quotes, no Markdown, no trailing period.
     """
+
+    /// summary.md holds "## Title" + the title, so older files with a full summary still parse.
+    static func markdown(fromReply reply: String) -> String {
+        let line = reply.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty && !$0.hasPrefix("#") } ?? reply
+        let title = line.trimmingCharacters(in: CharacterSet(charactersIn: " \"“”.*#:"))
+        return "## Title\n\(title)\n"
+    }
 
     static func prompt(_ t: Transcript, context: String) -> String {
         // Give coarse timestamps every ~10 s so the model can cite them.

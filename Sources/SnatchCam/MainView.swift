@@ -46,19 +46,7 @@ struct Header: View {
     @Bindable var model: AppModel
     var body: some View {
         HStack(spacing: 6) {
-            Button { model.showProjects.toggle() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "folder").font(.system(size: 13))
-                    Text(model.project?.name ?? "No project").font(Theme.ui(13, .medium))
-                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.muted)
-                }
-                .padding(.horizontal, 8).frame(height: 28)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Switch project ⌘P")
-            .popover(isPresented: $model.showProjects, arrowEdge: .bottom) { ProjectSwitcher(model: model) }
-
+            ProjectTabs(model: model)
             if model.recording, let n = model.takeNumber {
                 HStack(spacing: 6) {
                     Circle().fill(Theme.red).frame(width: 7, height: 7)
@@ -568,5 +556,63 @@ struct DrawerHandle: View {
             }
             .onEnded { _ in start = nil })
         .help("Drag to resize")
+    }
+}
+
+/// One tab per open project; + opens the switcher (pick or create a project to add a tab). ⌘1–⌘9 jump to a tab.
+struct ProjectTabs: View {
+    @Bindable var model: AppModel
+    @State private var hover: Int?
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(model.openProjects.enumerated()), id: \.element.id) { i, p in
+                tab(p, index: i)
+            }
+            Button { model.showProjects.toggle() } label: {
+                Image(systemName: "plus").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted)
+                    .frame(width: 26, height: 26).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open or create a project ⌘P")
+            .popover(isPresented: $model.showProjects, arrowEdge: .bottom) { ProjectSwitcher(model: model) }
+            // ⌘1…⌘9
+            ForEach(0..<9, id: \.self) { i in
+                Button("") { model.switchToTab(i) }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
+                    .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+            }
+        }
+    }
+
+    func tab(_ p: Project, index: Int) -> some View {
+        let current = p.id == model.project?.id
+        let recordingHere = current && model.recording
+        return HStack(spacing: 6) {
+            if recordingHere { Circle().fill(Theme.red).frame(width: 6, height: 6) }
+            else { Image(systemName: "folder").font(.system(size: 11)).foregroundStyle(current ? Theme.text : Theme.faint) }
+            Text(p.name.count > 28 ? p.name.prefix(27) + "…" : p.name).font(Theme.ui(12, current ? .medium : .regular)).lineLimit(1)
+                .foregroundStyle(current ? Theme.text : Theme.muted)
+            if model.openProjectIDs.count > 1 {
+                Button { model.closeTab(p.id) } label: {
+                    Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.muted)
+                        .frame(width: 14, height: 14)
+                }
+                .buttonStyle(.plain)
+                .opacity(hover == p.id || current ? 1 : 0)
+                .disabled(recordingHere)
+                .help("Close tab (the project stays on disk)")
+            }
+        }
+        .padding(.horizontal, 10).frame(height: 28)
+        .fixedSize()
+        .background(RoundedRectangle(cornerRadius: 6).fill(current ? Theme.hover : (hover == p.id ? Theme.rowHover : .clear)))
+        .contentShape(Rectangle())
+        .onTapGesture { if !current { model.switchProject(p) } }
+        .onHover { hover = $0 ? p.id : (hover == p.id ? nil : hover) }
+        .help(index < 9 ? "\(p.name) ⌘\(index + 1)" : p.name)
+        .contextMenu {
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p.folder)]) }
+            if model.openProjectIDs.count > 1 { Button("Close Tab") { model.closeTab(p.id) } }
+        }
     }
 }

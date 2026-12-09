@@ -97,6 +97,36 @@ final class AppModel {
         }
         catalog = SourceCatalog.all()
         takes = project.flatMap { try? library.takes(project: $0.id) } ?? []
+        // Tabs: keep only projects that still exist, and always show the current one.
+        var open = openProjectIDs.filter { id in projects.contains { $0.id == id } }
+        if let p = project, !open.contains(p.id) { open.append(p.id) }
+        if open != openProjectIDs { openProjectIDs = open }
+    }
+
+    // MARK: Project tabs
+
+    /// Projects open as tabs in the header, in tab order.
+    var openProjectIDs: [Int] = (UserDefaults.standard.array(forKey: "openProjects") as? [Int]) ?? [] {
+        didSet { UserDefaults.standard.set(openProjectIDs, forKey: "openProjects") }
+    }
+
+    var openProjects: [Project] { openProjectIDs.compactMap { id in projects.first { $0.id == id } } }
+
+    func closeTab(_ id: Int) {
+        guard openProjectIDs.count > 1 else { return }
+        if id == project?.id {
+            guard !recording else { message = "Stop recording first"; return }
+            let i = openProjectIDs.firstIndex(of: id) ?? 0
+            let next = openProjectIDs[i == openProjectIDs.count - 1 ? i - 1 : i + 1]
+            if let p = projects.first(where: { $0.id == next }) { switchProject(p) }
+        }
+        openProjectIDs.removeAll { $0 == id }
+    }
+
+    func switchToTab(_ index: Int) {
+        let open = openProjects
+        guard index < open.count, open[index].id != project?.id else { return }
+        switchProject(open[index])
     }
 
     var scene: SnatchCore.Scene { project?.scene ?? SnatchCore.Scene() }
@@ -378,13 +408,22 @@ final class AppModel {
         refreshTakes()
     }
 
-    /// Every take, in every project, whose transcript wasn't made by `provider` (for "re-transcribe with the new key").
-    func takesNotTranscribed(by provider: String) -> [TakeRecord] {
-        ((try? library.projects()) ?? []).flatMap { p -> [TakeRecord] in
-            let by = (try? library.transcriptProviders(project: p.id)) ?? [:]
-            return ((try? library.takes(project: p.id)) ?? []).filter {
-                by[$0.id] != provider && !PipelineStatus.running.contains($0.pipeline ?? "") && $0.pipeline != PipelineStatus.noSpeech
-            }
+    /// Bumped when Settings change, so views showing "re-transcribe with <provider>" recompute.
+    var settingsChanged = 0
+
+    /// The provider new transcriptions use.
+    var transcriptionProvider: String {
+        _ = settingsChanged
+        return library.transcriptionSettings.effectiveTranscription
+    }
+
+    /// Takes in this project that have a transcript, but from a different provider than the current one.
+    var transcribedByOtherProvider: [TakeRecord] {
+        let current = transcriptionProvider
+        let by = project.flatMap { try? library.transcriptProviders(project: $0.id) } ?? [:]
+        return takes.filter { t in
+            guard let p = by[t.id] else { return false }
+            return p != current && !PipelineStatus.running.contains(t.pipeline ?? "")
         }
     }
 

@@ -8,8 +8,6 @@ struct SettingsView: View {
     @State private var settings = TranscriptionSettings()
     @State private var expanded: String?
     @State private var keyed: Set<String> = []
-    @State private var pastCount = 0
-    @State private var queued: Int?
 
     var body: some View {
         ScrollView {
@@ -20,12 +18,8 @@ struct SettingsView: View {
                         .font(Theme.ui(11)).foregroundStyle(Theme.muted)
                 }
                 Theme.line.frame(height: 1)
-                section("Summaries", icon: "text.alignleft") {
+                section("Titles", icon: "textformat") {
                     picker(Providers.summary, selection: $settings.summary, effective: settings.effectiveSummary)
-                }
-                Theme.line.frame(height: 1)
-                section("Past takes", icon: "clock.arrow.circlepath") {
-                    pastTakes
                 }
                 Theme.line.frame(height: 1)
                 section("Providers", icon: "key") {
@@ -49,41 +43,13 @@ struct SettingsView: View {
         }
         .onChange(of: settings) { _, new in
             try? model?.library.saveTranscriptionSettings(new)
-            refreshPast()
+            model?.settingsChanged += 1
         }
     }
 
     private func refreshKeys() {
         keyed = Set(Providers.all.filter { !$0.needsKey || Credentials.hasKey($0.id) }.map(\.id))
-        refreshPast()
-    }
-
-    private func refreshPast() {
-        pastCount = model?.takesNotTranscribed(by: settings.effectiveTranscription).count ?? 0
-    }
-
-    /// Re-run transcription on takes made before a key (or a different provider) was set up.
-    @ViewBuilder private var pastTakes: some View {
-        let name = Providers.info(settings.effectiveTranscription)?.name ?? settings.effectiveTranscription
-        if let queued {
-            Label("Queued \(queued) take\(queued == 1 ? "" : "s"). They run one at a time; watch progress in Takes (⌘T).",
-                  systemImage: "checkmark.circle").font(Theme.ui(11)).foregroundStyle(Theme.green)
-        } else if pastCount == 0 {
-            Text("Every take is transcribed with \(name).").font(Theme.ui(11)).foregroundStyle(Theme.muted)
-        } else {
-            HStack(spacing: 8) {
-                Text("\(pastCount) take\(pastCount == 1 ? " wasn't" : "s weren't") transcribed with \(name).")
-                    .font(Theme.ui(11)).foregroundStyle(Theme.muted)
-                Spacer()
-                Button("Transcribe \(pastCount == 1 ? "it" : "them")") {
-                    guard let model else { return }
-                    let ts = model.takesNotTranscribed(by: settings.effectiveTranscription)
-                    model.transcribe(ts)
-                    queued = ts.count
-                }
-                .controlSize(.small)
-            }
-        }
+        model?.settingsChanged += 1
     }
 
     private func picker(_ list: [ProviderInfo], selection: Binding<String?>, effective: String) -> some View {
@@ -157,7 +123,7 @@ private struct ProviderRow: View {
                         field("Transcription model", text: modelBinding(\.models), placeholder: info.transcriptionModel ?? "model")
                     }
                     if info.capabilities.contains(.summary) {
-                        field("Summary model", text: modelBinding(\.summaryModels), placeholder: info.summaryModel ?? "model")
+                        field("Title model", text: modelBinding(\.summaryModels), placeholder: info.summaryModel ?? "model")
                     }
                     HStack(spacing: 8) {
                         Button(action: test) { Label("Test", systemImage: "checkmark.seal") }
@@ -181,7 +147,7 @@ private struct ProviderRow: View {
     }
 
     var capabilities: String {
-        [info.capabilities.contains(.transcription) ? "transcription" : nil, info.capabilities.contains(.summary) ? "summaries" : nil]
+        [info.capabilities.contains(.transcription) ? "transcription" : nil, info.capabilities.contains(.summary) ? "titles" : nil]
             .compactMap { $0 }.joined(separator: " · ")
     }
 

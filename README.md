@@ -34,8 +34,9 @@ open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + 
 | ⌥⌘R | Record / stop (works system-wide) |
 | ⌥⌘B | Stop and mark the take bad |
 | ⌥⌘M | Add a marker |
-| ⌘P | Switch project (type to filter; Return creates a new project) |
-| ⌘T | Takes |
+| ⌘P | Open a project in a new tab (type to filter; Return creates a new project) |
+| ⌘1–⌘9 | Switch to project tab 1–9 |
+| ⌘T | Show / hide the Takes drawer (pop it out into its own window from its header) |
 | ⌘\\ | Hide all previews |
 
 **Takes:**
@@ -107,11 +108,11 @@ Defaults:
 
 ## Transcripts and summaries
 
-After each take (`--no-post` to skip), the mic is transcribed with word-level timings, and a summary is written to `summary.md`, including restarts and false starts.
+After each take (`--no-post` to skip), the mic is transcribed with word-level timings, and a short title (3–7 words) is written to `summary.md` and shown in the take list.
 
 Choose the services in **Settings (⌘,)**, with `snatch config`, or over MCP (`update_transcription_settings`):
 
-| Provider | Transcription | Summaries | Notes |
+| Provider | Transcription | Titles | Notes |
 |---|---|---|---|
 | Apple (on-device) | ✓ | ✓ (Apple Intelligence) | No key, nothing leaves the Mac |
 | xAI (Grok) | ✓ | ✓ | |
@@ -140,9 +141,9 @@ snatch transcribe --missing                     # every take without a transcrip
 ```
 
 In the app:
+- Above the take list: **Transcribe N takes without a transcript**, and **Re-transcribe N with <provider>** after you add a key or switch provider.
 - Takes shows each take's transcription status: queued, transcribing, done (by which provider), no speech, failed, or interrupted.
 - **Transcribe / Re-transcribe** is in the side panel and the right-click menu. Takes without a transcript can be queued in one click.
-- After adding a key, Settings offers to re-transcribe past takes with it.
 - Takes run one at a time. Takes cut off by quitting are marked *interrupted*, with Retry.
 
 ## MCP (Claude Code and other agents)

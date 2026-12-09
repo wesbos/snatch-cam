@@ -13,7 +13,7 @@ public enum PipelineStatus {
     public static let running: Set<String> = [queued, transcribing, summarizing]
 }
 
-/// After a take: transcribe the mic (word level), write transcript.json/.srt/.txt, summarise to summary.md, index for search.
+/// After a take: transcribe the mic (word level), write transcript.json/.srt/.txt, write a short title to summary.md, index for search.
 /// xAI is used when a key is configured (PLAN decision); otherwise Apple's on-device models, so it always works offline.
 public final class PostTakePipeline: @unchecked Sendable {
     let library: Library
@@ -69,7 +69,7 @@ public final class PostTakePipeline: @unchecked Sendable {
                 let project = (try? library.project(id: take.projectID))?.name ?? ""
                 let context = String(format: "Project: %@. Take %03d, %.0f seconds.", project, take.number, take.durationSeconds ?? 0)
                 do {
-                    summary = try await s.summarize(transcript, context: context)
+                    summary = SummaryPrompt.markdown(fromReply: try await s.summarize(transcript, context: context))
                     try summary!.write(to: folder.appendingPathComponent("summary.md"), atomically: true, encoding: .utf8)
                     out.summaryProvider = s.name
                 } catch { out.summaryError = "\(error)" }

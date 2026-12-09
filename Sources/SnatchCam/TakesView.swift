@@ -99,16 +99,7 @@ struct TakesView: View {
             }
             .padding(2).background(RoundedRectangle(cornerRadius: 7).fill(Theme.bg)).padding(10)
 
-            let missing = model.untranscribed
-            if !missing.isEmpty {
-                Button { model.transcribe(missing) } label: {
-                    Label("Transcribe \(missing.count) take\(missing.count == 1 ? "" : "s") without a transcript", systemImage: "text.bubble")
-                        .font(Theme.ui(11)).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain).foregroundStyle(Theme.blue)
-                .padding(.horizontal, 14).padding(.bottom, 8)
-                .help("Queues them one at a time with the provider chosen in Settings (⌘,)")
-            }
+            transcribeActions
 
             MaybeScroll {
                 VStack(spacing: 2) {
@@ -122,6 +113,30 @@ struct TakesView: View {
         .frame(width: 280)
         .background(Theme.panel)
         .overlay(alignment: .trailing) { Theme.line.frame(width: 1) }
+    }
+
+    /// Above the list: transcribe takes that have none, or redo ones made with another provider (e.g. after adding a key).
+    @ViewBuilder var transcribeActions: some View {
+        let missing = model.untranscribed
+        let other = model.transcribedByOtherProvider
+        let name = Providers.info(model.transcriptionProvider)?.name ?? model.transcriptionProvider
+        VStack(alignment: .leading, spacing: 6) {
+            if !missing.isEmpty {
+                action("Transcribe \(missing.count) take\(missing.count == 1 ? "" : "s") without a transcript", "text.bubble") { model.transcribe(missing) }
+            }
+            if !other.isEmpty {
+                action("Re-transcribe \(other.count) with \(name)", "arrow.triangle.2.circlepath") { model.transcribe(other) }
+            }
+        }
+        .padding(.horizontal, 14).padding(.bottom, missing.isEmpty && other.isEmpty ? 0 : 8)
+    }
+
+    func action(_ title: String, _ icon: String, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            Label(title, systemImage: icon).font(Theme.ui(11)).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.plain).foregroundStyle(Theme.blue)
+        .help("Queued one at a time with the provider chosen in Settings (⌘,)")
     }
 
     func count(_ f: TakeFilter) -> Int {
@@ -273,7 +288,6 @@ struct TakeDetail: View {
             VStack(alignment: .leading, spacing: 14) {
                 if let summary {
                     if let t = SummaryText.title(summary) { Text(t).font(Theme.ui(14, .semibold)).textSelection(.enabled) }
-                    Text(.init(SummaryText.body(summary))).font(Theme.ui(12)).textSelection(.enabled)
                 }
                 transcriptStatus
                 if let problems = manifest?.report?.problems, !problems.isEmpty {
@@ -294,9 +308,6 @@ struct TakeDetail: View {
             Button("Show Transcript in Finder") {
                 let f = folder.appendingPathComponent("transcript.txt")
                 NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: f.path) ? f : folder])
-            }
-            if FileManager.default.fileExists(atPath: folder.appendingPathComponent("summary.md").path) {
-                Button("Show Summary in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder.appendingPathComponent("summary.md")]) }
             }
             Button("Copy Transcript") {
                 NSPasteboard.general.clearContents()
@@ -326,7 +337,7 @@ struct TakeDetail: View {
                     Label(failed ? "Retry" : p == nil ? "Transcribe" : "Re-transcribe", systemImage: "text.bubble")
                 }
                 .controlSize(.small)
-                .help("Runs transcription and the summary again with the provider chosen in Settings (⌘,)")
+                .help("Runs transcription and the title again with the providers chosen in Settings (⌘,)")
             }
         }
     }
@@ -335,7 +346,7 @@ struct TakeDetail: View {
         switch take.pipeline {
         case PipelineStatus.done?:
             let by = transcript.map { "Transcribed by \(Providers.info($0.provider)?.name ?? $0.provider)" } ?? "Transcribed"
-            return summary == nil ? by + ". No summary: no summary provider was available, or the take was too short." : by + "."
+            return summary == nil ? by + ". No title: no title provider was available, or the take was too short." : by + "."
         case PipelineStatus.noSpeech?:
             return "No speech detected" + (transcript.map { " (\(Providers.info($0.provider)?.name ?? $0.provider))" } ?? "") + "."
         default:
