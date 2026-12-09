@@ -1,0 +1,78 @@
+import SnatchCore
+import SwiftUI
+
+/// ⌘P palette: type to filter, Return to switch, or create a new project with that name.
+struct ProjectSwitcher: View {
+    @Bindable var model: AppModel
+    @State private var query = ""
+    @State private var selection = 0
+    @FocusState private var focused: Bool
+
+    var matches: [Project] {
+        let q = query.lowercased().trimmingCharacters(in: .whitespaces)
+        return q.isEmpty ? model.projects : model.projects.filter { $0.name.lowercased().contains(q) }
+    }
+    var canCreate: Bool {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        return !q.isEmpty && !model.projects.contains { $0.name.caseInsensitiveCompare(q) == .orderedSame }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
+                TextField("Project", text: $query)
+                    .textFieldStyle(.plain).font(Theme.ui(14))
+                    .focused($focused)
+                    .onSubmit(commit)
+                    .onKeyPress(.downArrow) { selection = min(selection + 1, rows - 1); return .handled }
+                    .onKeyPress(.upArrow) { selection = max(selection - 1, 0); return .handled }
+            }
+            .padding(12)
+            Theme.line.frame(height: 1)
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(Array(matches.enumerated()), id: \.element.id) { i, p in
+                        row(selected: i == selection) {
+                            Image(systemName: p.id == model.project?.id ? "checkmark" : "folder").frame(width: 16)
+                                .foregroundStyle(p.id == model.project?.id ? Theme.green : Theme.muted)
+                            Text(p.name).font(Theme.ui(13, .medium))
+                            Spacer()
+                            Text(p.lastUsed.map { $0.formatted(.relative(presentation: .numeric)) } ?? "").font(Theme.ui(11)).foregroundStyle(Theme.muted)
+                        }
+                        .onTapGesture { pick(p) }
+                    }
+                    if canCreate {
+                        row(selected: selection == matches.count) {
+                            Image(systemName: "plus").frame(width: 16).foregroundStyle(Theme.blue)
+                            Text("New project “\(query.trimmingCharacters(in: .whitespaces))”").font(Theme.ui(13, .medium))
+                            Spacer()
+                        }
+                        .onTapGesture(perform: create)
+                    }
+                }
+                .padding(6)
+            }
+            .frame(maxHeight: 320)
+        }
+        .frame(width: 380)
+        .background(Theme.panel)
+        .onAppear { focused = true; selection = 0 }
+        .onChange(of: query) { selection = 0 }
+    }
+
+    var rows: Int { matches.count + (canCreate ? 1 : 0) }
+
+    func row<C: View>(selected: Bool, @ViewBuilder _ content: () -> C) -> some View {
+        HStack(spacing: 10, content: content)
+            .padding(.horizontal, 10).frame(height: 32)
+            .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Theme.hover : .clear))
+            .contentShape(Rectangle())
+    }
+
+    func commit() {
+        if selection < matches.count { pick(matches[selection]) } else if canCreate { create() }
+    }
+    func pick(_ p: Project) { model.switchProject(p); model.showProjects = false }
+    func create() { model.createProject(query.trimmingCharacters(in: .whitespaces)); model.showProjects = false }
+}

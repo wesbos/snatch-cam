@@ -1,0 +1,8 @@
+.build-dev/
+.build/
+.swiftpm/
+*.mov
+*.wav
+dist/
+takes/
+.DS_Store

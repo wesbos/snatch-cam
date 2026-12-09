@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# End-to-end A/V sync: records the screen while QuickTime plays a flash+beep video, then measures how far each
+# recorded beep (system audio, and the mic if it hears the speakers) lands from its recorded flash.
+# Usage: scripts/avsync-test.sh TAKE_DIR AVSYNC.mov -- [snatch record source options]   (make AVSYNC.mov with scripts/make-avsync.sh)
+set -uo pipefail
+dir="$1"; video="$2"; shift 3
+here="$(cd "$(dirname "$0")" && pwd)"
+snatch="$here/../.build/release/snatch"
+[ -x "$snatch" ] || snatch="$here/../.build/debug/snatch"
+rm -rf "$dir"
+"$snatch" record --out "$dir" --seconds 30 "$@" > "$dir.log" 2>&1 &
+pid=$!
+until grep -q "● recording" "$dir.log" 2>/dev/null; do sleep 0.1; kill -0 $pid 2>/dev/null || { cat "$dir.log"; exit 1; }; done
+sleep 2
+# ffplay: no automation permission prompts. Its own A/V sync error (a few ms) is included in the result.
+ffplay -autoexit -loglevel error -left 0 -top 0 -x 1600 -y 900 -window_title avsync "$video" &
+player=$!
+wait $player
+wait $pid
+grep -E "✓|✗|problems" "$dir.log" | head -5
+python3 "$here/av-sync.py" "$dir"

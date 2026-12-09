@@ -1,0 +1,320 @@
+import Foundation
+
+/// Model Context Protocol server: every engine feature as a tool, so Claude (or any agent) can set up, record,
+/// check and triage takes. Transport here is stdio (newline-delimited JSON-RPC 2.0); the tool table is
+/// transport-independent so the app can serve the same tools over HTTP later.
+struct MCPImage { var data: Data }
+
+public final class MCPServer: @unchecked Sendable {
+    let controller: SnatchController
+    var library: Library { controller.library }
+    private let out = FileHandle.standardOutput
+    private let writeLock = NSLock()
+    private var autoStop: Task<Void, Never>?
+
+    public init(controller: SnatchController) { self.controller = controller }
+
+    struct Tool {
+        let name: String
+        let description: String
+        let properties: [String: [String: Any]]
+        var required: [String] = []
+        let run: ([String: Any]) async throws -> Any
+    }
+
+    // MARK: Transport
+
+    public func run() async {
+        // Finish anything a crash left behind before taking requests.
+        _ = await controller.recoverAll()
+        do {
+            for try await line in FileHandle.standardInput.bytes.lines {
+                guard let data = line.data(using: .utf8), !data.isEmpty,
+                      let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                if let reply = await handle(msg) { send(reply) }
+            }
+        } catch {
+            FileHandle.standardError.write(Data("mcp: stdin error \(error)\n".utf8))
+        }
+        // stdin closed: never leave a take running without anyone to stop it.
+        if controller.isRecording, let s = try? await controller.stop() { controller.processInBackground(folder: s.folder) }
+        await controller.waitForBackgroundWork()
+    }
+
+    private func send(_ obj: [String: Any]) {
+        guard var data = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return }
+        data.append(0x0A)
+        writeLock.withLock { out.write(data) }
+    }
+
+    /// Handles one JSON-RPC message; returns the response, or nil for notifications.
+    public func handle(_ msg: [String: Any]) async -> [String: Any]? {
+        let id = msg["id"]
+        let method = msg["method"] as? String ?? ""
+        let params = msg["params"] as? [String: Any] ?? [:]
+        guard let id else { return nil }  // notification (e.g. notifications/initialized)
+        func ok(_ result: Any) -> [String: Any] { ["jsonrpc": "2.0", "id": id, "result": result] }
+        func err(_ code: Int, _ message: String) -> [String: Any] { ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]] }
+
+        switch method {
+        case "initialize":
+            let requested = params["protocolVersion"] as? String
+            return ok([
+                "protocolVersion": requested ?? "2025-06-18",
+                "capabilities": ["tools": ["listChanged": false]],
+                "serverInfo": ["name": "snatch-cam", "version": "0.1.0"],
+                "instructions": """
+                Multi-source recorder (screens, cameras, mics, system audio) organised into projects and takes. \
+                Typical flow: list_sources → (create_project or switch_project) → update_scene → start_recording → \
+                get_status while it runs → stop_recording → check `problems` → rate_take. Files land in the project's \
+                takes folder, all sharing one clock and start timecode. Trashing only moves to the macOS Trash.
+                """,
+            ])
+        case "ping":
+            return ok([:] as [String: Any])
+        case "tools/list":
+            return ok(["tools": tools.map { t in
+                ["name": t.name, "description": t.description,
+                 "inputSchema": ["type": "object", "properties": t.properties, "required": t.required] as [String: Any]] as [String: Any]
+            }])
+        case "tools/call":
+            guard let name = params["name"] as? String, let tool = tools.first(where: { $0.name == name }) else {
+                return err(-32602, "unknown tool \(params["name"] ?? "")")
+            }
+            let arguments = params["arguments"] as? [String: Any] ?? [:]
+            do {
+                let result = try await tool.run(arguments)
+                if let img = result as? MCPImage {
+                    return ok(["content": [["type": "image", "data": img.data.base64EncodedString(), "mimeType": "image/jpeg"]], "isError": false])
+                }
+                let json = try Self.jsonString(result)
+                var r: [String: Any] = ["content": [["type": "text", "text": json]], "isError": false]
+                if let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] { r["structuredContent"] = obj }
+                return ok(r)
+            } catch {
+                return ok(["content": [["type": "text", "text": "\(error)"]], "isError": true])
+            }
+        default:
+            return err(-32601, "method not found: \(method)")
+        }
+    }
+
+    static func jsonString(_ v: Any) throws -> String {
+        if let e = v as? any Encodable {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            enc.dateEncodingStrategy = .iso8601
+            return String(decoding: try enc.encode(e), as: UTF8.self)
+        }
+        return String(decoding: try JSONSerialization.data(withJSONObject: v, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
+    }
+
+    // MARK: Tools
+
+    private func project(_ a: [String: Any]) throws -> Project {
+        if let q = a["project"] as? String {
+            guard let p = try library.findProject(q) else { throw SnatchError.notFound("project \"\(q)\"") }
+            return p
+        }
+        guard let p = try library.currentProject() else { throw SnatchError.notFound("no current project; call create_project first") }
+        return p
+    }
+
+    private func take(_ a: [String: Any]) throws -> TakeRecord {
+        let p = try project(a)
+        guard let n = (a["take"] as? Int) ?? (a["take"] as? Double).map(Int.init) ?? (a["take"] as? String).flatMap(Int.init) else {
+            throw SnatchError.capture("take number required")
+        }
+        guard let t = try library.take(number: n, project: p.id) else { throw SnatchError.notFound("take \(n) in \(p.name)") }
+        return t
+    }
+
+    struct ProjectSummary: Encodable { var name: String; var folder: String; var current: Bool; var takes: Int; var scene: Scene }
+
+    private static let sourcesProp: [String: Any] = ["description": "A device name, a list of device names, or \"none\".",
+                                                     "anyOf": [["type": "string"], ["type": "array", "items": ["type": "string"]]]]
+    private static let projectProp: [String: Any] = ["type": "string", "description": "Project name or unique prefix. Default: the current project."]
+    private static let takeProp: [String: Any] = ["type": "integer", "description": "Take number within the project (e.g. 7 for take 007)."]
+
+    private lazy var tools: [Tool] = [
+        Tool(name: "list_sources", description: "Lists connected displays, cameras, microphones and system audio, with the names to use in update_scene.",
+             properties: [:]) { _ in SourceCatalog.all() },
+
+        Tool(name: "list_projects", description: "Lists projects (most recently used first) with their scenes and take counts.",
+             properties: [:]) { [unowned self] _ in
+            let current = try library.currentProject()?.id
+            return try library.projects().map { ProjectSummary(name: $0.name, folder: $0.folder, current: $0.id == current,
+                                                               takes: try library.takes(project: $0.id).count, scene: $0.scene) }
+        },
+
+        Tool(name: "create_project", description: "Creates a project folder (default ~/Movies/Snatch Cam/NAME) and makes it current. It starts with the current project's scene.",
+             properties: ["name": ["type": "string"], "folder": ["type": "string", "description": "Optional absolute folder path."]],
+             required: ["name"]) { [unowned self] a in
+            try library.createProject(name: a["name"] as? String ?? "", folder: (a["folder"] as? String).map { URL(fileURLWithPath: $0) })
+        },
+
+        Tool(name: "switch_project", description: "Makes a project current. Accepts a unique prefix or substring of the name.",
+             properties: ["name": ["type": "string"]], required: ["name"]) { [unowned self] a in
+            guard !controller.isRecording else { throw SnatchError.capture("stop recording first") }
+            let q = a["name"] as? String ?? ""
+            guard let p = try library.findProject(q) else { throw SnatchError.notFound("no single project matches \"\(q)\"") }
+            try library.setCurrent(p.id)
+            return p
+        },
+
+        Tool(name: "get_scene", description: "The project's sources and encoding settings, and how each source matches a connected device now.",
+             properties: ["project": Self.projectProp]) { [unowned self] a in
+            let p = try project(a)
+            struct Out: Encodable { var project: String; var scene: Scene; var devices: [Scene.Resolution]?; var problem: String? }
+            do {
+                let (_, res) = try p.scene.makeConfig(folder: URL(fileURLWithPath: "/tmp"))
+                return Out(project: p.name, scene: p.scene, devices: res)
+            } catch { return Out(project: p.name, scene: p.scene, problem: "\(error)") }
+        },
+
+        Tool(name: "update_scene",
+             description: """
+                Changes the project's outputs/settings. display, camera and mic each take a device name from list_sources \
+                (substring ok), a list of names to record several (e.g. two displays), or "none"; the list replaces that \
+                kind's devices, keeping settings of devices still listed. Each output is written to its own file, named \
+                SCREEN, SCREEN 2, TALKING HEAD, CAMERA 2, MIC, SYSTEM… (see get_scene). New audio is embedded in every \
+                movie; change that with audio_in_video. Saved with the project; devices are re-found by fingerprint later.
+                """,
+             properties: [
+                "project": Self.projectProp,
+                "display": Self.sourcesProp, "camera": Self.sourcesProp, "mic": Self.sourcesProp,
+                "audio_in_video": ["type": "object", "description": "Which audio is embedded (in sync) in each movie: {\"TALKING HEAD\": [\"MIC\", \"SYSTEM\"], \"SCREEN\": []}. Keys are video output names, values audio output names; [] makes a silent movie.",
+                                   "additionalProperties": ["type": "array", "items": ["type": "string"]]],
+                "system_audio": ["type": "boolean"],
+                "screen_fps": ["type": "integer", "description": "Default 30."],
+                "screen_size": ["type": "string", "description": "WxH, \"auto\" (≤3840 wide, default) or \"native\"."],
+                "screen_long_edge": ["type": "integer", "description": "Longest side of every display's recording (e.g. 2560); 0 = native."],
+                "screen_codec": ["type": "string", "enum": ["hevc", "h264", "proresProxy", "proresLT"]],
+                "screen_mbps": ["type": "integer"], "camera_mbps": ["type": "integer"],
+                "screen_bit_depth": ["type": "integer", "enum": [8, 10]],
+                "camera_codec": ["type": "string", "enum": ["hevc", "h264", "proresProxy", "proresLT"]],
+                "screen_name": ["type": "string", "description": "Renames the first display's output (default SCREEN)."],
+                "camera_name": ["type": "string", "description": "Renames the first camera's output (default TALKING HEAD)."],
+                "mic_name": ["type": "string", "description": "Renames the first mic's output (default MIC)."],
+             ]) { [unowned self] a in
+            guard !controller.isRecording else { throw SnatchError.capture("stop recording first") }
+            var p = try project(a)
+            var changes = a; changes.removeValue(forKey: "project")
+            try p.scene.apply(changes)
+            try library.updateScene(p.scene, project: p.id)
+            return p.scene
+        },
+
+        Tool(name: "start_recording",
+             description: "Starts a take with the project's scene. Returns once every source is delivering and files are open (~1–3 s). Set max_seconds as a safety stop.",
+             properties: ["project": Self.projectProp, "max_seconds": ["type": "number", "description": "Stop automatically after this long."]]) { [unowned self] a in
+            let started = try await controller.start(projectName: a["project"] as? String)
+            if let max = (a["max_seconds"] as? Double) ?? (a["max_seconds"] as? Int).map(Double.init) {
+                autoStop?.cancel()
+                let take = started.take
+                autoStop = Task { [controller] in
+                    try? await Task.sleep(for: .seconds(max))
+                    if !Task.isCancelled, controller.status().take == take, let s = try? await controller.stop() {
+                        controller.processInBackground(folder: s.folder)
+                    }
+                }
+            }
+            return started
+        },
+
+        Tool(name: "stop_recording", description: "Stops the take, finalizes every file and returns the report (durations, drift, problems).",
+             properties: [:]) { [unowned self] _ in
+            autoStop?.cancel(); autoStop = nil
+            let s = try await controller.stop()
+            controller.processInBackground(folder: s.folder)
+            return s
+        },
+
+        Tool(name: "add_marker", description: "Flags the current moment of the running take (e.g. \"retake from here\"). Saved in take.json.",
+             properties: ["label": ["type": "string"]]) { [unowned self] a in
+            try controller.addMarker(a["label"] as? String)
+        },
+
+        Tool(name: "get_status",
+             description: "Whether a take is running and its live health: per-source fps and encoder backlog, audio peaks, disk time left, and warnings.",
+             properties: [:]) { [unowned self] _ in controller.status() },
+
+        Tool(name: "list_takes", description: "Takes in a project with number, time, duration, rating, note and problem count.",
+             properties: ["project": Self.projectProp, "rating": ["type": "string", "enum": ["good", "bad", "unrated"]]]) { [unowned self] a in
+            let all = try library.takes(project: try project(a).id)
+            switch a["rating"] as? String {
+            case "good": return all.filter { $0.rating == .good }
+            case "bad": return all.filter { $0.rating == .bad }
+            case "unrated": return all.filter { $0.rating == nil }
+            default: return all
+            }
+        },
+
+        Tool(name: "get_take", description: "A take's full manifest: files, sources, start timecode, health report and problems.",
+             properties: ["project": Self.projectProp, "take": Self.takeProp], required: ["take"]) { [unowned self] a in
+            let t = try take(a)
+            return try TakeManifest.load(URL(fileURLWithPath: t.folder))
+        },
+
+        Tool(name: "rate_take", description: "Marks a take good or bad (or clear), with an optional note. Stored in take.json too.",
+             properties: ["project": Self.projectProp, "take": Self.takeProp,
+                          "rating": ["type": "string", "enum": ["good", "bad", "clear"]], "note": ["type": "string"]],
+             required: ["take", "rating"]) { [unowned self] a in
+            let r = a["rating"] as? String ?? ""
+            let rating: TakeRating? = r == "clear" ? nil : TakeRating(rawValue: r)
+            guard r == "clear" || rating != nil else { throw SnatchError.capture("rating: good, bad or clear") }
+            return try library.rate(take: try take(a), rating, note: a["note"] as? String)
+        },
+
+        Tool(name: "trash_take", description: "Moves a take's folder to the macOS Trash (recoverable) and removes it from the list.",
+             properties: ["project": Self.projectProp, "take": Self.takeProp], required: ["take"]) { [unowned self] a in
+            let t = try take(a)
+            if controller.status().folder == t.folder { throw SnatchError.capture("that take is recording") }
+            let url = try library.trash(take: t)
+            return ["trashed": t.folder, "trashLocation": url?.path ?? ""]
+        },
+
+        Tool(name: "rescan_project", description: "Rebuilds the project's take list from the take.json files on disk (after moving or copying folders by hand).",
+             properties: ["project": Self.projectProp]) { [unowned self] a in
+            let r = try library.rescan(project: try project(a))
+            return ["indexed": r.indexed, "removed": r.removed]
+        },
+
+        Tool(name: "transcribe_take",
+             description: "(Re)runs transcription + summary for a take. Runs automatically after each take; use this to retry or switch provider. Waits until done.",
+             properties: ["project": Self.projectProp, "take": Self.takeProp,
+                          "provider": ["type": "string", "enum": ["xai", "apple"], "description": "Default: xai if a key is set, else on-device."]],
+             required: ["take"]) { [unowned self] a in
+            try await controller.pipeline.process(try take(a), provider: a["provider"] as? String)
+        },
+
+        Tool(name: "get_transcript", description: "A take's transcript text and summary; with words=true also word-level timings (seconds from take start).",
+             properties: ["project": Self.projectProp, "take": Self.takeProp, "words": ["type": "boolean"]], required: ["take"]) { [unowned self] a in
+            let t = try take(a)
+            let folder = URL(fileURLWithPath: t.folder)
+            guard var tr = try? Transcript.load(folder) else {
+                throw SnatchError.notFound("no transcript yet (pipeline: \(t.pipeline ?? "not started"))")
+            }
+            if (a["words"] as? Bool) != true { tr.words = [] }
+            struct Out: Encodable { var transcript: Transcript; var summary: String? }
+            return Out(transcript: tr, summary: try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8))
+        },
+
+        Tool(name: "search_transcripts", description: "Full-text search over what was said in every take (FTS5: words, \"exact phrase\", OR, prefix*).",
+             properties: ["query": ["type": "string"], "project": ["type": "string", "description": "Limit to one project."]],
+             required: ["query"]) { [unowned self] a in
+            let pid = try (a["project"] as? String).map { try project(["project": $0]).id }
+            return try library.search(a["query"] as? String ?? "", project: pid)
+        },
+
+        Tool(name: "get_preview_frame",
+             description: "A JPEG of what a source sees right now, to check framing: an output name (\"SCREEN 2\"), \"screen\"/\"camera\" for the first of each, or a device name. Works while recording.",
+             properties: ["source": ["type": "string"], "max_side": ["type": "integer", "description": "Longest side in pixels (default 1280)."]],
+             required: ["source"]) { [unowned self] a in
+            MCPImage(data: try await controller.previewFrame(a["source"] as? String ?? "screen", maxSide: (a["max_side"] as? Int) ?? 1280))
+        },
+
+        Tool(name: "recover_takes", description: "Finishes takes interrupted by a crash or power loss (runs automatically at startup).",
+             properties: [:]) { [unowned self] _ in await controller.recoverAll() },
+    ]
+}

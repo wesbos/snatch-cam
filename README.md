@@ -1,0 +1,161 @@
+# Snatch Cam
+
+A multi-source video recorder for macOS, for people who make videos and can't afford to lose a take.
+
+- Record any number of displays, cameras, microphones and system audio at once. Each source goes to its own file, all on one clock, with a shared timecode.
+- Choose which audio is embedded in which movie. Every mic also gets its own WAV.
+- Files are playable at every moment, even after a crash or power cut (fragmented MOV). Audio drift is corrected onto the host clock.
+- Projects and takes with ratings and markers; transcripts and summaries (xAI / Grok or Apple on-device); search by what was said.
+- Everything is scriptable: the `snatch` CLI and an MCP server expose every feature to agents.
+- Built for editing in DaVinci Resolve.
+
+Requires macOS 26 or later, on Apple silicon. Status: early, works on the author's machine.
+
+The repo has the engine (`SnatchCore`), the `snatch` CLI and MCP server, and the SwiftUI app (`SnatchCam`).
+
+## The app
+
+```sh
+scripts/build-app.sh            # → dist/Snatch Cam.app (release, ad-hoc signed)
+open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + system audio permission
+```
+
+**Main window:**
+- Sources are listed on the left. Click the circle to arm one. Hover an armed source and click **⋯** for its settings: name, codec, bitrate, fps, size, bit depth.
+- Previews are live before you record. Record reuses the open devices, so a take starts in under a second. The camera tile has grid overlays (thirds, centre, safe).
+- The footer has the meters, Record, a timer, disk time left, and health.
+
+**Shortcuts:**
+
+| Shortcut | Action |
+|---|---|
+| ⌥⌘R | Record / stop (works system-wide) |
+| ⌥⌘B | Stop and mark the take bad |
+| ⌥⌘M | Add a marker |
+| ⌘P | Switch project (type to filter; Return creates a new project) |
+| ⌘T | Takes |
+| ⌘\\ | Hide all previews |
+
+**Takes:**
+- Filter by good, bad or unrated.
+- Search what was said.
+- Play the take and switch angles without losing your position.
+- Read the summary and transcript; click a paragraph to seek.
+- G / B rate the selected take. Trash moves it to the macOS Trash.
+
+**Menu bar:** shows the elapsed time while recording, with Stop, Stop as Bad, Marker, project switching and Takes.
+
+The app also hosts the MCP server (the plug icon in the header). `snatch mcp` relays to it whenever the app is running, so an agent and the window share one engine. A take an agent starts shows up live in the window.
+
+`"Snatch Cam.app/Contents/MacOS/SnatchCam" --snapshot out.png [--takes | --settings] [--record N]` renders the real window, with live previews, to a PNG. Use it for headless UI checks.
+
+## CLI
+
+```sh
+swift build -c release          # use release for real recordings (debug uses ~2× the CPU)
+.build/release/snatch permissions --request   # once; grants go to the terminal app running it
+```
+
+## Everyday use
+
+```sh
+snatch project new "Course Intro"                       # ~/Movies/Snatch Cam/Course Intro, becomes current
+snatch scene set --display RD280U --camera "CAP 4K" --mic Volt --system
+snatch record                                           # Ctrl-C to stop; live status line while recording
+snatch takes                                            # ✓ good  ✗ bad  · unrated
+snatch take rate 3 good --note "use this intro"
+snatch take trash 2                                     # moves to the macOS Trash
+snatch search '"screen capture"'                        # what you said, across all takes
+snatch project use pod                                  # switch by unique prefix
+```
+
+Every take is a folder: `takes/007 2026-12-08 14.22.10/` holding one file per armed source:
+- **`SCREEN.mov`**, **`SCREEN 2.mov`**…: one per display, HEVC 10-bit.
+- **`TALKING HEAD.mov`**, **`CAMERA 2.mov`**…: one per camera.
+- **`MIC.wav`**, **`MIC 2.wav`**…, **`SYSTEM.wav`**: 24-bit Broadcast WAV, always written.
+- **`take.json`**: sources, device fingerprints, health report, rating.
+- **`transcript.json/.srt/.txt`** and **`summary.md`**.
+
+All files start at the same instant and carry the same start timecode, so Resolve can sync them by timecode.
+
+### Several of a kind, and which audio goes in which movie
+
+Arm as many displays, cameras and mics as you like; each becomes its own file. Rename an output in its ⋯ settings.
+
+Each movie can also carry audio tracks, in sync with its picture, so it plays and edits on its own. By default every
+movie gets every audio source. Under each armed display or camera in the sidebar is a row of audio toggles (lit = in
+that movie); the ⋯ settings have the same as checkboxes, and each tile shows "♪ MIC + SYSTEM" or "no audio".
+
+```sh
+snatch scene set --display "RD280U,RD320UA" --camera "CAP 4K" --mic Volt --system
+snatch scene set --audio-in "SCREEN=MIC" --audio-in "SCREEN 2=" --audio-in "TALKING HEAD=MIC,SYSTEM"
+```
+
+MCP: `update_scene` with `"display": ["RD280U", "RD320UA"]` and `"audio_in_video": {"SCREEN 2": []}`.
+
+**Encoder limit.** The footer's chip icon shows the estimated video encoder load. On the M1 Max, two
+3840-wide screens with a 4K camera is too much (frames queue up and motion stutters); one screen at 3840 plus one at
+2560 plus the 4K camera ran clean (≈93%). A display added past the limit starts at 2560. ProRes screens use separate
+engines and always keep up, at about 150 GB/h each.
+
+Defaults:
+- **Screen:** 30 fps, scaled to ≤ 3840 wide (`--screen-size native` for full 5K, which may stutter on M1 Max alongside a 4K camera).
+- **Camera:** HEVC 45 Mb/s.
+- **Audio:** 48 kHz 24-bit.
+
+## Transcripts and summaries
+
+After each take (`--no-post` to skip), the mic is transcribed with word-level timings, and a summary is written to `summary.md`, including restarts and false starts.
+- With an xAI key (Settings ⌘, in the app, `snatch config xai-key KEY`, or `XAI_API_KEY`), both use xAI. Transcription goes to `POST /v1/stt`. The summary model is set with `SNATCH_XAI_MODEL` (default `grok-4`).
+- Without a key, both run on-device with Apple's SpeechAnalyzer and Foundation Models.
+- To re-run a take, or switch provider: `snatch transcribe N --provider xai|apple`.
+
+## MCP (Claude Code and other agents)
+
+```sh
+claude mcp add snatch-cam -- /path/to/snatch-cam/.build/release/snatch mcp
+```
+
+Tools:
+- **Sources and projects:** `list_sources`, `list_projects`, `create_project`, `switch_project`, `get_scene`, `update_scene`.
+- **Recording:** `start_recording` (with `max_seconds` as a safety stop), `stop_recording`, `get_status`, `add_marker`, `get_preview_frame` (a JPEG of the screen or camera).
+- **Takes:** `list_takes`, `get_take`, `rate_take`, `trash_take`.
+- **Transcripts:** `transcribe_take`, `get_transcript`, `search_transcripts`.
+- **Maintenance:** `rescan_project`, `recover_takes`.
+
+Interrupted takes are recovered automatically when the server starts.
+
+When Snatch Cam.app is running, `snatch mcp` relays to it over 127.0.0.1. The endpoint and token are in `~/Library/Application Support/Snatch Cam/mcp-endpoint.json` (mode 0600). Otherwise `snatch mcp` runs its own engine, and permissions then belong to whatever launched it (the terminal, or Claude Code).
+
+## Reliability
+
+| What | How |
+|---|---|
+| One clock | Everything is timestamped on the host clock. t0 is set 0.5 s in the future, after every source is delivering, so every file starts at exactly 0. |
+| Audio drift | Each audio device is resampled onto the host clock (`DriftCorrector`). The Volt 1 runs at −68 ppm, which would otherwise slip ~245 ms per hour. |
+| Constant frame rate | Screen frames are paced onto exact 1/fps slots. When the screen is idle, the last frame is repeated. |
+| Crash safety | Movies are fragmented every 2 s and WAV headers are patched every second. `snatch recover` (automatic in MCP) finishes interrupted takes. |
+| Frame rate match | If the camera runs at 29.97 or 59.94, the screen is paced at the same NTSC rate, and timecode tracks carry the matching frame duration. One rate per take means Resolve never drops or repeats frames. |
+| Sleep | While recording, the Mac and its displays are kept awake. Sleeping displays are woken before a take, because a sleeping display disappears from the display list. |
+| System audio timing | Tap timestamps are shifted by the output device's latency (28 ms on MacBook speakers), so SYSTEM.wav lines up with when sound is heard. Measured mic vs. system: 0.3 ms. |
+| Health | `snatch record` shows each source's fps, encoder backlog, peaks and disk time left, with warnings. They are saved into the take's `problems`. |
+
+## Dev tools
+
+- `snatch selftest-drift [--clicks] [--ppm -68]`: runs the resampler against a simulated drifting device.
+- `snatch tap-probe`: counts system-audio callbacks per 250 ms.
+- `scripts/verify-take.sh DIR`: checks per-file duration, frames, gaps and timecode.
+- `scripts/crash-test.sh DIR SECS -- …`: runs a take and `kill -9`s it after SECS seconds.
+- `scripts/unique-frames.sh FILE`: counts frames whose content actually changed (true content fps).
+- `SNATCH_HOME=/tmp/x snatch …`: uses a throwaway library.
+
+## Error reporting (Sentry Local)
+
+The app reports crashes, app hangs, and every error shown in the bottom message bar to Sentry (`Sources/RecorderApp/Telemetry.swift`). By default it sends only to Sentry Local on this machine, so nothing leaves the Mac:
+
+```
+sentry local serve --open        # receiver on localhost:8969, plus the web UI
+open "dist/Snatch Cam.app" --args --sentry-test   # send a test error
+```
+
+Set `SENTRY_DSN` to also send to a real Sentry project, and `SENTRY_DEBUG=1` for SDK logs. The message bar's copy button copies the error with the app and macOS versions.

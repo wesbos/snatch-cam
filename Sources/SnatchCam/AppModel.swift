@@ -1,0 +1,340 @@
+import AVFoundation
+import CoreImage
+import Observation
+import SnatchCore
+import SwiftUI
+
+enum GridMode: String, CaseIterable { case off, thirds, center, safe }
+
+/// UI state over SnatchController. Everything the window shows comes from here.
+@MainActor @Observable
+final class AppModel {
+    let library: Library
+    let controller: SnatchController
+
+    var projects: [Project] = []
+    var project: Project?
+    var catalog: [SourceInfo] = []
+    var takes: [TakeRecord] = []
+
+    var recording = false
+    var takeNumber: Int?
+    var recordStart: Date?
+    var elapsed: TimeInterval = 0
+    var health: TakeHealth?
+    var busy = false
+    var message: String?
+    var lastProblems: [String] = []
+
+    /// Show an error in the message bar and report it.
+    func fail(_ error: Error, _ context: String = "app") {
+        message = "\(error)"; lastProblems = []
+        Telemetry.capture(error, context)
+    }
+
+    var previewsOn = true
+    var previewOff: Set<String> = []
+    var grid: GridMode = .thirds
+    var frames: [String: CGImage] = [:]
+    /// Meter levels with peak decay (dBFS), by output name.
+    var meters: [String: Double] = [:]
+    /// Smoothed written fps per video output, for the tile chips.
+    var fps: [String: Double] = [:]
+
+    var showTakes = false
+    var showProjects = false
+    var showPermissions = false
+    /// Headless snapshot runs never show sheets.
+    var snapshotting = CommandLine.arguments.contains("--snapshot")
+    /// Re-read each tick so the header shield reflects changes made in System Settings.
+    var permissionsMissing = !Permission.requiredGranted
+
+    /// MCP for agents, served by the app so agents and the window share one engine.
+    private var mcpHTTP: MCPHTTPServer?
+    var mcpPort: UInt16? { mcpHTTP?.port }
+
+    private let ci = CIContext(options: [.cacheIntermediates: false])
+    private var ticker: Timer?
+    private var tick = 0
+
+    init() throws {
+        library = try Library()
+        controller = SnatchController(library: library)
+        reload()
+    }
+
+    // MARK: Data
+
+    func reload() {
+        projects = (try? library.projects()) ?? []
+        project = try? library.currentProject()
+        // Sources are armed per project, so there must always be one: reuse the last used, or start one.
+        if project == nil {
+            if let last = projects.first { try? library.setCurrent(last.id) }
+            else {
+                let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+                _ = try? library.createProject(name: "Recording \(f.string(from: Date()))")
+            }
+            projects = (try? library.projects()) ?? []
+            project = try? library.currentProject()
+        }
+        catalog = SourceCatalog.all()
+        takes = project.flatMap { try? library.takes(project: $0.id) } ?? []
+    }
+
+    var scene: SnatchCore.Scene { project?.scene ?? SnatchCore.Scene() }
+
+    /// Recover crashed takes, then start monitoring so previews and meters are live.
+    func launch() async {
+        await PowerAssertion.wakeDisplays(expecting: 1, timeout: 3)
+        let recovered = await controller.recoverAll()
+        if !recovered.isEmpty { message = "Recovered \(recovered.count) interrupted take\(recovered.count == 1 ? "" : "s")" }
+        reload()
+        // Ask for permissions in one place first; starting the captures would fire the prompts in random order.
+        let firstRun = !UserDefaults.standard.bool(forKey: "onboarded")
+        if !snapshotting { UserDefaults.standard.set(true, forKey: "onboarded") }
+        if !Permission.requiredGranted || (firstRun && !snapshotting) { showPermissions = true }
+        if Permission.requiredGranted { await restartMonitoring() }
+        startTicker()
+        let http = MCPHTTPServer(mcp: MCPServer(controller: controller))
+        do { try http.start(); mcpHTTP = http } catch { message = "MCP server: \(error)"; Telemetry.capture(error, "mcp") }
+    }
+
+    func shutdown() { mcpHTTP?.stop() }
+
+    /// Follows changes made by agents over MCP (they drive the same controller).
+    private func syncWithController() {
+        let live = controller.isRecording
+        if live && !recording {
+            let st = controller.status()
+            recording = true; takeNumber = st.take
+            recordStart = Date().addingTimeInterval(-(st.health?.elapsedSeconds ?? 0))
+            reload()
+        } else if !live && recording && !busy {
+            recording = false; recordStart = nil; takeNumber = nil; health = nil
+            reload()
+            Task { await restartMonitoring() }
+        }
+    }
+
+    func restartMonitoring() async {
+        guard !recording else { return }
+        catalog = SourceCatalog.all()
+        // Opening a capture without its permission makes macOS show its prompt again on every retry. Only the
+        // permissions screen asks.
+        let blocked = neededPermissions.filter { $0.status != .granted }
+        if !blocked.isEmpty {
+            await controller.stopMonitoring()
+            permissionsMissing = true
+            monitorError = "\(blocked.map(\.title).joined(separator: ", ")) not allowed — open Permissions (shield icon or File › Permissions…)"
+            return
+        }
+        do { try await controller.startMonitoring(); monitorError = nil } catch is CancellationError {} catch { monitorError = "\(error)"; Telemetry.capture(error, "monitor") }
+    }
+
+    /// The permissions the armed sources need.
+    var neededPermissions: [Permission] {
+        var p: [Permission] = []
+        if !scene.outputs(.display).isEmpty { p.append(.screen) }
+        if !scene.outputs(.camera).isEmpty { p.append(.camera) }
+        if !scene.outputs(.microphone).isEmpty { p.append(.microphone) }
+        return p
+    }
+
+    /// Why monitoring isn't running (e.g. a scene device is unplugged). Retried as devices come and go.
+    var monitorError: String?
+
+    // MARK: Sources
+
+    /// Which connected device each output is using now.
+    var resolved: [String: SnatchCore.Scene.Match] { scene.resolve(catalog: catalog) }
+
+    /// The scene output recording this device, if it is armed.
+    func output(for s: SourceInfo) -> SceneOutput? {
+        if s.kind == .systemAudio { return scene.outputs(.systemAudio).first }
+        let r = resolved
+        return scene.outputs(s.kind).first { r[$0.key]?.source.id == s.id }
+    }
+
+    func isArmed(_ s: SourceInfo) -> Bool { output(for: s) != nil }
+
+    /// How a stored source was found now (to show the "re-matched" link icon).
+    func matchTier(_ s: SourceInfo) -> MatchTier? {
+        guard let o = output(for: s), o.kind != .systemAudio else { return nil }
+        return resolved[o.key]?.tier
+    }
+
+    /// Arms/disarms a device. Any number of each kind can be armed; each becomes its own file.
+    func toggle(_ s: SourceInfo) {
+        guard !recording else { return }
+        guard var p = project else { message = "No project — create one with ⌘P"; return }
+        if let o = output(for: s) { p.scene.remove(o.key) } else { p.scene.add(s) }
+        do {
+            try library.updateScene(p.scene, project: p.id)
+            project = p
+            Task { await restartMonitoring() }
+        } catch { fail(error) }
+    }
+
+    /// Embeds an audio output in a movie, or takes it out.
+    func setEmbedded(_ audio: SceneOutput, in video: SceneOutput, _ on: Bool) {
+        updateScene { $0.setEmbedded(audio.key, in: video.key, on) }
+    }
+
+    /// Edits the scene (settings popover). Saved at once; monitoring restarts after edits settle, so Record can
+    /// still reuse the open captures.
+    func updateScene(_ change: (inout SnatchCore.Scene) -> Void) {
+        guard var p = project, !recording else { return }
+        change(&p.scene)
+        do { try library.updateScene(p.scene, project: p.id); project = p } catch { message = "\(error)"; return }
+        sceneEdit?.cancel()
+        sceneEdit = Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            if !Task.isCancelled { await restartMonitoring() }
+        }
+    }
+    private var sceneEdit: Task<Void, Never>?
+
+    func addMarker() {
+        guard recording else { return }
+        if let m = try? controller.addMarker() { message = "Marker at \(duration(m.seconds))"; lastProblems = [] }
+    }
+
+    /// Stop and mark the take bad in one go (⌥⌘B).
+    func stopAsBad() {
+        guard recording, !busy else { return }
+        let n = takeNumber
+        toggleRecording()
+        Task {
+            while recording || busy { try? await Task.sleep(for: .milliseconds(50)) }
+            if let n, let p = project, let t = try? library.take(number: n, project: p.id) { rate(t, .bad) }
+        }
+    }
+
+    func switchProject(_ p: Project) {
+        guard !recording else { message = "Stop recording first"; return }
+        try? library.setCurrent(p.id)
+        reload()
+        frames = [:]
+        Task { await restartMonitoring() }
+    }
+
+    func createProject(_ name: String) {
+        guard !recording else { return }
+        do {
+            _ = try library.createProject(name: name)
+            reload()
+            Task { await restartMonitoring() }
+        } catch { fail(error) }
+    }
+
+    // MARK: Recording
+
+    func toggleRecording() {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            if recording {
+                do {
+                    let s = try await controller.stop()
+                    lastProblems = s.problems
+                    message = s.problems.isEmpty ? String(format: "Take %03d saved · %@", s.take, duration(s.durationSeconds ?? 0))
+                                                 : "Take \(s.take) saved with \(s.problems.count) problem\(s.problems.count == 1 ? "" : "s")"
+                    if !s.problems.isEmpty { Telemetry.capture(message: message ?? "", problems: s.problems, "take") }
+                    controller.processInBackground(folder: s.folder)
+                } catch { fail(error) }
+                recording = false; recordStart = nil; takeNumber = nil; health = nil
+                reload()
+                await restartMonitoring()
+            } else {
+                do {
+                    let s = try await controller.start()
+                    recording = true; recordStart = Date(); takeNumber = s.take; message = nil; lastProblems = []
+                    reload()
+                } catch { fail(error) }
+            }
+        }
+    }
+
+    // MARK: Live updates
+
+    private func startTicker() {
+        ticker?.invalidate()
+        ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 12, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.onTick() }
+        }
+    }
+
+    private func onTick() {
+        tick += 1
+        syncWithController()
+        if let start = recordStart { elapsed = Date().timeIntervalSince(start) } else { elapsed = 0 }
+        if previewsOn, let s = controller.liveSession {
+            // Smaller previews when there are many tiles: each is converted 12 times a second.
+            let width: CGFloat = scene.videos.count > 2 ? 960 : 1280
+            for v in scene.videos where !previewOff.contains(v.key) {
+                if let pb = s.latestFrame(v.name) { frames[v.key] = image(pb, maxWidth: width) }
+            }
+        }
+        // Meters: fast, with a ~20 dB/s fall so peaks stay readable.
+        if let peaks = controller.liveSession?.meterPeaks() {
+            for (k, v) in peaks { meters[k] = max(v, (meters[k] ?? -120) - 20.0 / 12) }
+        } else { meters = [:] }
+        // Health is cumulative-delta based: read it once a second.
+        if tick % 12 == 0 {
+            let missing = !Permission.requiredGranted
+            if missing != permissionsMissing { permissionsMissing = missing }
+            health = controller.liveSession?.health()
+            // Skip the first second: a read just before t0 measures 0 fps and would drag the average down.
+            if let h = health, h.elapsedSeconds > 1 {
+                for v in h.video { fps[v.name] = fps[v.name].map { $0 * 0.5 + v.writtenFPS * 0.5 } ?? v.writtenFPS }
+            }
+            if !recording { fps = [:] }
+            if tick % 36 == 0 {
+                let now = SourceCatalog.all()
+                let changed = now.map(\.id) != catalog.map(\.id)
+                catalog = now
+                if !recording {
+                    takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
+                    // An agent switched project or edited the scene: follow it.
+                    if let p = try? library.currentProject(), p.id != project?.id || (try? JSONEncoder().encode(p.scene)) != (try? JSONEncoder().encode(scene)) {
+                        reload(); frames = [:]
+                        Task { await restartMonitoring() }
+                    }
+                    // A device came back (or a display woke): try monitoring again.
+                    if monitorError != nil && changed { Task { await restartMonitoring() } }
+                }
+            }
+        }
+    }
+
+    private func image(_ pb: CVPixelBuffer, maxWidth: CGFloat) -> CGImage? {
+        var img = CIImage(cvPixelBuffer: pb)
+        let scale = min(1, maxWidth / img.extent.width)
+        if scale < 1 { img = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) }
+        return ci.createCGImage(img, from: img.extent)
+    }
+
+    func duration(_ s: Double) -> String {
+        let t = Int(s)
+        return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60) : String(format: "%d:%02d", t / 60, t % 60)
+    }
+
+    var elapsedText: String {
+        let t = Int(elapsed)
+        return String(format: "%02d:%02d:%02d", t / 3600, t / 60 % 60, t % 60)
+    }
+
+    // MARK: Takes
+
+    func rate(_ t: TakeRecord, _ r: TakeRating?) {
+        _ = try? library.rate(take: t, t.rating == r ? nil : r)
+        takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
+    }
+
+    func trash(_ t: TakeRecord) {
+        _ = try? library.trash(take: t)
+        takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
+    }
+}

@@ -1,0 +1,510 @@
+import SnatchCore
+import AppKit
+import SwiftUI
+
+struct MainView: View {
+    @Bindable var model: AppModel
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Header(model: model)
+            HStack(spacing: 0) {
+                Sidebar(model: model)
+                VStack(spacing: 0) {
+                    Previews(model: model)
+                    if let msg = model.message { MessageBar(text: msg, problems: model.lastProblems) { model.message = nil } }
+                    else if let err = model.monitorError, !model.recording { MessageBar(text: err, problems: []) { model.monitorError = nil } }
+                }
+            }
+            Footer(model: model)
+        }
+        .background(Theme.bg)
+        .task {
+            let a = CommandLine.arguments
+            if let i = a.firstIndex(of: "--open"), i + 1 < a.count, a[i + 1] == "settings" { openSettings() }
+        }
+        .foregroundStyle(Theme.text)
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Header
+
+struct Header: View {
+    @Bindable var model: AppModel
+    var body: some View {
+        HStack(spacing: 6) {
+            Button { model.showProjects.toggle() } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "folder").font(.system(size: 13))
+                    Text(model.project?.name ?? "No project").font(Theme.ui(13, .medium))
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.muted)
+                }
+                .padding(.horizontal, 8).frame(height: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Switch project ⌘P")
+            .popover(isPresented: $model.showProjects, arrowEdge: .bottom) { ProjectSwitcher(model: model) }
+
+            if model.recording, let n = model.takeNumber {
+                HStack(spacing: 6) {
+                    Circle().fill(Theme.red).frame(width: 7, height: 7)
+                    Text("Take \(n)").font(Theme.mono(12)).foregroundStyle(Theme.redText)
+                }
+                .padding(.leading, 6)
+            }
+            Spacer()
+            if let port = model.mcpPort {
+                HStack(spacing: 4) {
+                    Image(systemName: "powerplug").font(.system(size: 12))
+                    Circle().fill(Theme.green).frame(width: 6, height: 6)
+                }
+                .foregroundStyle(Theme.muted).frame(height: 28).padding(.horizontal, 6)
+                .help("MCP server on 127.0.0.1:\(port) — agents connect with `snatch mcp`")
+            }
+            if model.permissionsMissing {
+                IconButton(symbol: "lock.shield", label: "Permissions needed", tint: Theme.amber) { model.showPermissions = true }
+            }
+            IconButton(symbol: model.previewsOn ? "eye" : "eye.slash", label: model.previewsOn ? "Hide previews ⌘\\" : "Show previews ⌘\\",
+                       tint: model.previewsOn ? Theme.muted : Theme.amber) { model.previewsOn.toggle() }
+            IconButton(symbol: "film.stack", label: "Takes ⌘T", badge: "\(model.takes.count)") { model.showTakes = true }
+            IconButton(symbol: "folder.badge.gearshape", label: "Open project folder") {
+                if let f = model.project?.folder { NSWorkspace.shared.open(URL(fileURLWithPath: f)) }
+            }
+        }
+        .padding(.leading, 78).padding(.trailing, 10)   // room for the traffic lights
+        .frame(height: 44)
+        .background(Theme.panel)
+        .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
+    }
+}
+
+// MARK: - Sidebar
+
+struct Sidebar: View {
+    @Bindable var model: AppModel
+    var body: some View {
+        MaybeScroll {
+            VStack(alignment: .leading, spacing: 0) {
+                group("display", "Displays", model.catalog.filter { $0.kind == .display })
+                group("video", "Cameras", model.catalog.filter { $0.kind == .camera })
+                group("mic", "Audio", model.catalog.filter { $0.kind == .microphone } + model.catalog.filter { $0.kind == .systemAudio })
+            }
+            .padding(.bottom, 12)
+        }
+        .frame(width: 256)
+        .background(Theme.panel)
+        .overlay(alignment: .trailing) { Theme.line.frame(width: 1) }
+    }
+
+    @ViewBuilder func group(_ symbol: String, _ label: String, _ sources: [SourceInfo]) -> some View {
+        Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(Theme.muted)
+            .frame(height: 28).padding(.leading, 16).padding(.top, 10)
+            .help(label).accessibilityLabel(label)
+        ForEach(sources, id: \.id) { s in SourceRow(model: model, source: s) }
+    }
+}
+
+struct SourceRow: View {
+    @Bindable var model: AppModel
+    let source: SourceInfo
+    @State private var hover = false
+    @State private var showSettings = false
+
+    var output: SceneOutput? { model.output(for: source) }
+    var armed: Bool { output != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Button { model.toggle(source) } label: {
+                    ZStack {
+                        Circle().strokeBorder(armed ? Theme.red : Theme.off, lineWidth: 1.5)
+                        if armed { Circle().fill(Theme.red).frame(width: 8, height: 8) }
+                    }
+                    .frame(width: 18, height: 18)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.recording)
+                .accessibilityLabel("\(armed ? "Disarm" : "Arm") \(source.name)")
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(shortName).font(Theme.ui(13, .medium)).foregroundStyle(armed ? Theme.text : Theme.muted)
+                        .lineLimit(1).truncationMode(.tail)
+                    // The file it records to, once armed (several of a kind are told apart by this).
+                    if let o = output {
+                        Text(o.name + (o.isVideo ? ".mov" : ".wav")).font(Theme.mono(10)).foregroundStyle(Theme.faint).lineLimit(1)
+                        if o.isAudio { LevelBar(dbfs: model.meters[o.name], height: 2).padding(.top, 3).padding(.bottom, 2) }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if armed, let tier = model.matchTier(source), tier != .exact {
+                    Image(systemName: "link").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.blue)
+                        .help("Device moved; found again by \(tier == .vendorModel ? "model" : "name")")
+                }
+                Text(spec).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                if let o = output, (hover || showSettings) && !model.recording {
+                    Button { showSettings = true } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.muted)
+                            .frame(width: 22, height: 22).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(source.name) settings")
+                    .popover(isPresented: $showSettings, arrowEdge: .trailing) { SourceSettings(model: model, key: o.key) }
+                }
+            }
+            .frame(minHeight: 32)
+            if let o = output, o.isVideo, !model.scene.audios.isEmpty {
+                AudioRoute(model: model, video: o).padding(.leading, 28).padding(.bottom, 6)
+            }
+        }
+        .padding(.leading, 10).padding(.trailing, 12)
+        .background(RoundedRectangle(cornerRadius: 6).fill(hover ? Theme.rowHover : .clear))
+        .padding(.horizontal, 6)
+        .onHover { hover = $0 }
+    }
+
+    var shortName: String { Self.shortName(source) }
+
+    /// "Volt 1", "MacBook Pro Mic", "CAP 4K", "System".
+    static func shortName(_ source: SourceInfo) -> String {
+        if source.kind == .systemAudio { return "System" }
+        return source.name.replacingOccurrences(of: "Live Streamer ", with: "").replacingOccurrences(of: " Microphone", with: " Mic")
+            .replacingOccurrences(of: " Camera", with: "")
+    }
+
+    /// "5K·60", "4K", "↻" for rotated displays.
+    var spec: String {
+        let nums = source.detail.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        switch source.kind {
+        case .display:
+            guard nums.count >= 3 else { return "" }
+            let k = Self.resolution(max(nums[0], nums[1]))
+            return "\(k)·\(nums[2])" + (source.detail.contains("rotated") ? " ↻" : "")
+        case .camera:
+            guard nums.count >= 2 else { return "" }
+            return Self.resolution(max(nums[0], nums[1]))
+        default: return ""
+        }
+    }
+
+    static func resolution(_ longEdge: Int) -> String {
+        switch longEdge {
+        case 5000...: "5K"
+        case 3800...: "4K"
+        case 2500...: "1440"
+        case 1900...: "1080"
+        default: "\(longEdge)"
+        }
+    }
+}
+
+/// Which audio is embedded in a movie: one toggle per audio output. Lit = in this file, in sync with its picture.
+/// The audio is always recorded to its own WAV as well; this only decides what the movie carries.
+struct AudioRoute: View {
+    @Bindable var model: AppModel
+    let video: SceneOutput
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: video.audio.isEmpty ? "speaker.slash" : "speaker.wave.2")
+                .font(.system(size: 10)).foregroundStyle(video.audio.isEmpty ? Theme.faint : Theme.muted)
+                .frame(width: 14)
+                .help(video.audio.isEmpty ? "\(video.name).mov has no audio" : "Audio embedded in \(video.name).mov")
+            ForEach(model.scene.audios) { a in
+                let on = video.audio.contains(a.key)
+                Button { model.setEmbedded(a, in: video, !on) } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: a.kind == .systemAudio ? "desktopcomputer" : "mic").font(.system(size: 9, weight: .semibold))
+                        Text(SourceRow.shortName(a.source)).font(Theme.ui(10, .semibold)).lineLimit(1)
+                    }
+                    .foregroundStyle(on ? Theme.text : Theme.faint)
+                    .padding(.horizontal, 6).frame(height: 18)
+                    .background(Capsule().fill(on ? Theme.blue.opacity(0.28) : Color.clear))
+                    .overlay(Capsule().strokeBorder(on ? Theme.blue.opacity(0.7) : Theme.off, lineWidth: 1))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.recording)
+                .help(on ? "\(a.source.name) is embedded in \(video.name).mov, in sync. Click to leave it out."
+                         : "\(a.source.name) is not in \(video.name).mov (still recorded to \(a.name).wav). Click to embed it.")
+                .accessibilityLabel("\(SourceRow.shortName(a.source)) in \(video.name)")
+                .accessibilityValue(on ? "on" : "off")
+            }
+        }
+    }
+}
+
+// MARK: - Previews
+
+struct Previews: View {
+    @Bindable var model: AppModel
+    var body: some View {
+        GeometryReader { g in
+            let tiles = activeTiles
+            let (cols, w) = Self.layout(count: tiles.count, in: CGSize(width: g.size.width - 16, height: g.size.height - 16))
+            let rows = stride(from: 0, to: tiles.count, by: max(1, cols)).map { Array(tiles[$0..<min($0 + cols, tiles.count)]) }
+            VStack(spacing: 8) {
+                ForEach(rows, id: \.first?.key) { row in
+                    HStack(spacing: 8) {
+                        ForEach(row) { o in PreviewTile(model: model, output: o).frame(width: w, height: w * 9 / 16) }
+                    }
+                }
+            }
+            .frame(width: g.size.width, height: g.size.height)
+            .overlay {
+                if tiles.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "record.circle").font(.system(size: 28)).foregroundStyle(Theme.faint)
+                        Text(model.project == nil ? "Create a project to start" : "Arm a display or camera on the left")
+                            .font(Theme.ui(12)).foregroundStyle(Theme.muted)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cameras first, then displays.
+    var activeTiles: [SceneOutput] { model.scene.outputs(.camera) + model.scene.outputs(.display) }
+
+    /// The column count that makes 16:9 tiles largest.
+    static func layout(count: Int, in size: CGSize) -> (cols: Int, width: CGFloat) {
+        guard count > 0 else { return (1, 0) }
+        var best = (1, CGFloat(0))
+        for cols in 1...count {
+            let rows = (count + cols - 1) / cols
+            let w = min((size.width - CGFloat(cols - 1) * 8) / CGFloat(cols), ((size.height - CGFloat(rows - 1) * 8) / CGFloat(rows)) * 16 / 9)
+            if w > best.1 { best = (cols, w) }
+        }
+        return best
+    }
+}
+
+struct PreviewTile: View {
+    @Bindable var model: AppModel
+    let output: SceneOutput
+
+    var key: String { output.key }
+    var isCamera: Bool { output.kind == .camera }
+    var visible: Bool { model.previewsOn && !model.previewOff.contains(key) }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10).fill(Theme.tile)
+            if visible, let img = model.frames[key] {
+                Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit)
+                    .overlay { if isCamera { GridOverlay(mode: model.grid) } }
+            } else if !visible {
+                Image(systemName: "eye.slash").font(.system(size: 26, weight: .light)).foregroundStyle(Theme.faint).accessibilityLabel("Preview off")
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(model.recording ? Theme.red.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+        .overlay(alignment: .topLeading) { Chip(text: output.name).padding(10) }
+        .overlay(alignment: .bottomLeading) { Chip(text: stats, mono: true, color: Theme.chipText).padding(10) }
+        .overlay(alignment: .bottomTrailing) { Chip(text: audioText, color: output.audio.isEmpty ? Theme.muted : Theme.chipText).padding(10).help("Audio embedded in \(output.name).mov") }
+        .overlay(alignment: .topTrailing) {
+            HStack(spacing: 2) {
+                if isCamera {
+                    IconButton(symbol: "squareshape.split.3x3", label: "Grid: \(model.grid.rawValue)",
+                               tint: model.grid == .off ? Theme.chipText : Theme.blue) {
+                        let all = GridMode.allCases
+                        model.grid = all[(all.firstIndex(of: model.grid)! + 1) % all.count]
+                    }
+                }
+                IconButton(symbol: model.previewOff.contains(key) ? "eye.slash" : "eye", label: "Preview", tint: Theme.chipText) {
+                    if model.previewOff.contains(key) { model.previewOff.remove(key) } else { model.previewOff.insert(key) }
+                }
+            }
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color(hex: 0x0B0B0D, opacity: 0.72)))
+            .padding(10)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(output.name) preview")
+    }
+
+    /// "♪ MIC + SYSTEM", or "no audio".
+    var audioText: String {
+        let names = output.audio.compactMap { model.scene[$0].map { SourceRow.shortName($0.source) } }
+        return names.isEmpty ? "no audio" : "♪ " + names.joined(separator: " + ")
+    }
+
+    var stats: String {
+        let o = output
+        if model.recording, let v = model.health?.video.first(where: { $0.name == o.name }) {
+            return String(format: "● %.2f · %d drop%@", model.fps[o.name] ?? v.writtenFPS, v.dropped, v.encoderBacklog > 2 ? " · q\(v.encoderBacklog)" : "")
+        }
+        let codec = o.codec == .proresProxy ? "PRORES" : o.codec == .proresLT ? "PRORES LT" : o.codec.rawValue.uppercased()
+        if isCamera {
+            let cam = model.resolved[o.key]?.source
+            return "\(cam.map { SourceRow.resolution(Self.longEdge($0.detail)) } ?? "") · \(codec)"
+        }
+        let size = o.size.map { "\($0[0])×\($0[1])" } ?? (o.maxLongEdge.map { "≤\($0)" } ?? "native")
+        return "\(size) · \(o.fps) · \(codec)"
+    }
+
+    static func longEdge(_ detail: String) -> Int {
+        let n = detail.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        return n.count >= 2 ? max(n[0], n[1]) : 0
+    }
+}
+
+struct GridOverlay: View {
+    let mode: GridMode
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, h = g.size.height
+            Path { p in
+                switch mode {
+                case .thirds:
+                    for f in [1.0 / 3, 2.0 / 3] {
+                        p.move(to: CGPoint(x: w * f, y: 0)); p.addLine(to: CGPoint(x: w * f, y: h))
+                        p.move(to: CGPoint(x: 0, y: h * f)); p.addLine(to: CGPoint(x: w, y: h * f))
+                    }
+                case .center:
+                    p.move(to: CGPoint(x: w / 2, y: 0)); p.addLine(to: CGPoint(x: w / 2, y: h))
+                    p.move(to: CGPoint(x: 0, y: h / 2)); p.addLine(to: CGPoint(x: w, y: h / 2))
+                    p.addEllipse(in: CGRect(x: w / 2 - 36, y: h / 2 - 36, width: 72, height: 72))
+                case .safe:
+                    p.addRect(CGRect(x: w * 0.05, y: h * 0.05, width: w * 0.9, height: h * 0.9))
+                case .off: break
+                }
+            }
+            .stroke(Color.white.opacity(0.3), style: StrokeStyle(lineWidth: 1, dash: mode == .safe ? [4, 3] : []))
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Footer
+
+struct Footer: View {
+    @Bindable var model: AppModel
+    var body: some View {
+        HStack(spacing: 20) {
+            VStack(spacing: model.scene.audios.count > 2 ? 4 : 7) {
+                ForEach(model.scene.audios.prefix(4)) { a in
+                    meter(a.kind == .systemAudio ? "desktopcomputer" : "mic", a.name)
+                        .help("\(SourceRow.shortName(a.source)) → \(a.name).wav")
+                }
+            }
+            .frame(maxWidth: 240)
+            Spacer()
+            HStack(spacing: 14) {
+                Button { model.toggleRecording() } label: {
+                    ZStack {
+                        Circle().strokeBorder(Theme.text, lineWidth: 2)
+                        if model.recording { RoundedRectangle(cornerRadius: 3).fill(Theme.red).frame(width: 16, height: 16) }
+                        else { Circle().fill(Theme.red).frame(width: 32, height: 32) }
+                    }
+                    .frame(width: 44, height: 44)
+                    .opacity(model.busy ? 0.5 : 1)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.busy || model.project == nil || model.scene.isEmpty)
+                .help(model.recording ? "Stop recording ⌥⌘R" : "Start recording ⌥⌘R")
+                .accessibilityLabel(model.recording ? "Stop recording" : "Start recording")
+                Text(model.elapsedText).font(Theme.mono(22, .medium))
+                    .foregroundStyle(model.recording ? Theme.redText : Theme.muted)
+                    .frame(minWidth: 112, alignment: .leading)
+            }
+            Spacer()
+            HStack(spacing: 14) {
+                let load = model.scene.encoderLoad
+                if load > 0 {
+                    stat("cpu", "\(Int((load * 100).rounded()))%", tip: Self.loadTip(load),
+                         color: load >= 1 ? Theme.red : load > 0.85 ? Theme.amber : Theme.muted)
+                }
+                if let m = model.health?.diskMinutesLeft {
+                    stat("internaldrive", m >= 60 ? "\(Int(m / 60))h" : "\(Int(m))m", tip: "Recording time left on disk", color: m < 15 ? Theme.red : Theme.muted)
+                }
+                health
+            }
+            .frame(maxWidth: 240, alignment: .trailing)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 64)
+        .background(Theme.panel)
+        .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+    }
+
+    static func loadTip(_ load: Double) -> String {
+        let head = "Video encoder load, estimated from the outputs' sizes and frame rates (100% = what this Mac's media engine kept up with in testing)."
+        if load >= 1 { return head + "\nOver the limit: frames will queue up and motion can stutter. Lower a display's size to 2560, use 30 fps, or record a screen as ProRes (separate engine, much larger files)." }
+        if load > 0.85 { return head + "\nClose to the limit: watch the encoder warnings while recording." }
+        return head
+    }
+
+    @ViewBuilder func meter(_ symbol: String, _ name: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Theme.muted).frame(width: 14)
+            LevelBar(dbfs: model.meters[name])
+        }
+    }
+
+    func stat(_ symbol: String, _ text: String, tip: String, color: Color = Theme.muted) -> some View {
+        HStack(spacing: 6) { Image(systemName: symbol).font(.system(size: 12)); Text(text).font(Theme.mono(12)) }
+            .foregroundStyle(color).help(tip)
+    }
+
+    @ViewBuilder var health: some View {
+        let warnings = model.health?.warnings ?? []
+        if !warnings.isEmpty {
+            stat("exclamationmark.triangle", "\(warnings.count)", tip: warnings.joined(separator: "\n"), color: Theme.amber)
+        } else if model.recording {
+            let dropped = model.health?.video.map(\.dropped).reduce(0, +) ?? 0
+            stat("checkmark.circle", "\(dropped) drop", tip: "No dropped frames, encoders keeping up", color: dropped == 0 ? Theme.green : Theme.red)
+        } else {
+            stat("checkmark.circle", "Ready", tip: "All sources matched", color: Theme.green)
+        }
+    }
+}
+
+struct MessageBar: View {
+    let text: String
+    let problems: [String]
+    let dismiss: () -> Void
+    @State private var copied = false
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: problems.isEmpty ? "info.circle" : "exclamationmark.triangle")
+                .foregroundStyle(problems.isEmpty ? Theme.muted : Theme.amber)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(text).font(Theme.ui(12))
+                ForEach(problems.prefix(4), id: \.self) { Text($0).font(Theme.ui(11)).foregroundStyle(Theme.muted) }
+                if problems.count > 4 {
+                    Text("+\(problems.count - 4) more (copy to see all)").font(Theme.ui(11)).foregroundStyle(Theme.muted)
+                }
+            }
+            .textSelection(.enabled)
+            Spacer()
+            IconButton(symbol: copied ? "checkmark" : "doc.on.doc", label: copied ? "Copied" : "Copy to clipboard", action: copy)
+            IconButton(symbol: "xmark", label: "Dismiss", action: dismiss)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(Theme.panel)
+        .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+    }
+
+    private func copy() {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? "dev"
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        var lines = [text]
+        lines += problems.map { "- \($0)" }
+        lines.append("")
+        lines.append("Snatch Cam \(version) · macOS \(os) · \(Date().formatted(.iso8601))")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        copied = true
+        Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+    }
+}

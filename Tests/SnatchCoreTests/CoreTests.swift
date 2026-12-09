@@ -1,0 +1,246 @@
+import AudioToolbox
+import CoreMedia
+import Foundation
+import Testing
+@testable import SnatchCore
+
+// MARK: - Helpers
+
+func tempDir() -> URL {
+    let u = FileManager.default.temporaryDirectory.appendingPathComponent("rec-tests-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+    return u
+}
+
+func floatBuffer(_ samples: [Float], pts: Double) -> CMSampleBuffer {
+    var asbd = AudioStreamBasicDescription(mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                                           mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
+    var fmt: CMAudioFormatDescription?
+    CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &fmt)
+    var s = samples
+    let bytes = s.count * 4
+    var block: CMBlockBuffer?
+    CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: bytes, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: bytes, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+    CMBlockBufferReplaceDataBytes(with: &s, blockBuffer: block!, offsetIntoDestination: 0, dataLength: bytes)
+    var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000), presentationTimeStamp: CMTime(seconds: pts, preferredTimescale: 1_000_000_000), decodeTimeStamp: .invalid)
+    var size = 4
+    var sb: CMSampleBuffer?
+    CMSampleBufferCreate(allocator: nil, dataBuffer: block, dataReady: true, makeDataReadyCallback: nil, refcon: nil, formatDescription: fmt, sampleCount: s.count, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sb)
+    return sb!
+}
+
+func int24Samples(_ sb: CMSampleBuffer) -> [Float] {
+    var len = 0; var ptr: UnsafeMutablePointer<CChar>?
+    CMBlockBufferGetDataPointer(sb.dataBuffer!, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &len, dataPointerOut: &ptr)
+    let b = UnsafeRawPointer(ptr!).assumingMemoryBound(to: UInt8.self)
+    return (0..<(len / 3)).map { i in Float(Int32(bitPattern: UInt32(b[i*3]) << 8 | UInt32(b[i*3+1]) << 16 | UInt32(b[i*3+2]) << 24) >> 8) / 8_388_608 }
+}
+
+// MARK: - Drift correction
+
+@Test func driftCorrectorLocksClicksToHostTime() throws {
+    // Device at −68 ppm; a click every device second. Corrected output must put each click at its host time.
+    let ppm = -68.0, fd = 48_000 * (1 + ppm / 1e6), t0 = 500.0
+    let dc = try DriftCorrector(sampleRate: 48_000, channels: 1)
+    var out: [Float] = []
+    var firstOut: Double?
+    var n = 0
+    while n < Int(fd * 20) {
+        let samples = (0..<480).map { (n + $0) % Int(fd) == 0 ? Float(0.9) : 0 }
+        if let o = dc.process(floatBuffer(samples, pts: t0 + Double(n) / fd + Double.random(in: -0.0002...0.0002))) {
+            if firstOut == nil { firstOut = o.presentationTimeStamp.seconds - t0 }
+            out += int24Samples(o)
+        }
+        n += 480
+    }
+    #expect(abs(dc.stats.devicePPM - ppm) < 3)
+    var worst = 0.0
+    for k in 1..<(out.count - 1) where out[k] > 0.3 && out[k] >= out[k - 1] && out[k] >= out[k + 1] {
+        let host = firstOut! + Double(k) / 48_000
+        let truth = (host * fd).rounded() / fd
+        if host > 5 { worst = max(worst, abs(host - truth)) }  // after the fit settles
+    }
+    #expect(worst < 50e-6, "click timing error \(worst * 1e6) µs")
+}
+
+@Test func driftCorrectorFillsHolesWithSilence() throws {
+    let dc = try DriftCorrector(sampleRate: 48_000, channels: 1)
+    var produced = 0
+    for i in 0..<200 where i != 100 {  // buffer 100 is lost: a 10 ms hole
+        if let o = dc.process(floatBuffer(Array(repeating: 0.1, count: 480), pts: 10 + Double(i) * 0.01)) { produced += CMSampleBufferGetNumSamples(o) }
+    }
+    #expect(dc.stats.discontinuities == 1)
+    #expect(dc.stats.insertedFrames == 480)
+    #expect(abs(produced - 200 * 480) < 40)  // timeline length preserved (minus resampler latency)
+}
+
+// MARK: - Library
+
+@Test func libraryProjectsTakesRatingsAndRescan() throws {
+    let home = tempDir()
+    let lib = try Library(home: home, root: home.appendingPathComponent("Projects"))
+    let a = try lib.createProject(name: "Course Intro")
+    _ = try lib.createProject(name: "Podcast")
+    #expect(try lib.currentProject()?.name == "Podcast")
+    #expect(try lib.findProject("cour")?.id == a.id)
+    #expect(throws: (any Error).self) { try lib.createProject(name: "course intro") }  // names are case-insensitive unique
+
+    // Take numbering continues past folders copied in by hand.
+    try FileManager.default.createDirectory(at: a.takesFolder.appendingPathComponent("004 manual"), withIntermediateDirectories: true)
+    let (num, folder) = try lib.newTakeFolder(in: a)
+    #expect(num == 5)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let m = TakeManifest(status: "complete", startedAt: Date(), startTimecode: "10:00:00:00", originHostSeconds: 1, durationSeconds: 12, files: [])
+    try m.save(to: folder)
+    let t = try lib.indexTake(folder: folder, project: a)
+    #expect(t.number == 5)
+
+    let rated = try lib.rate(take: t, .good, note: "keeper")
+    #expect(rated.rating == .good)
+    #expect(try TakeManifest.load(folder).rating == .good)  // sidecar carries the rating
+
+    // Wipe the index and rebuild it from disk.
+    try lib.db.run("DELETE FROM takes")
+    let r = try lib.rescan(project: a)
+    #expect(r.indexed == 1)
+    #expect(try lib.take(number: 5, project: a.id)?.note == "keeper")
+}
+
+@Test func transcriptSearch() throws {
+    let home = tempDir()
+    let lib = try Library(home: home, root: home.appendingPathComponent("Projects"))
+    let p = try lib.createProject(name: "P")
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, files: []).save(to: folder)
+    let t = try lib.indexTake(folder: folder, project: p)
+    let tr = Transcript(provider: "test", source: "MIC.wav", text: "Today we set up ScreenCaptureKit and record a take.", words: [])
+    try lib.saveTranscript(tr, summary: "Setup", take: t.id)
+    #expect(try lib.search("screencapturekit").count == 1)
+    #expect(try lib.search("\"record a take\"").count == 1)
+    #expect(try lib.search("banana").isEmpty)
+}
+
+// MARK: - Recovery
+
+@Test func fixWavUsesRealLength() throws {
+    // Header claims 0 data bytes (as after a crash before the first patch); 1000 frames + half a frame on disk.
+    let dir = tempDir()
+    let url = dir.appendingPathComponent("MIC.wav")
+    var h = Data()
+    func u16(_ v: UInt16) { var x = v.littleEndian; h.append(Data(bytes: &x, count: 2)) }
+    func u32(_ v: UInt32) { var x = v.littleEndian; h.append(Data(bytes: &x, count: 4)) }
+    h.append(Data("RIFF".utf8)); u32(0); h.append(Data("WAVE".utf8))
+    h.append(Data("fmt ".utf8)); u32(16); u16(1); u16(2); u32(48_000); u32(48_000 * 6); u16(6); u16(24)
+    h.append(Data("data".utf8)); u32(0)
+    h.append(Data(count: 1000 * 6 + 3))
+    try h.write(to: url)
+    let seconds = try Recovery.fixWav(url)
+    #expect(abs(seconds - 1000.0 / 48_000) < 1e-9)
+    let d = try Data(contentsOf: url)
+    #expect(d.count == 44 + 6000)
+    #expect(d[40..<44].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) } == 6000)
+}
+
+@Test func recoveryLeavesLiveTakesAlone() throws {
+    let dir = tempDir()
+    var m = TakeManifest(status: "recording", startedAt: Date(), startTimecode: "", originHostSeconds: 0, files: [])
+    m.pid = getpid()  // this process is alive and recording it
+    try m.save(to: dir)
+    #expect(Recovery.findInterrupted(under: dir).isEmpty)
+    m.pid = 999_999  // no such process: crashed
+    try m.save(to: dir)
+    #expect(Recovery.findInterrupted(under: dir) == [dir])
+}
+
+// MARK: - Scene and subtitles
+
+/// A fake device list: two identical-model displays, two cameras, two mics.
+private func fakeCatalog() -> [SourceInfo] {
+    func src(_ kind: SourceKind, _ id: String, _ name: String, model: String? = nil) -> SourceInfo {
+        SourceInfo(kind: kind, id: id, name: name, detail: "3840×2160 @ 60 Hz",
+                   fingerprint: DeviceFingerprint(exactID: "uuid-\(id)", vendorModel: model, name: name))
+    }
+    return [src(.display, "1", "BenQ RD280U", model: "benq-rd"), src(.display, "2", "BenQ RD280U", model: "benq-rd"),
+            src(.camera, "c1", "CAP 4K"), src(.camera, "c2", "Insta360 Link"),
+            src(.microphone, "m1", "Volt 1"), src(.microphone, "m2", "MacBook Pro Microphone")]
+}
+
+@Test func sceneRejectsUnknownOptions() {
+    var s = Scene()
+    #expect(throws: (any Error).self) { try s.apply(["screen_fsp": 30], catalog: []) }
+    #expect(throws: (any Error).self) { try s.apply(["mic": "Nope"], catalog: []) }
+    #expect((try? s.apply(["display": "BenQ", "screen_size": "native", "screen_fps": 60], catalog: fakeCatalog())) != nil)
+    #expect(s.outputs(.display).first?.maxLongEdge == nil && s.outputs(.display).first?.fps == 60)
+}
+
+@Test func scenesRecordSeveralOfAKindAndRouteAudio() throws {
+    let cat = fakeCatalog()
+    var s = Scene()
+    try s.apply(["display": ["1", "2"], "camera": "CAP 4K, Insta360", "mic": "Volt", "system_audio": true], catalog: cat)
+    #expect(s.videos.map(\.name) == ["SCREEN", "SCREEN 2", "TALKING HEAD", "CAMERA 2"])
+    #expect(s.audios.map(\.name) == ["MIC", "SYSTEM"])
+    // New audio goes into every movie by default.
+    #expect(s.videos.allSatisfy { $0.audio.count == 2 })
+    try s.apply(["audio_in_video": ["SCREEN": ["MIC"], "SCREEN 2": [String](), "TALKING HEAD": ["SYSTEM", "MIC"]]], catalog: cat)
+    let (cfg, _) = try s.makeConfig(folder: URL(fileURLWithPath: "/tmp/x"), catalog: cat)
+    #expect(cfg.videos.map(\.audio) == [["MIC"], [], ["MIC", "SYSTEM"], ["MIC", "SYSTEM"]])
+    // Two displays of the same model resolve to two different devices.
+    #expect(Set(cfg.videos.prefix(2).map(\.source.id)) == ["1", "2"])
+    // Removing an audio output removes it from every movie; renames stay unique.
+    try s.apply(["system_audio": false], catalog: cat)
+    #expect(s.videos.allSatisfy { !$0.audio.contains { s[$0]?.kind == .systemAudio } } && s.audios.count == 1)
+    s.rename(s.videos[1].key, to: "SCREEN")
+    #expect(s.videos[1].name == "SCREEN 2")
+    // Replacing the display list keeps settings of the display that stays.
+    s[s.videos[0].key]?.fps = 60
+    try s.apply(["display": "1"], catalog: cat)
+    #expect(s.outputs(.display).count == 1 && s.outputs(.display)[0].fps == 60)
+}
+
+@Test func sameModelDevicesFallBackToDistinctMatches() throws {
+    // Exact IDs changed (re-plugged): both stored displays fall back to model matching, and still get one each.
+    var cat = fakeCatalog()
+    var s = Scene()
+    try s.apply(["display": ["1", "2"]], catalog: cat)
+    cat = cat.map { var c = $0; c.fingerprint.exactID = c.fingerprint.exactID.map { $0 + "-moved" }; return c }
+    let found = s.resolve(catalog: cat)
+    #expect(Set(s.videos.compactMap { found[$0.key]?.source.id }) == ["1", "2"])
+}
+
+@Test func srtCuesBreakAtSentencesAndLength() {
+    let words = "Hello there. This is a much longer sentence that should be split into two cues somewhere sensible."
+        .split(separator: " ").enumerated().map { Transcript.Word(text: String($1), start: Double($0) * 0.3, end: Double($0) * 0.3 + 0.25) }
+    let srt = Transcript(provider: "t", source: "", text: "", words: words).srt()
+    let cues = srt.components(separatedBy: "\n\n")
+    #expect(cues.first?.hasSuffix("Hello there.") == true)
+    #expect(cues.allSatisfy { $0.split(separator: "\n").last.map { $0.count <= 50 } ?? true })
+}
+
+@Test func oldScenesStillDecode() throws {
+    // The one-display/camera/mic format becomes outputs, with the old embedding: camera ← mic + system, screen ← mic.
+    func info(_ kind: String, _ name: String) -> String {
+        #"{"kind":"\#(kind)","id":"x-\#(name)","name":"\#(name)","detail":"","fingerprint":{"name":"\#(name)"}}"#
+    }
+    let old = #"{"display":\#(info("display", "RD280U")),"displayName":"SCREEN","screenFPS":30,"screenBitrate":60000000,"camera":\#(info("camera", "CAP 4K")),"cameraName":"CAM","cameraBitrate":45000000,"cameraCodec":"hevc","mic":\#(info("microphone", "Volt")),"micName":"MIC","systemAudio":true,"systemName":"SYSTEM"}"#
+    let s = try JSONDecoder().decode(Scene.self, from: Data(old.utf8))
+    #expect(s.outputs.map(\.name) == ["SCREEN", "CAM", "MIC", "SYSTEM"])
+    #expect(s.outputs[0].maxLongEdge == 3840 && s.outputs[0].codec == .hevc)
+    #expect(s.outputs[0].audio.compactMap { s[$0]?.name } == ["MIC"])
+    #expect(s.outputs[1].audio.compactMap { s[$0]?.name } == ["MIC", "SYSTEM"])
+    // Round trip keeps an explicit native size and the links.
+    var t = s; t[t.outputs[0].key]?.maxLongEdge = nil
+    let round = try JSONDecoder().decode(Scene.self, from: JSONEncoder().encode(t))
+    #expect(round.outputs[0].maxLongEdge == nil && round.outputs[1].audio == t.outputs[1].audio)
+    #expect(try JSONDecoder().decode(Scene.self, from: Data("{}".utf8)).isEmpty)
+}
+
+@Test func addingADisplayPastTheEncoderLimitStartsItSmaller() throws {
+    let cat = fakeCatalog()   // every device is 3840×2160
+    var s = Scene()
+    try s.apply(["camera": "CAP 4K", "display": "1"], catalog: cat)
+    #expect(s.outputs(.display)[0].maxLongEdge == 3840 && s.encoderLoad < 1)
+    try s.apply(["display": ["1", "2"]], catalog: cat)
+    // 3 × 3840×2160 at 30 would be ≈746 M px/s, over the budget: the new display starts at 2560.
+    #expect(s.outputs(.display).map(\.maxLongEdge) == [3840, 2560] && s.encoderLoad < 1)
+}

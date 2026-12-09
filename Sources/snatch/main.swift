@@ -1,0 +1,301 @@
+import AVFoundation
+import CoreGraphics
+import Foundation
+import SnatchCore
+
+setvbuf(stdout, nil, _IOLBF, 0)
+
+let usage = """
+snatch — multi-source recorder
+
+  snatch sources [--json]                      list displays, cameras, mics
+  snatch permissions [--request]
+
+  snatch project new NAME [--folder PATH]      create and switch to a project
+  snatch project list | use NAME | show        NAME can be a unique prefix
+  snatch scene [show]                          the current project's sources and settings
+  snatch scene set [SOURCE/ENCODING OPTIONS]   change them (devices are remembered by fingerprint)
+
+  snatch record [--seconds N] [--project NAME] [OPTIONS] [--status-json] [--json]
+             record a take in the current project (OPTIONS override the scene for this take only)
+             then transcribes and summarises it (skip with --no-post)
+  snatch record --out DIR [OPTIONS]            ad-hoc take into DIR, no project
+
+  snatch takes [--project NAME] [--json]
+  snatch take show N | rate N good|bad|clear [--note TEXT] | trash N
+  snatch rescan [--project NAME]               rebuild the index from take.json files
+  snatch recover [DIR]                         finish interrupted takes (all projects, or under DIR)
+  snatch transcribe N [--provider xai|apple]   (re)run transcript + summary for take N
+  snatch preview screen|camera|NAME [--out F]  JPEG of what a source sees now
+  snatch search QUERY [--project NAME]         search what was said across takes
+  snatch config xai-key KEY | --clear          store the xAI API key in the Keychain
+  snatch mcp                                   MCP server on stdio (for Claude Code and other agents)
+
+SOURCE/ENCODING OPTIONS
+  --display NAME|none  --camera NAME|none  --mic NAME|none  --system | --no-system
+      (NAME can be a comma-separated list to record several: --display "RD280U,RD320UA")
+  --audio-in "VIDEO=AUDIO,AUDIO"            audio embedded in a movie, e.g. --audio-in "SCREEN=MIC"
+                                            (repeatable; "SCREEN=" for a silent movie; default: all audio)
+  --screen-fps 30  --screen-size WxH|native|auto  --screen-long-edge 2560  --screen-mbps 60  --screen-8bit|--screen-10bit
+  --screen-codec hevc|h264|proresProxy|proresLT
+  --camera-codec hevc|h264|proresProxy|proresLT  --camera-mbps 45
+  --screen-name SCREEN  --camera-name "TALKING HEAD"  --mic-name MIC
+"""
+
+guard let command = args.first else { print(usage); exit(0) }
+args.removeFirst()
+
+func openLibrary() -> Library {
+    do { return try Library() } catch { fail("library: \(error)") }
+}
+
+func projectArg(_ lib: Library) -> Project {
+    if let q = option("--project") { return require(try? lib.findProject(q), "no project matches \"\(q)\"") }
+    return require(try? lib.currentProject(), "no current project — run `snatch project new NAME`")
+}
+
+switch command {
+case "sources":
+    let all = SourceCatalog.all()
+    if flag("--json") { printJSON(all) } else {
+        for kind in [SourceKind.display, .camera, .microphone, .systemAudio] {
+            print("\(kind.rawValue)s:")
+            for s in all where s.kind == kind { print("  \(s.name)  [\(s.id)]  \(s.detail)") }
+        }
+    }
+
+case "permissions":
+    func show(_ s: AVAuthorizationStatus) -> String {
+        switch s { case .authorized: "granted"; case .denied: "DENIED"; case .restricted: "restricted"; case .notDetermined: "not asked yet"; @unknown default: "?" }
+    }
+    if flag("--request") {
+        _ = await AVCaptureDevice.requestAccess(for: .video)
+        _ = await AVCaptureDevice.requestAccess(for: .audio)
+        _ = CGRequestScreenCaptureAccess()
+    }
+    print("camera:         \(show(AVCaptureDevice.authorizationStatus(for: .video)))")
+    print("microphone:     \(show(AVCaptureDevice.authorizationStatus(for: .audio)))")
+    print("screen capture: \(CGPreflightScreenCaptureAccess() ? "granted" : "NOT granted")")
+    print("system audio:   checked when recording starts (System Settings › Privacy › Screen & System Audio Recording)")
+
+case "project":
+    let lib = openLibrary()
+    let sub = args.first ?? "show"
+    if !args.isEmpty { args.removeFirst() }
+    switch sub {
+    case "new":
+        let folder = option("--folder").map { URL(fileURLWithPath: $0) }
+        guard let name = args.first else { fail("snatch project new NAME") }
+        do {
+            let p = try lib.createProject(name: name, folder: folder)
+            print("✓ \(p.name)  →  \(p.folder)")
+            print(describe(p.scene))
+        } catch { fail("\(error)") }
+    case "list":
+        let current = (try? lib.currentProject())?.id
+        for p in (try? lib.projects()) ?? [] {
+            let n = (try? lib.takes(project: p.id).count) ?? 0
+            print("\(p.id == current ? "●" : " ") \(p.name)  (\(n) takes)  \(p.folder)")
+        }
+    case "use":
+        guard let q = args.first, let p = try? lib.findProject(q) else { fail("no project matches \"\(args.first ?? "")\"") }
+        try lib.setCurrent(p.id)
+        print("● \(p.name)")
+    case "show":
+        let p = projectArg(lib)
+        print("● \(p.name)  \(p.folder)")
+        print(describe(p.scene))
+    default: fail("snatch project new|list|use|show")
+    }
+
+case "scene":
+    let lib = openLibrary()
+    let sub = args.first ?? "show"
+    if !args.isEmpty { args.removeFirst() }
+    var p = projectArg(lib)
+    if sub == "set" {
+        guard applySceneOptions(&p.scene) else { fail("nothing to set; see `snatch` for options") }
+        try lib.updateScene(p.scene, project: p.id)
+    }
+    if flag("--json") { printJSON(p.scene) } else { print("● \(p.name)"); print(describe(p.scene)) }
+
+case "record":
+    let seconds = option("--seconds").flatMap(Double.init)
+    let statusJSON = flag("--status-json")
+    let json = flag("--json")
+    let post = !flag("--no-post")
+    if let out = option("--out") {
+        // Ad-hoc take: no project, sources from options only.
+        await PowerAssertion.wakeDisplays()
+        var scene = Scene()
+        applySceneOptions(&scene)
+        guard !scene.isEmpty else { fail("choose at least one source") }
+        let cfg: TakeConfig
+        do { cfg = try scene.makeConfig(folder: URL(fileURLWithPath: out)).0 } catch { fail("\(error)") }
+        print(describe(scene))
+        let session = TakeSession(config: cfg)
+        do { try await session.start() } catch { fail("\(error)") }
+        print("● recording to \(cfg.folder.path)  (Ctrl-C to stop)")
+        await waitWhileRecording(seconds: seconds, statusJSON: statusJSON) { session.health() }
+        print("■ stopping…")
+        do { printReport(try await session.stop(), json: true) } catch { fail("\(error)") }
+    } else {
+        let lib = openLibrary()
+        let project = projectArg(lib)
+        var scene = project.scene
+        let overridden = applySceneOptions(&scene)
+        let controller = SnatchController(library: lib)
+        let started: SnatchController.Started
+        do { started = try await controller.start(projectName: project.name, scene: overridden ? scene : nil) } catch { fail("\(error)") }
+        print(describe(scene))
+        for r in started.sources where r.tier != .exact || r.ambiguous {
+            print("  ↳ \(r.role): stored \"\(r.stored)\" matched \"\(r.found ?? "?")\" by \(r.tier?.rawValue ?? "?")\(r.ambiguous ? " (AMBIGUOUS — more than one candidate)" : "")")
+        }
+        print(String(format: "● %@ take %03d  %@  (Ctrl-C to stop)", started.project, started.take, started.startTimecode ?? ""))
+        await waitWhileRecording(seconds: seconds, statusJSON: statusJSON) { controller.status().health }
+        print("■ stopping…")
+        do {
+            let s = try await controller.stop()
+            print(String(format: "take %03d  %.1f s  %@", s.take, s.durationSeconds ?? 0, s.folder))
+            printReport(s.report, json: json)
+            if post, let t = try lib.take(folder: s.folder) {
+                print("… transcribing")
+                do {
+                    let o = try await controller.pipeline.process(t)
+                    print("✓ transcript (\(o.provider), \(o.words) words)" + (o.summaryProvider.map { ", summary (\($0))" } ?? o.summaryError.map { ", summary failed: \($0)" } ?? ", no summarizer available"))
+                } catch { print("✗ transcription: \(error)") }
+            }
+        } catch { fail("\(error)") }
+    }
+
+case "takes":
+    let lib = openLibrary()
+    let p = projectArg(lib)
+    let takes = (try? lib.takes(project: p.id)) ?? []
+    if flag("--json") { printJSON(takes) } else {
+        print("● \(p.name)  \(takes.count) takes  (\(takes.filter { $0.rating == .good }.count) good)")
+        for t in takes { print("  " + formatTake(t)) }
+    }
+
+case "take":
+    let lib = openLibrary()
+    let p = projectArg(lib)
+    guard args.count >= 2, let n = Int(args[1]) else { fail("snatch take show|rate|trash N") }
+    let sub = args[0]
+    guard let t = try? lib.take(number: n, project: p.id) else { fail("no take \(n) in \(p.name)") }
+    switch sub {
+    case "show":
+        print(formatTake(t)); print("  \(t.folder)")
+        if let m = try? TakeManifest.load(URL(fileURLWithPath: t.folder)) {
+            print("  timecode \(m.startTimecode)")
+            for pr in m.report?.problems ?? [] { print("  ⚠ \(pr)") }
+        }
+        print("  post-take: \(t.pipeline ?? "not run")")
+        if let s = try? String(contentsOf: URL(fileURLWithPath: t.folder).appendingPathComponent("summary.md"), encoding: .utf8) { print(s) }
+    case "rate":
+        guard args.count >= 3 else { fail("snatch take rate N good|bad|clear") }
+        let note = option("--note")
+        let rating: TakeRating? = args[2] == "clear" ? nil : require(TakeRating(rawValue: args[2]), "good, bad or clear")
+        print(formatTake(try lib.rate(take: t, rating, note: note)))
+    case "trash":
+        let where_ = try lib.trash(take: t)
+        print("moved take \(n) to the Trash\(where_.map { ": \($0.path)" } ?? "")")
+    default: fail("snatch take show|rate|trash N")
+    }
+
+case "transcribe":
+    let lib = openLibrary()
+    let p = projectArg(lib)
+    let provider = option("--provider")
+    guard let n = args.first.flatMap(Int.init), let t = try lib.take(number: n, project: p.id) else { fail("snatch transcribe N") }
+    do {
+        let o = try await PostTakePipeline(library: lib).process(t, provider: provider)
+        print("✓ take \(n): \(o.words) words (\(o.provider))" + (o.summaryProvider.map { ", summary (\($0))" } ?? o.summaryError.map { ", summary failed: \($0)" } ?? ""))
+        let folder = URL(fileURLWithPath: t.folder)
+        if let s = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8) { print(s) }
+    } catch { fail("\(error)") }
+
+case "search":
+    let lib = openLibrary()
+    let pid = option("--project").map { require(try? lib.findProject($0), "no project matches \"\($0)\"").id }
+    guard !args.isEmpty else { fail("snatch search QUERY") }
+    let hits = try lib.search(args.joined(separator: " "), project: pid)
+    if hits.isEmpty { print("no matches") }
+    for h in hits { print(String(format: "%@ %@ take %03d  %@", h.rating == .good ? "✓" : h.rating == .bad ? "✗" : "·", h.project, h.take, h.snippet)) }
+
+case "config":
+    guard args.first == "xai-key" else { fail("snatch config xai-key KEY | --clear") }
+    if flag("--clear") { try Credentials.setXAIKey(nil); print("xAI key removed") }
+    else if args.count >= 2 { try Credentials.setXAIKey(args[1]); print("xAI key saved to the Keychain") }
+    else { print(Credentials.xaiKey == nil ? "no xAI key set" : "xAI key is set") }
+
+case "preview":
+    // snatch preview screen|camera|NAME [--out FILE.jpg]
+    let out = option("--out") ?? "preview.jpg"
+    let lib = openLibrary()
+    do {
+        let jpg = try await SnatchController(library: lib).previewFrame(args.first ?? "screen")
+        try jpg.write(to: URL(fileURLWithPath: out))
+        print("✓ \(out)  (\(jpg.count / 1024) KB)")
+    } catch { fail("\(error)") }
+
+case "rescan":
+    let lib = openLibrary()
+    let p = projectArg(lib)
+    let r = try lib.rescan(project: p)
+    print("● \(p.name): \(r.indexed) takes indexed, \(r.removed) missing removed")
+
+case "recover":
+    var takes: [URL] = []
+    let lib = args.first == nil ? openLibrary() : nil
+    if let dir = args.first {
+        takes = Recovery.findInterrupted(under: URL(fileURLWithPath: dir))
+    } else {
+        for p in (try? lib!.projects()) ?? [] { takes += Recovery.findInterrupted(under: p.takesFolder, depth: 1) }
+    }
+    if takes.isEmpty { print("no interrupted takes") }
+    for t in takes {
+        do {
+            let r = try await Recovery.recover(t)
+            print(String(format: "✓ %@  %.1f s", t.lastPathComponent, r.durationSeconds))
+            for (f, d) in r.files.sorted(by: { $0.key < $1.key }) { print(String(format: "    %@  %.3f s", f, d)) }
+            for n in r.notes { print("    ! \(n)") }
+        } catch { print("✗ \(t.lastPathComponent): \(error)") }
+        if let lib, let p = try? lib.projects().first(where: { t.path.hasPrefix($0.takesFolder.path) }) { _ = try? lib.indexTake(folder: t, project: p) }
+    }
+
+case "mcp":
+    // If the app is running, relay to it (one engine, and the window shows what the agent does).
+    if let e = MCPEndpoint.running(), !flag("--standalone") {
+        await MCPRelay.run(to: e)
+    } else {
+        await MCPServer(controller: SnatchController(library: openLibrary())).run()
+    }
+
+case "monitor-test":
+    // Dev: monitor the current scene, then record reusing the open captures.
+    let c = SnatchController(library: openLibrary())
+    var t = Date()
+    do { try await c.startMonitoring() } catch { fail("\(error)") }
+    let names = ((try? c.library.currentProject())?.scene.videos ?? []).map(\.name)
+    print(String(format: "monitoring after %.2f s; frames: %@", Date().timeIntervalSince(t),
+                 names.map { "\($0) \(c.liveSession?.latestFrame($0) != nil ? "yes" : "no")" }.joined(separator: ", ")))
+    try await Task.sleep(for: .seconds(3))
+    if let h = c.liveSession?.health() { print("levels:", h.audio.map { "\($0.name) \(Int($0.peakDBFS.max() ?? -120)) dB" }) }
+    t = Date()
+    let started = try await c.start()
+    print(String(format: "recording take %d after %.2f s (reused captures)", started.take, Date().timeIntervalSince(t)))
+    try await Task.sleep(for: .seconds(5))
+    let stopped = try await c.stop()
+    print(String(format: "stopped: %.2f s, problems %@", stopped.durationSeconds ?? 0, stopped.problems.description))
+    print(stopped.folder)
+
+case "tap-probe":
+    try await tapProbe()
+
+case "selftest-drift":
+    try selftestDrift()
+
+default:
+    print(usage); exit(1)
+}

@@ -1,0 +1,316 @@
+import Foundation
+
+public enum TakeRating: String, Codable, Sendable { case good, bad }
+
+public struct Project: Codable, Sendable {
+    public var id: Int
+    public var name: String
+    public var folder: String
+    public var scene: Scene
+    public var lastUsed: Date?
+    public var takesFolder: URL { URL(fileURLWithPath: folder).appendingPathComponent("takes") }
+}
+
+public struct TakeRecord: Codable, Sendable {
+    public var id: Int
+    public var projectID: Int
+    public var number: Int
+    public var folder: String
+    public var startedAt: Date?
+    public var durationSeconds: Double?
+    public var status: String
+    public var rating: TakeRating?
+    public var note: String?
+    public var problems: Int
+    /// Post-take processing: nil (not started), "transcribing", "summarizing", "done", or "failed: …".
+    public var pipeline: String?
+    public var files: [String]
+}
+
+/// Projects, scenes and takes. SQLite is the fast index; every take folder carries its own take.json, and
+/// every project folder a project.json, so `rescan` can rebuild the index from disk at any time.
+///
+/// Layout: <root>/<Project>/takes/007 2026-12-08 14.22.10/{TALKING HEAD.mov, SCREEN.mov, MIC.wav, take.json}
+public final class Library: @unchecked Sendable {
+    public let db: Database
+    public let root: URL
+
+    /// `home` holds the database (default ~/Library/Application Support/Snatch Cam); `root` holds projects
+    /// (default ~/Movies/Snatch Cam). SNATCH_HOME overrides both, for tests.
+    public init(home: URL? = nil, root: URL? = nil) throws {
+        let env = ProcessInfo.processInfo.environment["SNATCH_HOME"].map { URL(fileURLWithPath: $0) }
+        let fm = FileManager.default
+        let defaultHome = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Snatch Cam")
+        let defaultRoot = fm.urls(for: .moviesDirectory, in: .userDomainMask)[0].appendingPathComponent("Snatch Cam")
+        let home = home ?? env ?? defaultHome
+        self.root = root ?? env?.appendingPathComponent("Projects") ?? defaultRoot
+        var movedRoot: (from: String, to: String)?
+        if home == defaultHome, self.root == defaultRoot { movedRoot = Self.moveLegacyFolders(home: home, root: self.root) }
+        db = try Database(path: home.appendingPathComponent("snatch.sqlite").path)
+        try migrate()
+        if let m = movedRoot {
+            for table in ["projects", "takes"] {
+                _ = try db.run("UPDATE \(table) SET folder = ? || substr(folder, ?) WHERE folder LIKE ? || '/%'", [m.to, m.from.count + 1, m.from])
+            }
+        }
+    }
+
+    /// The app was called "Recorder" before 0.2: move its library and projects to the new names, once.
+    /// Returns the old and new projects root when the projects folder moved, so stored paths can follow.
+    static func moveLegacyFolders(home: URL, root: URL) -> (from: String, to: String)? {
+        let fm = FileManager.default
+        let oldHome = home.deletingLastPathComponent().appendingPathComponent("Recorder")
+        let oldRoot = root.deletingLastPathComponent().appendingPathComponent("Recorder")
+        if !fm.fileExists(atPath: home.path), fm.fileExists(atPath: oldHome.appendingPathComponent("recorder.sqlite").path) {
+            try? fm.moveItem(at: oldHome, to: home)
+            for ext in ["", "-wal", "-shm"] {
+                try? fm.moveItem(at: home.appendingPathComponent("recorder.sqlite" + ext), to: home.appendingPathComponent("snatch.sqlite" + ext))
+            }
+        }
+        if !fm.fileExists(atPath: root.path), fm.fileExists(atPath: oldRoot.path), (try? fm.moveItem(at: oldRoot, to: root)) != nil {
+            return (oldRoot.path, root.path)
+        }
+        return nil
+    }
+
+    private func migrate() throws {
+        if db.userVersion < 1 {
+            try db.exec("""
+            CREATE TABLE IF NOT EXISTS projects (
+              id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, folder TEXT NOT NULL UNIQUE,
+              scene TEXT NOT NULL, created REAL NOT NULL, last_used REAL);
+            CREATE TABLE IF NOT EXISTS takes (
+              id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+              number INTEGER NOT NULL, folder TEXT NOT NULL UNIQUE, started REAL, duration REAL, status TEXT NOT NULL,
+              rating TEXT, note TEXT, problems INTEGER NOT NULL DEFAULT 0, files TEXT NOT NULL DEFAULT '[]',
+              UNIQUE(project_id, number));
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+            PRAGMA user_version = 1;
+            """)
+        }
+        if db.userVersion < 2 {
+            try db.exec("""
+            ALTER TABLE takes ADD COLUMN pipeline TEXT;
+            CREATE TABLE IF NOT EXISTS transcripts (
+              take_id INTEGER PRIMARY KEY REFERENCES takes(id) ON DELETE CASCADE,
+              provider TEXT, language TEXT, text TEXT NOT NULL, summary TEXT, updated REAL);
+            CREATE VIRTUAL TABLE IF NOT EXISTS transcripts_fts USING fts5(text, summary, take_id UNINDEXED, tokenize = 'porter unicode61');
+            PRAGMA user_version = 2;
+            """)
+        }
+    }
+
+    // MARK: Projects
+
+    public func createProject(name: String, folder: URL? = nil) throws -> Project {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !clean.contains("/") else { throw SnatchError.capture("invalid project name") }
+        if try project(named: clean) != nil { throw SnatchError.capture("project \"\(clean)\" already exists") }
+        let dir = folder ?? root.appendingPathComponent(clean)
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("takes"), withIntermediateDirectories: true)
+        // A new project starts from the current project's scene, so devices carry over.
+        let scene = (try? currentProject())?.scene ?? Scene()
+        let id = try db.run("INSERT INTO projects (name, folder, scene, created, last_used) VALUES (?, ?, ?, ?, ?)",
+                            [clean, dir.path, try encode(scene), Date(), Date()])
+        try setCurrent(Int(id))
+        let p = try project(id: Int(id))!
+        try writeProjectFile(p)
+        return p
+    }
+
+    public func projects() throws -> [Project] {
+        try db.query("SELECT * FROM projects ORDER BY last_used DESC").map(projectFrom)
+    }
+
+    public func project(id: Int) throws -> Project? {
+        try db.query("SELECT * FROM projects WHERE id = ?", [id]).first.map(projectFrom)
+    }
+
+    public func project(named name: String) throws -> Project? {
+        try db.query("SELECT * FROM projects WHERE name = ? COLLATE NOCASE", [name]).first.map(projectFrom)
+    }
+
+    /// Exact name, then unique prefix, then unique substring (case-insensitive): fast switching from CLI/MCP.
+    public func findProject(_ query: String) throws -> Project? {
+        if let p = try project(named: query) { return p }
+        let all = try projects()
+        let q = query.lowercased()
+        let prefix = all.filter { $0.name.lowercased().hasPrefix(q) }
+        if prefix.count == 1 { return prefix[0] }
+        let sub = all.filter { $0.name.lowercased().contains(q) }
+        return sub.count == 1 ? sub[0] : nil
+    }
+
+    public func currentProject() throws -> Project? {
+        guard let id = try db.query("SELECT value FROM settings WHERE key = 'current_project'").first?["value"]?.text.flatMap(Int.init) else { return nil }
+        return try project(id: id)
+    }
+
+    public func setCurrent(_ id: Int) throws {
+        try db.run("INSERT INTO settings (key, value) VALUES ('current_project', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [String(id)])
+        try db.run("UPDATE projects SET last_used = ? WHERE id = ?", [Date(), id])
+    }
+
+    public func updateScene(_ scene: Scene, project id: Int) throws {
+        try db.run("UPDATE projects SET scene = ? WHERE id = ?", [try encode(scene), id])
+        if let p = try project(id: id) { try writeProjectFile(p) }
+    }
+
+    private func writeProjectFile(_ p: Project) throws {
+        struct File: Codable { var name: String; var scene: Scene }
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try enc.encode(File(name: p.name, scene: p.scene)).write(to: URL(fileURLWithPath: p.folder).appendingPathComponent("project.json"), options: .atomic)
+    }
+
+    private func projectFrom(_ r: Database.Row) throws -> Project {
+        Project(id: r["id"]!.int!, name: r["name"]!.text!, folder: r["folder"]!.text!,
+                scene: try JSONDecoder().decode(Scene.self, from: Data(r["scene"]!.text!.utf8)),
+                lastUsed: r["last_used"]?.double.map { Date(timeIntervalSince1970: $0) })
+    }
+
+    // MARK: Takes
+
+    /// Reserves the next take number and its folder ("007 2026-12-08 14.22.10").
+    public func newTakeFolder(in p: Project, at date: Date = Date()) throws -> (number: Int, folder: URL) {
+        let fm = FileManager.default
+        try fm.createDirectory(at: p.takesFolder, withIntermediateDirectories: true)
+        // Highest number in the DB or on disk, so a take copied in by hand never gets overwritten.
+        let dbMax = try db.query("SELECT MAX(number) AS n FROM takes WHERE project_id = ?", [p.id]).first?["n"]?.int ?? 0
+        let diskMax = ((try? fm.contentsOfDirectory(atPath: p.takesFolder.path)) ?? []).compactMap(Self.takeNumber).max() ?? 0
+        let n = max(dbMax, diskMax) + 1
+        let df = DateFormatter(); df.locale = Locale(identifier: "en_US_POSIX"); df.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        return (n, p.takesFolder.appendingPathComponent(String(format: "%03d ", n) + df.string(from: date)))
+    }
+
+    static func takeNumber(_ folderName: String) -> Int? {
+        Int(folderName.prefix { $0.isNumber })
+    }
+
+    /// Indexes (or re-indexes) one take folder from its take.json. Rating and note live in take.json too.
+    @discardableResult
+    public func indexTake(folder: URL, project p: Project) throws -> TakeRecord {
+        let m = try TakeManifest.load(folder)
+        let number = Self.takeNumber(folder.lastPathComponent) ?? 0
+        let files = (try? JSONEncoder().encode(m.files.map(\.name))).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+        try db.run("""
+            INSERT INTO takes (project_id, number, folder, started, duration, status, rating, note, problems, files)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(folder) DO UPDATE SET number = excluded.number, started = excluded.started, duration = excluded.duration,
+              status = excluded.status, rating = excluded.rating, note = excluded.note, problems = excluded.problems, files = excluded.files
+            """, [p.id, number, folder.path, m.startedAt, m.durationSeconds, m.status, m.rating?.rawValue, m.note,
+                  m.report?.problems.count ?? 0, files])
+        return try take(folder: folder.path)!
+    }
+
+    public func takes(project id: Int) throws -> [TakeRecord] {
+        try db.query("SELECT * FROM takes WHERE project_id = ? ORDER BY number", [id]).map(takeFrom)
+    }
+
+    public func take(id: Int) throws -> TakeRecord? {
+        try db.query("SELECT * FROM takes WHERE id = ?", [id]).first.map(takeFrom)
+    }
+
+    public func take(folder: String) throws -> TakeRecord? {
+        try db.query("SELECT * FROM takes WHERE folder = ?", [folder]).first.map(takeFrom)
+    }
+
+    /// Take by number within a project ("7" → take 007).
+    public func take(number: Int, project id: Int) throws -> TakeRecord? {
+        try db.query("SELECT * FROM takes WHERE project_id = ? AND number = ?", [id, number]).first.map(takeFrom)
+    }
+
+    public func rate(take t: TakeRecord, _ rating: TakeRating?, note: String? = nil) throws -> TakeRecord {
+        let folder = URL(fileURLWithPath: t.folder)
+        var m = try TakeManifest.load(folder)
+        m.rating = rating
+        if let note { m.note = note.isEmpty ? nil : note }
+        try m.save(to: folder)
+        try db.run("UPDATE takes SET rating = ?, note = ? WHERE id = ?", [rating?.rawValue, m.note, t.id])
+        return try take(id: t.id)!
+    }
+
+    /// Moves the take folder to the macOS Trash (never deletes) and drops it from the index.
+    public func trash(take t: TakeRecord) throws -> URL? {
+        var trashed: NSURL?
+        try FileManager.default.trashItem(at: URL(fileURLWithPath: t.folder), resultingItemURL: &trashed)
+        try deleteTakeRow(t.id)
+        return trashed as URL?
+    }
+
+    /// Rebuilds the project's take index from the take.json files on disk.
+    public func rescan(project p: Project) throws -> (indexed: Int, removed: Int) {
+        let fm = FileManager.default
+        let dirs = ((try? fm.contentsOfDirectory(at: p.takesFolder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [])
+            .filter { fm.fileExists(atPath: $0.appendingPathComponent("take.json").path) }
+        var indexed = 0
+        for d in dirs {
+            guard let t = try? indexTake(folder: d, project: p) else { continue }
+            indexed += 1
+            // Sidecars rebuild the search index too.
+            if let tr = try? Transcript.load(d) {
+                let summary = try? String(contentsOf: d.appendingPathComponent("summary.md"), encoding: .utf8)
+                try? saveTranscript(tr, summary: summary, take: t.id)
+            }
+        }
+        let present = Set(dirs.map(\.path))
+        let gone = try takes(project: p.id).filter { !present.contains($0.folder) }
+        for t in gone { try deleteTakeRow(t.id) }
+        return (indexed, gone.count)
+    }
+
+    private func deleteTakeRow(_ id: Int) throws {
+        try db.run("DELETE FROM transcripts_fts WHERE take_id = ?", [id])
+        try db.run("DELETE FROM takes WHERE id = ?", [id])
+    }
+
+    // MARK: Transcripts and search
+
+    public func setPipeline(_ status: String?, take id: Int) throws {
+        try db.run("UPDATE takes SET pipeline = ? WHERE id = ?", [status, id])
+    }
+
+    public func saveTranscript(_ t: Transcript, summary: String?, take id: Int) throws {
+        try db.transaction {
+            try db.run("""
+                INSERT INTO transcripts (take_id, provider, language, text, summary, updated) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(take_id) DO UPDATE SET provider = excluded.provider, language = excluded.language, text = excluded.text,
+                  summary = excluded.summary, updated = excluded.updated
+                """, [id, t.provider, t.language, t.text, summary, Date()])
+            try db.run("DELETE FROM transcripts_fts WHERE take_id = ?", [id])
+            try db.run("INSERT INTO transcripts_fts (text, summary, take_id) VALUES (?, ?, ?)", [t.text, summary ?? "", id])
+        }
+    }
+
+    public struct SearchHit: Codable, Sendable {
+        public var project: String
+        public var take: Int
+        public var folder: String
+        public var rating: TakeRating?
+        public var snippet: String
+    }
+
+    /// Full-text search over every take's transcript and summary (SQLite FTS5 syntax: words, "phrases", OR, prefix*).
+    public func search(_ query: String, project: Int? = nil, limit: Int = 50) throws -> [SearchHit] {
+        let rows = try db.query("""
+            SELECT p.name AS project, t.number AS number, t.folder AS folder, t.rating AS rating,
+                   snippet(transcripts_fts, 0, '«', '»', '…', 14) AS snip
+            FROM transcripts_fts f JOIN takes t ON t.id = f.take_id JOIN projects p ON p.id = t.project_id
+            WHERE transcripts_fts MATCH ? AND (? IS NULL OR t.project_id = ?)
+            ORDER BY rank LIMIT ?
+            """, [query, project, project, limit])
+        return rows.map { SearchHit(project: $0["project"]?.text ?? "", take: $0["number"]?.int ?? 0, folder: $0["folder"]?.text ?? "",
+                                    rating: $0["rating"]?.text.flatMap(TakeRating.init), snippet: $0["snip"]?.text ?? "") }
+    }
+
+    private func takeFrom(_ r: Database.Row) throws -> TakeRecord {
+        TakeRecord(id: r["id"]!.int!, projectID: r["project_id"]!.int!, number: r["number"]!.int!, folder: r["folder"]!.text!,
+                   startedAt: r["started"]?.double.map { Date(timeIntervalSince1970: $0) }, durationSeconds: r["duration"]?.double,
+                   status: r["status"]!.text!, rating: r["rating"]?.text.flatMap(TakeRating.init), note: r["note"]?.text,
+                   problems: r["problems"]?.int ?? 0, pipeline: r["pipeline"]?.text,
+                   files: (try? JSONDecoder().decode([String].self, from: Data((r["files"]?.text ?? "[]").utf8))) ?? [])
+    }
+
+    private func encode<T: Encodable>(_ v: T) throws -> String {
+        String(decoding: try JSONEncoder().encode(v), as: UTF8.self)
+    }
+}
