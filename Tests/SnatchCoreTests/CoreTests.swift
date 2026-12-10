@@ -1046,6 +1046,16 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     #expect(ExternalMedia.driftWarning(clip: "a.mov", drift: 20e-6, overlap: 600) == nil)
 }
 
+@Test func sleepIsWatchedWithoutAnAppKitRunLoop() {
+    #expect(SleepWatcher.event(for: SleepWatcher.systemWillSleep) == .willSleep)
+    #expect(SleepWatcher.event(for: SleepWatcher.systemHasPoweredOn) == .didWake)
+    #expect(SleepWatcher.event(for: SleepWatcher.canSystemSleep) == nil)   // only a question; acknowledged, not a sleep
+    // Registering works in a plain process (this test runner has no NSApplication), and tears down cleanly.
+    var w = SleepWatcher { _ in }
+    #expect(w != nil)
+    w = nil
+}
+
 // MARK: - Recovery outcomes
 
 @Test func recoveryOnlyMarksATakeRecoveredWhenItWas() async throws {

@@ -188,6 +188,9 @@ case "record":
         do { cfg = try scene.makeConfig(folder: dir, strict: true).0 } catch { fail("\(error)") }
         say(describe(scene))
         let session = TakeSession(config: cfg)
+        // A sleep mid-take is marked in it (the project path gets this from SnatchController).
+        let sleepWatcher = SleepWatcher { session.noteSleep(waking: $0 == .didWake) }
+        defer { withExtendedLifetime(sleepWatcher) {} }
         do { try await session.start() } catch { fail("\(error)") }
         say("● recording to \(cfg.folder.path)  (Ctrl-C to stop)")
         await waitWhileRecording(seconds: seconds, from: session.originWall, statusJSON: statusJSON) { session.health() }

@@ -22,7 +22,7 @@ public final class SnatchController: @unchecked Sendable {
     private var monitorTail: Task<Void, Never>?
     private var monitorRequest = 0
     private var monitorForce = false
-    private var sleepObservers: [NSObjectProtocol] = []
+    private var sleepWatcher: SleepWatcher?
     private let lock = NSLock()
 
     /// Post-take work. Its queue is what `processInBackground` feeds; `pipeline.cancel(folder:)` stops a take.
@@ -31,16 +31,9 @@ public final class SnatchController: @unchecked Sendable {
     public init(library: Library) {
         self.library = library
         pipeline = PostTakePipeline(library: library)
-        // Delivered where there is an AppKit run loop (the app); a forced sleep mid-take is then marked in the take.
-        let nc = NSWorkspace.shared.notificationCenter
-        for (name, waking) in [(NSWorkspace.willSleepNotification, false), (NSWorkspace.didWakeNotification, true)] {
-            sleepObservers.append(nc.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                self?.lock.withLock { self?.session }?.noteSleep(waking: waking)
-            })
-        }
+        // A forced sleep mid-take (lid closed, Apple menu › Sleep) is marked in the take, in the app and the CLI alike.
+        sleepWatcher = SleepWatcher { [weak self] e in self?.lock.withLock { self?.session }?.noteSleep(waking: e == .didWake) }
     }
-
-    deinit { sleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) } }
 
     /// Transcribes and summarises a finished take in the background (status in TakeRecord.pipeline).
     /// Takes are processed one at a time, in order: a batch re-transcription doesn't upload ten files at once.
