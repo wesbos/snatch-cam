@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var expanded: String?
     @State private var keyed: Set<String> = []
     @State private var projectsFolder = URL(fileURLWithPath: NSHomeDirectory())
+    @State private var reporting = Telemetry.enabled
 
     var body: some View {
         ScrollView {
@@ -55,10 +56,38 @@ struct SettingsView: View {
                     picker(Providers.transcription, selection: $settings.transcription, effective: settings.effectiveTranscription)
                     Text("Automatic uses the first provider below that has a key, else Apple's on-device model.")
                         .font(Theme.ui(11)).foregroundStyle(Theme.muted)
+                    HStack(spacing: 8) {
+                        Text("Language").font(Theme.ui(12))
+                        Picker("", selection: $settings.language) {
+                            Text("This Mac's — \(Self.languageName(Locale.current.language.languageCode?.identifier ?? "en"))").tag(String?.none)
+                            Text("Detect automatically").tag(String?.some("auto"))
+                            Divider()
+                            ForEach(Self.languages(including: settings.language), id: \.self) { code in
+                                Text(Self.languageName(code)).tag(String?.some(code))
+                            }
+                        }
+                        .labelsHidden().frame(maxWidth: 240, alignment: .leading)
+                    }
+                    .padding(.top, 4)
+                    if settings.language == "auto" {
+                        Text("Apple on-device and Google cannot detect the language: they use this Mac's.")
+                            .font(Theme.ui(11)).foregroundStyle(Theme.muted)
+                    }
                 }
                 Theme.line.frame(height: 1)
                 section("Titles", icon: "textformat") {
                     picker(Providers.summary, selection: $settings.summary, effective: settings.effectiveSummary)
+                }
+                Theme.line.frame(height: 1)
+                section("Privacy", icon: "hand.raised") {
+                    Toggle(isOn: Binding(get: { reporting }, set: { reporting = $0; Telemetry.setEnabled($0) })) {
+                        Text("Send crash and error reports").font(Theme.ui(12))
+                    }
+                    .toggleStyle(.switch).controlSize(.small)
+                    Text((Telemetry.config ?? TelemetryConfig.resolve(env: [:], builtInDSN: Bundle.main.infoDictionary?["SentryDSN"] as? String, disabled: false))?.hosted == true
+                         ? "Reports go to this build's Sentry project. File paths, device names and API keys are removed first; recordings and transcripts are never sent."
+                         : "This build has no Sentry project: reports only go to Sentry Local on this Mac (localhost:8969), if it is running.")
+                        .font(Theme.ui(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 Theme.line.frame(height: 1)
                 section("Providers", icon: "key") {
@@ -85,6 +114,15 @@ struct SettingsView: View {
             try? model?.library.saveTranscriptionSettings(new)
             model?.settingsChanged += 1
         }
+    }
+
+    static func languageName(_ code: String) -> String { "\(Locale.current.localizedString(forLanguageCode: code) ?? code) (\(code))" }
+
+    /// Common languages, plus whatever code is saved (`snatch config language` takes any).
+    static func languages(including saved: String?) -> [String] {
+        let common = ["en", "es", "fr", "de", "it", "pt", "nl", "sv", "pl", "tr", "uk", "ru", "ar", "hi", "ja", "ko", "zh"]
+        guard let saved, saved != "auto", !saved.isEmpty, !common.contains(saved) else { return common }
+        return common + [saved]
     }
 
     private func refreshKeys() {
@@ -124,6 +162,8 @@ private struct ProviderRow: View {
     let onKeyChange: () -> Void
     @State private var key = ""
     @State private var stored = false
+    /// What is typed in the base URL field, valid or not (nil until edited).
+    @State private var baseURLDraft: String?
     @State private var check: Check = .idle
     enum Check: Equatable { case idle, checking, ok(String), failed(String) }
 
@@ -148,9 +188,16 @@ private struct ProviderRow: View {
             if open {
                 VStack(alignment: .leading, spacing: 8) {
                     if info.needsBaseURL {
-                        field("Base URL", text: Binding(get: { settings.customBaseURL ?? "" },
-                                                        set: { settings.customBaseURL = $0.isEmpty ? nil : $0 }),
-                              placeholder: "https://example.com/v1")
+                        // Settings save on every change: only a complete, valid URL goes into them (a half-typed one
+                        // would otherwise be what the next take uses).
+                        field("Base URL", text: Binding(get: { baseURLDraft ?? settings.customBaseURL ?? "" }, set: { new in
+                            baseURLDraft = new
+                            if new.trimmingCharacters(in: .whitespaces).isEmpty { settings.customBaseURL = nil }
+                            else if let valid = try? TranscriptionSettings.validBaseURL(new) { settings.customBaseURL = valid }
+                        }), placeholder: "https://example.com/v1")
+                        if let d = baseURLDraft, !d.trimmingCharacters(in: .whitespaces).isEmpty, (try? TranscriptionSettings.validBaseURL(d)) == nil {
+                            Text("Not saved yet: a base URL looks like https://example.com/v1").font(Theme.ui(11)).foregroundStyle(Theme.amber)
+                        }
                     }
                     HStack(spacing: 6) {
                         SecureField(stored ? "•••••••••••• saved — paste to replace" : (info.needsBaseURL ? "API key (optional)" : "API key"), text: $key)
@@ -243,7 +290,7 @@ private struct ProviderRow: View {
         Task {
             switch await ProviderCheck.test(id, key: k, baseURL: base) {
             case .success(let s): check = .ok(s)
-            case .failure(let e): check = .failed("\(e)")
+            case .failure(let e): check = .failed(Redact.describe(e))
             }
         }
     }

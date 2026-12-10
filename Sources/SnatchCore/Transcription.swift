@@ -53,29 +53,19 @@ public struct XAITranscriber: TranscriptionProvider {
         defer { try? FileManager.default.removeItem(at: flac) }
         try AudioPrep.speechFLAC(from: audio, to: flac)
 
-        let boundary = "snatch-\(UUID().uuidString)"
-        var body = Data()
-        func field(_ name: String, _ value: String) {
-            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
-        }
+        var form = HTTP.Multipart()
         if let language {
-            field("language", language)
-            field("format", "true")  // numbers, punctuation; requires language
+            form.field("language", language)
+            form.field("format", "true")  // numbers, punctuation; requires language
         }
-        for k in keyterms.prefix(100) { field("keyterm", String(k.prefix(50))) }
-        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.flac\"\r\nContent-Type: audio/flac\r\n\r\n".utf8))
-        body.append(try Data(contentsOf: flac))
-        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        for k in keyterms.prefix(100) { form.field("keyterm", String(k.prefix(50))) }
+        form.file("file", filename: "audio.flac", type: "audio/flac", url: flac)  // last, as the API wants
 
         var req = URLRequest(url: URL(string: "https://api.x.ai/v1/stt")!)
         req.httpMethod = "POST"
         req.timeoutInterval = 600
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        let (data, resp) = try await URLSession.shared.upload(for: req, from: body)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            throw SnatchError.writer("xAI stt HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0): \(String(decoding: data.prefix(500), as: UTF8.self))")
-        }
+        let data = try await form.send(req, "xAI stt")
         struct R: Decodable {
             struct W: Decodable { var text: String; var start: Double; var end: Double; var speaker: Int? }
             var text: String; var language: String?; var duration: Double?; var words: [W]?
@@ -215,6 +205,10 @@ enum SummaryPrompt {
 // MARK: - Audio prep
 
 enum AudioPrep {
+    static func seconds(of audio: URL) -> Double? {
+        (try? AVAudioFile(forReading: audio)).map { Double($0.length) / $0.processingFormat.sampleRate }
+    }
+
     /// The audio as consecutive 16 kHz mono FLAC files of at most `seconds` each, with each chunk's start offset.
     static func speechFLACChunks(from src: URL, seconds: Double, in dir: URL) throws -> [(url: URL, offset: Double, duration: Double)] {
         let whole = dir.appendingPathComponent("all.flac")
@@ -227,9 +221,16 @@ enum AudioPrep {
         let buf = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: perChunk)!
         var i = 0
         while input.framePosition < input.length {
-            let offset = Double(input.framePosition) / rate
+            let start = input.framePosition
+            let offset = Double(start) / rate
             try input.read(into: buf, frameCount: perChunk)
             if buf.frameLength == 0 { break }
+            // Not the last chunk: end it in a pause, not at whatever sample the limit falls on (a word cut in two
+            // is lost or heard twice), and start the next one there.
+            if input.framePosition < input.length, let cut = quietCut(buf, rate: rate, within: min(15, seconds / 4)) {
+                buf.frameLength = cut
+                input.framePosition = start + AVAudioFramePosition(cut)
+            }
             let url = dir.appendingPathComponent("chunk-\(i).flac")
             let file = try AVAudioFile(forWriting: url, settings: [
                 AVFormatIDKey: kAudioFormatFLAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
@@ -239,6 +240,27 @@ enum AudioPrep {
             i += 1
         }
         return out
+    }
+
+    /// Where to end a chunk: the middle of the quietest 0.2 s in its last `within` seconds, or nil to keep it whole
+    /// (when its very end is as quiet as anywhere, e.g. silence).
+    static func quietCut(_ buf: AVAudioPCMBuffer, rate: Double, within: Double) -> AVAudioFrameCount? {
+        let hop = Int(rate * 0.02), n = Int(buf.frameLength), span = 10
+        guard let x = buf.floatChannelData?[0], hop > 0, n > hop * span * 4 else { return nil }
+        let hops = min(Int(within * rate) / hop, n / hop / 2), first = n - hops * hop
+        guard hops > span else { return nil }
+        var energy = [Float](repeating: 0, count: hops)
+        for h in 0..<hops {
+            var sum: Float = 0
+            for j in 0..<hop { let v = x[first + h * hop + j]; sum += v * v }
+            energy[h] = sum
+        }
+        var window = energy[0..<span].reduce(0, +), best = window, at = 0
+        for h in 1...(hops - span) {
+            window += energy[h + span - 1] - energy[h - 1]
+            if window <= best { best = window; at = h }  // the latest of equals: longer chunks, fewer requests
+        }
+        return at == hops - span ? nil : AVAudioFrameCount(first + (at + span / 2) * hop)
     }
 
     /// Any audio file → 16 kHz mono FLAC (speech bandwidth, lossless).
@@ -251,17 +273,22 @@ enum AudioPrep {
         guard let converter = AVAudioConverter(from: input.processingFormat, to: outFormat) else { throw SnatchError.writer("audio converter") }
         let inBuf = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: 48_000)!
         var done = false
+        var readError: Error?
         while !done {
             let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 16_384)!
             var err: NSError?
             let status = converter.convert(to: outBuf, error: &err) { _, st in
+                // Reading at the end throws (eofErr) like any other failure: only the position tells them apart.
+                if input.framePosition >= input.length { st.pointee = .endOfStream; return nil }
                 do {
                     try input.read(into: inBuf)
                     if inBuf.frameLength == 0 { st.pointee = .endOfStream; return nil }
                     st.pointee = .haveData
                     return inBuf
-                } catch { st.pointee = .endOfStream; return nil }
+                } catch { readError = error; st.pointee = .endOfStream; return nil }
             }
+            // A file that can't be read to its end is an error, not a short take with a short transcript.
+            if let readError { throw SnatchError.writer("can't read \(src.lastPathComponent) past \(Int(Double(input.framePosition) / input.processingFormat.sampleRate)) s: \(readError.localizedDescription)") }
             if let err { throw err }
             if outBuf.frameLength > 0 { try output.write(from: outBuf) }
             if status == .endOfStream || status == .error { done = true }
@@ -272,6 +299,15 @@ enum AudioPrep {
 // MARK: - Output files
 
 extension Transcript {
+    /// A provider that returned text but no timings at all: the words spread evenly over the take. Coarse, but the
+    /// take then has segments, subtitles and click-to-seek instead of one "No dialogue" block.
+    func withCoarseWords(duration: Double?) -> Transcript {
+        guard words.isEmpty, let d = duration ?? durationSeconds, d > 0 else { return self }
+        var t = self
+        t.words = Transcript.words(fromSegments: [(text, 0, d)])
+        return t
+    }
+
     /// Writes transcript.json, transcript.srt and transcript.txt into the take folder.
     public func write(to folder: URL) throws {
         let enc = JSONEncoder()

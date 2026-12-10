@@ -25,8 +25,8 @@ public final class SnatchController: @unchecked Sendable {
     private var sleepObservers: [NSObjectProtocol] = []
     private let lock = NSLock()
 
+    /// Post-take work. Its queue is what `processInBackground` feeds; `pipeline.cancel(folder:)` stops a take.
     public let pipeline: PostTakePipeline
-    private var postTasks: [Task<Void, Never>] = []
 
     public init(library: Library) {
         self.library = library
@@ -44,23 +44,17 @@ public final class SnatchController: @unchecked Sendable {
 
     /// Transcribes and summarises a finished take in the background (status in TakeRecord.pipeline).
     /// Takes are processed one at a time, in order: a batch re-transcription doesn't upload ten files at once.
+    /// Queuing a take that is already queued or running does nothing (two callers can be handed the result of the
+    /// same stop and both queue it).
     public func processInBackground(folder: String, provider: String? = nil) {
         // A take whose indexing failed at stop gets another chance here, instead of never being transcribed.
-        guard let t = (try? library.take(folder: folder)) ?? (try? library.indexTake(at: folder)) else { return }
-        try? library.setPipeline(PipelineStatus.queued, take: t.id)
-        lock.withLock {
-            let previous = postTasks.last
-            let task = Task.detached { [pipeline] in
-                await previous?.value
-                _ = try? await pipeline.process(t, provider: provider)
-            }
-            postTasks.append(task)
-        }
+        if (try? library.take(folder: folder)) == nil { _ = try? library.indexTake(at: folder) }
+        pipeline.enqueue(folder: folder, provider: provider)
     }
 
     /// Waits for background post-take work (e.g. before the process exits).
     public func waitForBackgroundWork() async {
-        for t in lock.withLock({ postTasks }) { await t.value }
+        await pipeline.waitForQueue()
     }
 
     public struct Started: Codable, Sendable {

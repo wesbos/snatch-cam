@@ -18,7 +18,7 @@ The repo has the engine (`SnatchCore`), the `snatch` CLI and MCP server, and the
 ## The app
 
 ```sh
-scripts/build-app.sh            # → dist/Snatch Cam.app (release, ad-hoc signed)
+scripts/build-app.sh            # → dist/Snatch Cam.app (release; signed with your Apple Development or Developer ID identity, else ad hoc)
 open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + system audio permission
 ```
 
@@ -128,12 +128,14 @@ Choose the services in **Settings (⌘,)**, with `snatch config`, or over MCP (`
 | Custom | ✓ | ✓ | Any OpenAI-compatible base URL (self-hosted Whisper, proxies) |
 
 - **Automatic** (the default) uses the first provider with a key, else Apple on-device.
-- Keys live in the login Keychain, one item per provider, readable by the app and the CLI. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
+- Keys live in the login Keychain, one item per provider, readable by the app and the CLI. A key saved or removed by one is seen by the other without a relaunch. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
 - Every model can be overridden per provider.
+- **Language:** this Mac's language by default; pick another, or "Detect automatically", in Settings › Transcription (`snatch config language fr|auto|default`).
+- Uploads are streamed from disk, and a rate limit, server error or dropped connection is retried three times before a take fails.
 
 ```sh
 snatch config                                   # what's chosen, which keys are set
-snatch config key deepgram KEY                  # or --clear
+snatch config key deepgram --stdin              # asks for the key (or pipe it in: pbpaste | snatch config key deepgram --stdin); --clear removes it
 snatch config transcription deepgram            # or auto
 snatch config summary anthropic
 snatch config model openai gpt-4o-transcribe    # --summary for the summary model
@@ -230,16 +232,18 @@ When Snatch Cam.app is running, `snatch mcp` relays to it over 127.0.0.1. The en
 The scripts use the release build of `snatch` if there is one, else the debug build. They need `ffmpeg` (with
 libx264), `ffprobe` and `ffplay`, plus `python3` with `numpy` for `av-sync.py`. `crash-test.sh` and `avsync-test.sh`
 reuse DIR: they delete it first, but only if it holds a `take.json` and nothing but a take's files.
-- `SNATCH_HOME=/tmp/x snatch …`: uses a throwaway library.
+- `SNATCH_HOME=/tmp/x snatch …`: uses a throwaway library. API keys still come from the login Keychain, read-only: such a run cannot replace or remove a saved key (set the provider's environment variable to use another).
 
 ## Error reporting (Sentry)
 
 The app reports crashes, app hangs, and every error shown in the bottom message bar (`Sources/SnatchCam/Telemetry.swift`). Where they go depends on the build:
-- **With a DSN:** put your Sentry project's DSN in `SENTRY_DSN` or a `.sentry-dsn` file (git-ignored) before running `scripts/build-app.sh`. The DSN is written into the app's Info.plist, and the app reports there.
+- **With a DSN:** put your Sentry project's DSN in a `.sentry-dsn` file (git-ignored; `#` comment lines are fine) or in `SNATCH_SENTRY_DSN` before running `scripts/build-app.sh`. The DSN is written into the app's Info.plist, the script prints where it came from, and the app reports there. A plain `SENTRY_DSN` is ignored at build time, since it may belong to another project.
 - **Without one:** the app reports only to Sentry Local on this Mac (`sentry local serve --open`, localhost:8969), and nothing leaves the machine.
 
 ```
 open "dist/Snatch Cam.app" --args --sentry-test   # send a test error
 ```
 
-`SENTRY_DSN` in the environment overrides the built-in DSN; `SENTRY_DEBUG=1` shows SDK logs. The message bar's copy button copies the error with the app and macOS versions.
+Before anything is sent, home-folder paths, volume and device names, the user and computer name and anything key-shaped are removed from the text; errors that are the app working as intended (a project name already taken, a missing key or permission) are not reported; network breadcrumbs are off. **Settings › Privacy › Send crash and error reports** switches all reporting off.
+
+`SENTRY_DSN` in the environment overrides the built-in DSN (an empty value counts as not set); `SENTRY_SPOTLIGHT` is honoured only for a localhost URL; `SENTRY_DEBUG=1` shows SDK logs. The message bar's copy button copies the error with the app and macOS versions.

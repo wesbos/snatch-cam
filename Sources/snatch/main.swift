@@ -40,11 +40,12 @@ snatch — multi-source recorder
   snatch search QUERY [--project NAME] [--raw] search what was said across takes: all the words, "exact phrase", prefix*
                                               (--raw: SQLite FTS5 syntax, e.g. intro OR outro)
   snatch config                                show providers, keys and models
-  snatch config key PROVIDER KEY | --clear     store an API key in the Keychain (xai, openai, groq, deepgram,
+  snatch config key PROVIDER --stdin | --clear store an API key in the Keychain: typed at a prompt, or piped in (xai, openai, groq, deepgram,
                                               assemblyai, elevenlabs, google, anthropic, custom)
   snatch config transcription PROVIDER|auto    which service transcribes takes (auto: first with a key, else apple)
   snatch config summary PROVIDER|auto          which service writes summaries
   snatch config model PROVIDER MODEL|default [--summary]   override a provider's model
+  snatch config language CODE|auto|default     language spoken in takes (auto: the provider detects it; default: this Mac's)
   snatch config custom-url URL                 base URL of an OpenAI-compatible server (…/v1)
   snatch mcp [--standalone]                    MCP server on stdio (for Claude Code and other agents). Relays to the
                                               app when it is running; --standalone always runs its own recorder.
@@ -386,22 +387,30 @@ case "config":
     case nil:
         print("transcription: \(settings.transcription ?? "auto") → \(settings.effectiveTranscription)")
         print("summary:       \(settings.summary ?? "auto") → \(settings.effectiveSummary)")
+        print("language:      \(settings.language ?? "default") → \(settings.languageCode ?? "detected by the provider")")
         if let u = settings.customBaseURL { print("custom URL:    \(u)") }
         for p in Providers.all {
             let key = !p.needsKey ? "no key needed" : Credentials.keyFromEnvironment(p.id) ? "key from \(p.envKey!)" : Credentials.hasKey(p.id) ? "key saved" : "no key"
             let models = [settings.transcriptionModel(p.id).map { "stt \($0)" }, settings.summaryModel(p.id).map { "summary \($0)" }].compactMap { $0 }
             print(String(format: "  %-11@ %-16@ %@", p.id, key, models.joined(separator: ", ")))
         }
-    case "xai-key"?:   // older spelling
-        if clear { try Credentials.setKey(nil, for: "xai"); print("xAI key removed") }
-        else if args.count >= 2 { try Credentials.setKey(args[1], for: "xai"); print("xAI key saved to the Keychain") }
-        else { print(Credentials.hasKey("xai") ? "xAI key is set" : "no xAI key set") }
-    case "key"?:
-        guard args.count >= 2 else { fail("snatch config key PROVIDER KEY | --clear") }
-        let id = known(args[1])
-        if clear { try Credentials.setKey(nil, for: id); print("\(id) key removed") }
-        else if args.count >= 3 { try Credentials.setKey(args[2], for: id); print("\(id) key saved to the Keychain") }
-        else { print(Credentials.hasKey(id) ? "\(id) key is set" : "no \(id) key set") }
+    case "xai-key"?, "key"?:   // "xai-key": older spelling of "key xai"
+        let stdin = flag("--stdin")
+        let rest = args[0] == "xai-key" ? ["xai"] + args.dropFirst() : Array(args.dropFirst())
+        guard let first = rest.first else { fail("snatch config key PROVIDER [--stdin | --clear]") }
+        let id = known(first)
+        do {
+            if clear { try Credentials.setKey(nil, for: id); print("\(id) key removed") }
+            else if stdin || rest.count >= 2 {
+                // An argument is in the shell history and in `ps` for as long as this runs: prefer --stdin.
+                if !stdin { FileHandle.standardError.write(Data("warning: a key given as an argument stays in your shell history; use `snatch config key \(id) --stdin`\n".utf8)) }
+                let key = (stdin ? readSecret(prompt: "\(Providers.info(id)?.name ?? id) API key (not shown): ") : rest[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty else { fail("no key given") }
+                try Credentials.setKey(key, for: id)
+                print("\(id) key saved to the Keychain")
+            }
+            else { print(Credentials.hasKey(id) ? "\(id) key is set" : "no \(id) key set") }
+        } catch { fail("\(error)") }
     case "transcription"?, "summary"?:
         guard args.count >= 2 else { fail("snatch config \(args[0]) PROVIDER|auto") }
         let v = args[1] == "auto" ? nil : known(args[1])
@@ -416,12 +425,17 @@ case "config":
         if summaryModel { settings.summaryModels[id] = m } else { settings.models[id] = m }
         try lib.saveTranscriptionSettings(settings)
         print("\(id) \(summaryModel ? "summary" : "transcription") model: \(m ?? "default")")
+    case "language"?:
+        guard args.count >= 2 else { fail("snatch config language CODE|auto|default") }
+        settings.language = args[1] == "default" ? nil : args[1].lowercased()
+        try lib.saveTranscriptionSettings(settings)
+        print("language: \(settings.language ?? "default") → \(settings.languageCode ?? "detected by the provider")")
     case "custom-url"?:
         guard args.count >= 2 else { fail("snatch config custom-url URL") }
-        settings.customBaseURL = args[1] == "none" ? nil : args[1]
+        do { settings.customBaseURL = args[1] == "none" ? nil : try TranscriptionSettings.validBaseURL(args[1]) } catch { fail("\(error)") }
         try lib.saveTranscriptionSettings(settings)
         print("custom URL: \(settings.customBaseURL ?? "none")")
-    default: fail("snatch config [key|transcription|summary|model|custom-url] …")
+    default: fail("snatch config [key|transcription|summary|model|language|custom-url] …")
     }
 
 case "preview":
