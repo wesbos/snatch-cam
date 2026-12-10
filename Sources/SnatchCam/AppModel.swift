@@ -365,7 +365,7 @@ final class AppModel {
         let nc = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             mountObservers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { Task { await self?.rescanCards() } }
+                Task { @MainActor in await self?.rescanCards() }
             })
         }
         Task { await rescanCards() }
