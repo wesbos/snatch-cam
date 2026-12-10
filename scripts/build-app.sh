@@ -17,6 +17,11 @@ for s in 16 32 128 256 512; do
   sips -z $((s*2)) $((s*2)) assets/AppIcon.png --out "$iconset/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+# Crash reporting: your Sentry DSN from $SENTRY_DSN or a git-ignored .sentry-dsn file (never committed).
+# Without one, the app reports only to Sentry Local on this Mac.
+dsn="${SENTRY_DSN:-$( [ -f .sentry-dsn ] && tr -d '[:space:]' < .sentry-dsn )}"
+dsn_plist=""
+[ -n "$dsn" ] && dsn_plist="<key>SentryDSN</key><string>$dsn</string>"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -26,6 +31,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>com.snatchcam.app</string>
   <key>CFBundleExecutable</key><string>SnatchCam</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
+  $dsn_plist
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
   <key>CFBundleVersion</key><string>1</string>

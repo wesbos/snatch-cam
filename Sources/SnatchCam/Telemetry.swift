@@ -1,18 +1,21 @@
 import Foundation
 import Sentry
 
-/// Crash and error reporting. By default everything goes to Sentry Local (`sentry local serve`, localhost:8969),
-/// nothing leaves the machine. Set SENTRY_DSN to also send to a real Sentry project.
+/// Crash and error reporting. Builds made with a DSN (scripts/build-app.sh reads SENTRY_DSN or .sentry-dsn into
+/// Info.plist) report to that Sentry project; others report only to Sentry Local (`sentry local serve`,
+/// localhost:8969) and nothing leaves the machine. SENTRY_DSN in the environment overrides both.
 enum Telemetry {
     static func start() {
         let env = ProcessInfo.processInfo.environment
         SentrySDK.start { o in
             // The SDK stays off without a DSN; this placeholder points at the local receiver.
-            o.dsn = env["SENTRY_DSN"] ?? "http://local@localhost:8969/0"
-            o.enableSpotlight = true
+            let hosted = env["SENTRY_DSN"] ?? (Bundle.main.infoDictionary?["SentryDSN"] as? String)
+            o.dsn = hosted ?? "http://local@localhost:8969/0"
+            // Local copies of events for `sentry local serve` (harmless when it isn't running).
+            o.enableSpotlight = hosted == nil || env["SENTRY_SPOTLIGHT"] != nil
             o.spotlightUrl = env["SENTRY_SPOTLIGHT"] ?? "http://localhost:8969/stream"
             o.releaseName = "snatch-cam@" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev")
-            o.environment = env["SENTRY_DSN"] == nil ? "local" : "production"
+            o.environment = hosted == nil ? "local" : "production"
             o.debug = env["SENTRY_DEBUG"] != nil
             o.sendDefaultPii = false
             o.tracesSampleRate = 0

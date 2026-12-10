@@ -6,3 +6,4 @@
 dist/
 takes/
 .DS_Store
+.sentry-dsn

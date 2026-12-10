@@ -224,13 +224,14 @@ When Snatch Cam.app is running, `snatch mcp` relays to it over 127.0.0.1. The en
 - `scripts/unique-frames.sh FILE`: counts frames whose content actually changed (true content fps).
 - `SNATCH_HOME=/tmp/x snatch …`: uses a throwaway library.
 
-## Error reporting (Sentry Local)
+## Error reporting (Sentry)
 
-The app reports crashes, app hangs, and every error shown in the bottom message bar to Sentry (`Sources/RecorderApp/Telemetry.swift`). By default it sends only to Sentry Local on this machine, so nothing leaves the Mac:
+The app reports crashes, app hangs, and every error shown in the bottom message bar (`Sources/SnatchCam/Telemetry.swift`). Where they go depends on the build:
+- **With a DSN:** put your Sentry project's DSN in `SENTRY_DSN` or a `.sentry-dsn` file (git-ignored) before running `scripts/build-app.sh`. The DSN is written into the app's Info.plist, and the app reports there.
+- **Without one:** the app reports only to Sentry Local on this Mac (`sentry local serve --open`, localhost:8969), and nothing leaves the machine.
 
 ```
-sentry local serve --open        # receiver on localhost:8969, plus the web UI
 open "dist/Snatch Cam.app" --args --sentry-test   # send a test error
 ```
 
-Set `SENTRY_DSN` to also send to a real Sentry project, and `SENTRY_DEBUG=1` for SDK logs. The message bar's copy button copies the error with the app and macOS versions.
+`SENTRY_DSN` in the environment overrides the built-in DSN; `SENTRY_DEBUG=1` shows SDK logs. The message bar's copy button copies the error with the app and macOS versions.
