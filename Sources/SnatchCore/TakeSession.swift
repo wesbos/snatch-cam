@@ -429,6 +429,8 @@ public final class TakeSession: @unchecked Sendable {
         for v in w.video.values { v.cancel() }
         for a in w.wavs.values { a.cancel() }
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("take.json"))
+        // The folder too, if this take made it and nothing else is in it.
+        if (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.isEmpty == true { try? FileManager.default.removeItem(at: folder) }
         lock.withLock { out = Writers(); _origin = nil; manifest = nil; power = nil }
     }
 
