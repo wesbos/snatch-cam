@@ -33,7 +33,7 @@ open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + 
 | Shortcut | Action |
 |---|---|
 | ⌥⌘R | Record / stop (works system-wide) |
-| ⌥⌘B | Stop and mark the take bad |
+| ⌥⌘B | Stop and mark the take bad (it is not sent for transcription) |
 | ⌥⌘M | Add a marker |
 | ⌘P | Open a project in a new tab (type to filter; Return creates a new project) |
 | (⌘P) “New project … in…” | Create the project in a folder you pick; Settings › Recording sets the default folder |
@@ -214,9 +214,9 @@ When Snatch Cam.app is running, `snatch mcp` relays to it over 127.0.0.1. The en
 | One clock | Everything is timestamped on the host clock. t0 is set 0.5 s in the future, after every source is delivering, so every file starts at exactly 0. |
 | Audio drift | Each audio device is resampled onto the host clock (`DriftCorrector`). The Volt 1 runs at −68 ppm, which would otherwise slip ~245 ms per hour. |
 | Constant frame rate | Screen frames are paced onto exact 1/fps slots. When the screen is idle, the last frame is repeated. |
-| Crash safety | Movies are fragmented every 2 s and WAV headers are patched every second. `snatch recover` (automatic in MCP) finishes interrupted takes. |
+| Crash safety | Movies are fragmented every 2 s and WAV headers are patched every second. `snatch recover` (automatic in the app and in MCP, in the background) finishes interrupted takes; one it cannot finish stays interrupted, says why, and is retried. |
 | Frame rate match | If the camera runs at 29.97 or 59.94, the screen is paced at the same NTSC rate, and timecode tracks carry the matching frame duration. One rate per take means Resolve never drops or repeats frames. |
-| Sleep | While recording, the Mac and its displays are kept awake. Sleeping displays are woken before a take, because a sleeping display disappears from the display list. |
+| Sleep | While recording, the Mac and its displays are kept awake. Sleeping displays are woken before a take, because a sleeping display disappears from the display list. A forced sleep (lid closed, Apple menu › Sleep) during a take is marked in it, in the app and `snatch record` alike: the files have a cut there. |
 | System audio timing | Tap timestamps are shifted by the output device's latency (28 ms on MacBook speakers), so SYSTEM.wav lines up with when sound is heard. Measured mic vs. system: 0.3 ms. |
 | Health | `snatch record` shows each source's fps, encoder backlog, peaks and disk time left, with warnings. They are saved into the take's `problems`. |
 
