@@ -134,12 +134,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// ⌥⌘R anywhere: Carbon hot keys need no Accessibility permission.
     private func registerHotKey() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+        var status = InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
             Task { @MainActor in (NSApp.delegate as? AppDelegate)?.model?.toggleRecording() }
             return noErr
         }, 1, &spec, nil, nil)
-        let id = EventHotKeyID(signature: OSType(0x5245_4352), id: 1)  // 'RECR'
-        RegisterEventHotKey(UInt32(kVK_ANSI_R), UInt32(cmdKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+        if status == noErr {
+            let id = EventHotKeyID(signature: OSType(0x5245_4352), id: 1)  // 'RECR'
+            status = RegisterEventHotKey(UInt32(kVK_ANSI_R), UInt32(cmdKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+        }
+        // Another app may own ⌥⌘R (eventHotKeyExistsErr): say so, and stop offering it, rather than fail silently.
+        guard status != noErr else { return }
+        model?.hotKeyWorks = false
+        model?.message = status == OSStatus(eventHotKeyExistsErr)
+            ? "⌥⌘R is taken by another app, so it won't start or stop takes; use the Record button"
+            : "The ⌥⌘R shortcut could not be set up (error \(status)); use the Record button"
     }
 }
 

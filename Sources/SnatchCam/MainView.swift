@@ -556,7 +556,7 @@ struct Footer: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.busy || model.project == nil || model.scene.isEmpty)
-                .tooltip(model.live ? "Stop recording ⌥⌘R" : model.recording ? "Cancel before it starts ⌥⌘R" : "Start recording ⌥⌘R")
+                .tooltip((model.live ? "Stop recording" : model.recording ? "Cancel before it starts" : "Start recording") + (model.hotKeyWorks ? " ⌥⌘R" : ""))
                 .accessibilityLabel(model.recording ? "Stop recording" : "Start recording")
                 Group {
                     if model.stopping {

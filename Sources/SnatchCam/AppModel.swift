@@ -78,6 +78,8 @@ final class AppModel {
     var busy = false
     var message: String?
     var lastProblems: [String] = []
+    /// False when ⌥⌘R could not be registered (another app owns it).
+    var hotKeyWorks = true
 
     /// Show an error in the message bar and report it.
     func fail(_ error: Error, _ context: String = "app") {
@@ -154,11 +156,13 @@ final class AppModel {
         project = try? library.currentProject()
         // Sources are armed per project, so there must always be one: reuse the last used, or start one.
         if project == nil {
-            if let last = projects.first { try? library.setCurrent(last.id) }
-            else {
-                let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-                _ = try? library.createProject(name: "Recording \(f.string(from: Date()))")
-            }
+            do {
+                if let last = projects.first { try library.setCurrent(last.id) }
+                else {
+                    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+                    _ = try library.createProject(name: "Recording \(f.string(from: Date()))")
+                }
+            } catch { fail(error) }
             projects = (try? library.projects()) ?? []
             project = try? library.currentProject()
         }
