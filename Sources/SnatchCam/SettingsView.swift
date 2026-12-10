@@ -39,6 +39,17 @@ struct SettingsView: View {
                         .padding(.top, 4)
                     }
                     Theme.line.frame(height: 1)
+                    section("Agents", icon: "powerplug") {
+                        Toggle(isOn: Binding(get: { model.mcpEnabled }, set: { model.mcpEnabled = $0 })) {
+                            Text("Let agents control Snatch Cam (MCP server)").font(Theme.ui(12))
+                        }
+                        .toggleStyle(.switch).controlSize(.small)
+                        Text(model.mcpEnabled
+                             ? "On: programs running as you on this Mac can list sources, see preview frames, and start and stop takes through `snatch mcp`, using this app's camera, microphone and screen permissions."
+                             : "Off: nothing is listening. `snatch mcp` then runs its own recorder, which cannot share devices this app has open.")
+                            .font(Theme.ui(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Theme.line.frame(height: 1)
                 }
                 section("Transcription", icon: "waveform") {
                     picker(Providers.transcription, selection: $settings.transcription, effective: settings.effectiveTranscription)

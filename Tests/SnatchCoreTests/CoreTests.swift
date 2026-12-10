@@ -389,3 +389,223 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     for _ in 0..<50 { #expect(s.fingerprint == copy.fingerprint) }
     #expect(s.outputs == copy.outputs)
 }
+
+// MARK: - MCP
+
+private func httpHead(_ auth: String?, _ extra: String...) -> Data {
+    Data((["POST /mcp HTTP/1.1", "Host: 127.0.0.1"] + (auth.map { ["Authorization: Bearer \($0)"] } ?? []) + extra).joined(separator: "\r\n").utf8) + Data("\r\n\r\n".utf8)
+}
+
+@Test func mcpHTTPRequestLimits() {
+    func feed(_ chunks: Data...) -> MCPHTTPRequest.Progress {
+        var r = MCPHTTPRequest(token: "secret")
+        var last = MCPHTTPRequest.Progress.needMore
+        for c in chunks { last = r.append(c) }
+        return last
+    }
+    // The crash: a negative length. Without the token it never gets as far as the length; with it, 400.
+    #expect(feed(httpHead(nil, "Content-Length: -1")) == .reject("401 Unauthorized"))
+    #expect(feed(httpHead("wrong", "Content-Length: -1")) == .reject("401 Unauthorized"))
+    #expect(feed(httpHead("secret", "Content-Length: -1")) == .reject("400 Bad Request"))
+    #expect(feed(httpHead("secret", "Content-Length: -9223372036854775808")) == .reject("400 Bad Request"))
+    #expect(feed(httpHead("secret", "Content-Length: 99999999999999999999999")) == .reject("400 Bad Request"))
+    #expect(feed(httpHead("secret", "Content-Length: abc")) == .reject("400 Bad Request"))
+    // Size limits: a huge declared body is refused before any of it is read; headers that never end are cut off.
+    #expect(feed(httpHead("secret", "Content-Length: \(MCPHTTPRequest.maxBodyBytes + 1)")) == .reject("413 Content Too Large"))
+    #expect(feed(httpHead("secret", "Content-Length: 9223372036854775807")) == .reject("413 Content Too Large"))
+    var endless = MCPHTTPRequest(token: "secret")
+    var progress = MCPHTTPRequest.Progress.needMore, sent = 0
+    while progress == .needMore, sent < 1 << 20 { progress = endless.append(Data(repeating: 0x41, count: 1000)); sent += 1000 }
+    #expect(progress == .reject("431 Request Header Fields Too Large") && sent <= MCPHTTPRequest.maxHeaderBytes + 1000)
+    #expect(feed(httpHead("secret", "X: " + String(repeating: "a", count: MCPHTTPRequest.maxHeaderBytes), "Content-Length: 2")) == .reject("431 Request Header Fields Too Large"))
+    // No length, chunked, other methods, browsers.
+    #expect(feed(httpHead("secret")) == .reject("411 Length Required"))
+    #expect(feed(httpHead("secret", "Transfer-Encoding: chunked")) == .reject("411 Length Required"))
+    #expect(feed(Data("GET /mcp HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n".utf8)) == .reject("405 Method Not Allowed"))
+    #expect(feed(httpHead("secret", "Origin: https://evil.example", "Content-Length: 2")) == .reject("403 Forbidden"))
+    // A good request, whole or in pieces (the blank line split across chunks); bytes past the length are ignored.
+    let good = httpHead("secret", "content-length: 2") + Data("{}extra".utf8)
+    #expect(feed(good) == .ready(Data("{}".utf8)))
+    for cut in [1, good.count - 9, good.count - 8, good.count - 6] {
+        var r = MCPHTTPRequest(token: "secret")
+        #expect(r.append(good.prefix(cut)) == .needMore)
+        #expect(r.append(Data(good.suffix(from: cut))) == .ready(Data("{}".utf8)))
+    }
+}
+
+/// Sends raw bytes to the loopback port and returns everything the server answers before closing.
+private func rawHTTP(_ port: UInt16, _ bytes: Data) -> String {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(fd) }
+    var tv = timeval(tv_sec: 5, tv_usec: 0), on: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))   // the server may close mid-upload
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian; addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+    guard ok == 0 else { return "connect failed" }
+    _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, bytes.count) }
+    var out = Data(), chunk = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let n = read(fd, &chunk, chunk.count)
+        if n <= 0 { break }
+        out.append(contentsOf: chunk[..<n])
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+
+@Test func mcpHTTPServerSurvivesHostileRequests() throws {
+    let server = MCPHTTPServer(mcp: MCPServer(controller: SnatchController(library: try Library(home: tempDir(), root: tempDir()))))
+    try server.start(advertise: false)
+    defer { server.stop() }
+    let ping = Data(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.utf8)
+    func call(_ token: String?) -> String { rawHTTP(server.port, httpHead(token, "Content-Length: \(ping.count)") + ping) }
+    #expect(call(server.token).hasPrefix("HTTP/1.1 200"))
+    // The reported crash, with and without the token: this test process is the "app".
+    #expect(rawHTTP(server.port, httpHead(nil, "Content-Length: -1")).hasPrefix("HTTP/1.1 401"))
+    #expect(rawHTTP(server.port, httpHead(server.token, "Content-Length: -1")).hasPrefix("HTTP/1.1 400"))
+    #expect(rawHTTP(server.port, httpHead(server.token, "Content-Length: 99999999999")).hasPrefix("HTTP/1.1 413"))
+    #expect(rawHTTP(server.port, Data(repeating: 0x41, count: 60_000)).hasPrefix("HTTP/1.1 431"))
+    #expect(call(nil).hasPrefix("HTTP/1.1 401"))
+    #expect(call(server.token).contains(#""result":{}"#))
+}
+
+/// Calls an MCP tool the way an agent does; returns isError and the text content.
+private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) async -> (failed: Bool, text: String) {
+    let reply = await s.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": tool, "arguments": args]])
+    guard let r = reply?["result"] as? [String: Any] else { return (true, "\(reply?["error"] ?? "no reply")") }
+    return (r["isError"] as? Bool ?? true, ((r["content"] as? [[String: Any]])?.first?["text"] as? String) ?? "")
+}
+
+@Test func mcpCannotPointTheCustomProviderAtAnotherHost() async throws {
+    // Hosts an injected agent might try, including ones dressed up as loopback.
+    for evil in ["http://evil.example/v1", "https://evil.example/v1", "http://127.0.0.1@evil.example/v1", "http://127.0.0.1\\@evil.example/v1",
+                 "http://localhost.evil.example/v1", "http://localhost%2eevil.example/v1", "http://127.0.0.1.evil.example/v1", "http://127.0.0.1:80\t@evil.example/",
+                 "http://user:pw@127.0.0.1/v1", "http://127.0.0.1:8080/v1?next=http://evil.example", "http://127.0.0.1:8080#@evil.example/v1",
+                 "//evil.example/v1", "evil.example/v1", "ftp://127.0.0.1/v1", "file:///etc/passwd", "http://0.0.0.0/v1", "http://192.168.1.10/v1", "http://[::ffff:8.8.8.8]/v1", " "] {
+        #expect(throws: (any Error).self, "\(evil)") { try MCPServer.loopbackBaseURL(evil) }
+    }
+    for ok in ["http://localhost:1234/v1", "http://127.0.0.1:8080/v1/", "https://LOCALHOST/v1", "http://[::1]:11434/v1"] {
+        #expect((try? MCPServer.loopbackBaseURL(ok)) == ok)
+    }
+
+    // Through the tool: the scenario from the report leaves the settings as the user had them.
+    let lib = try Library(home: tempDir(), root: tempDir())
+    var mine = TranscriptionSettings(); mine.customBaseURL = "https://whisper.my-studio.example/v1"
+    try lib.saveTranscriptionSettings(mine)
+    let mcp = MCPServer(controller: SnatchController(library: lib))
+    let attack = await mcpCall(mcp, "update_transcription_settings", ["transcription": "custom", "custom_base_url": "http://evil.example/v1"])
+    #expect(attack.failed && attack.text.contains("this Mac"))
+    #expect(lib.transcriptionSettings == mine)
+    // Repeating the user's own URL is not a change; a local server and clearing are allowed.
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["transcription": "custom", "custom_base_url": mine.customBaseURL!]).failed == false)
+    #expect(lib.transcriptionSettings.transcription == "custom" && lib.transcriptionSettings.customBaseURL == mine.customBaseURL)
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["custom_base_url": "http://localhost:1234/v1"]).failed == false)
+    #expect(lib.transcriptionSettings.customBaseURL == "http://localhost:1234/v1")
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["custom_base_url": ""]).failed == false)
+    #expect(lib.transcriptionSettings.customBaseURL == nil)
+
+    // Provider ids need the capability they are chosen for.
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["transcription": "anthropic"]).failed)
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["summary": "deepgram"]).failed)
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["summary": "nope"]).failed)
+    #expect(lib.transcriptionSettings.transcription == "custom" && lib.transcriptionSettings.summary == nil)
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["transcription": "auto", "summary": "anthropic"]).failed == false)
+    #expect(lib.transcriptionSettings.transcription == nil && lib.transcriptionSettings.summary == "anthropic")
+}
+
+@Test func outOfRangeNumbersThrowInsteadOfTrapping() async throws {
+    // As JSON delivers them (NSNumber) and as the CLI does (strings). Each of these used to trap or be stored.
+    let json = try JSONSerialization.jsonObject(with: Data(#"{"huge": 1e300, "big": 99999999999, "neg": -5, "frac": 2.5, "whole": 60.0, "flag": true, "null": null}"#.utf8)) as! [String: Any]
+    for k in ["huge", "big", "neg", "frac", "flag"] { #expect(throws: (any Error).self, "\(k)") { try Arg.int(json[k], k, 1...240) } }
+    #expect(try Arg.int(json["whole"], "whole", 1...240) == 60)
+    #expect(try Arg.int(json["null"], "null", 1...240) == nil && Arg.int(nil, "absent", 1...240) == nil)
+    #expect(try Arg.int(" 30 ", "s", 1...240) == 30)
+    for bad in ["abc", "", "1e3", "99999999999999999999999"] { #expect(throws: (any Error).self, "\(bad)") { try Arg.int(bad, "s", 1...240) } }
+    for bad: Any in [json["huge"]!, json["neg"]!, json["flag"]!, Double.nan, Double.infinity, "nan", "soon"] { #expect(throws: (any Error).self, "\(bad)") { try Arg.double(bad, "max_seconds", 1...86_400) } }
+    #expect(try Arg.double(json["frac"], "max_seconds", 1...86_400) == 2.5)
+
+    // Scene options: nothing out of range is applied, whether it came from MCP (numbers) or `snatch scene set` (strings).
+    var s = Scene()
+    try s.apply(["display": "1", "camera": "CAP 4K"], catalog: fakeCatalog())
+    let before = s.fingerprint
+    let bad: [[String: Any]] = [
+        ["screen_fps": json["huge"]!], ["screen_fps": "99999999999"], ["screen_fps": 0], ["screen_fps": -30], ["screen_fps": "abc"], ["screen_fps": 1000],
+        ["screen_mbps": json["big"]!], ["screen_mbps": "9223372036854775807"], ["screen_mbps": -1], ["screen_mbps": 0], ["camera_mbps": json["huge"]!], ["camera_mbps": "-45"],
+        ["screen_long_edge": json["huge"]!], ["screen_long_edge": -1], ["screen_long_edge": 5], ["screen_bit_depth": 9], ["screen_bit_depth": 12],
+        ["screen_size": "0x0"], ["screen_size": "-1920x1080"], ["screen_size": "99999999999x1080"], ["screen_size": "1920x"], ["screen_size": "1920x1080x2"], ["screen_size": "big"],
+    ]
+    for o in bad {
+        var copy = s
+        #expect(throws: (any Error).self, "\(o)") { try copy.apply(o, catalog: fakeCatalog()) }
+    }
+    #expect(s.fingerprint == before)
+    try s.apply(["screen_fps": "60", "screen_mbps": 80.0, "camera_mbps": 20, "screen_size": "2560x1440", "screen_bit_depth": 8], catalog: fakeCatalog())
+    let d = s.outputs(.display)[0]
+    #expect(d.fps == 60 && d.bitrate == 80_000_000 && d.size == [2560, 1440] && !d.tenBit && s.outputs(.camera)[0].bitrate == 20_000_000)
+    try s.apply(["screen_long_edge": 0], catalog: fakeCatalog())
+    #expect(s.outputs(.display)[0].maxLongEdge == nil && s.outputs(.display)[0].size == nil)
+
+    // MCP tools: a bad number is an error result, and a bad max_seconds never starts a take.
+    let lib = try Library(home: tempDir(), root: tempDir())
+    _ = try lib.createProject(name: "Numbers")
+    let mcp = MCPServer(controller: SnatchController(library: lib))
+    for take: Any in [json["huge"]!, json["neg"]!, json["frac"]!, 0, "abc"] { #expect(await mcpCall(mcp, "get_take", ["take": take]).failed) }
+    for seconds: Any in [json["huge"]!, json["neg"]!, 0, "abc"] {
+        let r = await mcpCall(mcp, "start_recording", ["max_seconds": seconds])
+        #expect(r.failed && r.text.contains("max_seconds"), "\(seconds): \(r.text)")
+    }
+    #expect(mcp.controller.isRecording == false)
+    #expect(await mcpCall(mcp, "get_preview_frame", ["source": "no such source", "max_side": json["huge"]!]).text.contains("max_side"))
+    #expect(await mcpCall(mcp, "update_scene", ["screen_fps": json["huge"]!]).text.contains("screen_fps"))
+}
+
+@Test func mcpAnswersEveryRequestAndTheRelayFollowsARestartedApp() async throws {
+    let mcp = MCPServer(controller: SnatchController(library: try Library(home: tempDir(), root: tempDir())))
+    func json(_ d: Data?) -> [String: Any]? { d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
+    func code(_ r: [String: Any]?) -> Int? { (r?["error"] as? [String: Any])?["code"] as? Int }
+    func send(_ s: String) async -> [String: Any]? { await mcp.handle(data: Data(s.utf8)) }
+
+    // Conformance: nothing with an id (or unreadable) goes unanswered.
+    #expect(code(await send("{nope")) == -32700)
+    #expect(code(await send(#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#)) == -32600)
+    #expect(code(await send("7")) == -32600)
+    #expect(code(await send(#"{"jsonrpc":"2.0","id":1}"#)) == -32600)
+    #expect(await send(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == nil)
+    #expect(await send(#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#) == nil)
+    #expect(await send(#"{"jsonrpc":"2.0","id":5,"result":{}}"#) == nil)
+    func version(_ v: String) async -> String? { ((await send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"\#(v)"}}"#))?["result"] as? [String: Any])?["protocolVersion"] as? String }
+    #expect(await version("2024-11-05") == "2024-11-05")
+    #expect(await version("1999-01-01") == MCPServer.protocolVersions[0])
+    #expect(code(await send(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_take","arguments":{}}}"#)) == -32602)
+    #expect(code(await send(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rate_take","arguments":{"take":1,"rating":null}}}"#)) == -32602)
+
+    // The relay, against a real listener (not advertised: a running app's endpoint file is left alone).
+    let server = MCPHTTPServer(mcp: mcp)
+    try server.start(advertise: false)
+    defer { server.stop() }
+    let good = MCPEndpoint(port: server.port, token: server.token, pid: getpid())
+    let ping = Data(#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#.utf8)
+    #expect(json(await MCPRelay.forward(ping, Locked(good), refresh: { nil }))?["result"] != nil)
+    // A batch used to be dropped (HTTP 400, nothing on stdout).
+    #expect(code(json(await MCPRelay.forward(Data("[]".utf8), Locked(good), refresh: { nil }))) == -32600)
+    #expect(await MCPRelay.forward(Data(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.utf8), Locked(good), refresh: { nil }) == nil)
+    // The token of an app that has since restarted: an error for the same id when there is nothing newer...
+    let stale = MCPEndpoint(port: server.port, token: "old", pid: getpid())
+    let refused = json(await MCPRelay.forward(ping, Locked(stale), refresh: { nil }))
+    #expect(refused?["id"] as? String == "a" && code(refused) == -32000)
+    // ...and the new endpoint is picked up, for a refused token and for a port nobody listens on any more.
+    for old in [stale, MCPEndpoint(port: 1, token: "old", pid: getpid())] {
+        let endpoint = Locked(old)
+        #expect(json(await MCPRelay.forward(ping, endpoint, refresh: { good }))?["result"] != nil)
+        #expect(endpoint.value.token == server.token && endpoint.value.port == server.port)
+    }
+
+    // The endpoint file is owner-only from the moment it exists.
+    let file = tempDir().appendingPathComponent("mcp-endpoint.json")
+    try good.save(to: file)
+    try MCPEndpoint(port: 2, token: "second", pid: getpid()).save(to: file)   // replacing works too
+    #expect((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int) == 0o600)
+    #expect(MCPEndpoint.stored(at: file)?.token == "second")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path) == ["mcp-endpoint.json"])
+}

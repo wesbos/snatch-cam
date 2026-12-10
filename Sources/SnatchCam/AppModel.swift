@@ -111,6 +111,11 @@ final class AppModel {
     /// MCP for agents, served by the app so agents and the window share one engine.
     private var mcpHTTP: MCPHTTPServer?
     var mcpPort: UInt16? { mcpHTTP?.port }
+    /// Settings › Agents. Off: no listener and no endpoint file, so nothing else on this Mac can drive the recorder
+    /// (or fetch preview frames) with the app's camera, microphone and screen permissions.
+    var mcpEnabled: Bool = UserDefaults.standard.object(forKey: "mcpServer") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(mcpEnabled, forKey: "mcpServer"); applyMCPSetting() }
+    }
 
     private let ci = CIContext(options: [.cacheIntermediates: false])
     private var ticker: Timer?
@@ -192,11 +197,18 @@ final class AppModel {
         if !Permission.requiredGranted || (firstRun && !snapshotting) { showPermissions = true }
         if Permission.requiredGranted { await restartMonitoring() }
         startTicker()
-        let http = MCPHTTPServer(mcp: MCPServer(controller: controller))
-        do { try http.start(); mcpHTTP = http } catch { message = "MCP server: \(error)"; Telemetry.capture(error, "mcp") }
+        applyMCPSetting()
     }
 
     func shutdown() { mcpHTTP?.stop() }
+
+    /// Starts or stops the MCP server to match the setting (at launch, and when the toggle changes).
+    private func applyMCPSetting() {
+        guard mcpEnabled else { mcpHTTP?.stop(); mcpHTTP = nil; return }
+        guard mcpHTTP == nil else { return }
+        let http = MCPHTTPServer(mcp: MCPServer(controller: controller))
+        do { try http.start(); mcpHTTP = http } catch { message = "MCP server: \(error)"; Telemetry.capture(error, "mcp") }
+    }
 
     /// Follows changes made by agents over MCP (they drive the same controller).
     private func syncWithController() {
