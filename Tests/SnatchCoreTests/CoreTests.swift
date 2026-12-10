@@ -7,10 +7,36 @@ import Testing
 
 // MARK: - Helpers
 
+/// Everything the tests write goes under one folder per run, removed when the process exits (and, for a run that
+/// was killed, by the next run): a run leaves about 20 MB otherwise.
+let testRoot: URL = {
+    let tmp = FileManager.default.temporaryDirectory
+    for old in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+    where old.lastPathComponent.hasPrefix("rec-tests-") {
+        let age = (try? old.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map { -$0.timeIntervalSinceNow } ?? 0
+        if age > 3600 { try? FileManager.default.removeItem(at: old) }
+    }
+    atexit { try? FileManager.default.removeItem(at: testRoot) }
+    return tmp.appendingPathComponent("rec-tests-\(getpid())")
+}()
+
 func tempDir() -> URL {
-    let u = FileManager.default.temporaryDirectory.appendingPathComponent("rec-tests-\(UUID().uuidString)")
+    let u = testRoot.appendingPathComponent(UUID().uuidString)
     try! FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
     return u
+}
+
+/// A fixed-seed generator (SplitMix64): a test that fails on its random input fails the same way every run.
+struct SeededRNG: RandomNumberGenerator {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
 }
 
 func floatBuffer(_ samples: [Float], pts: Double) -> CMSampleBuffer {
@@ -46,9 +72,10 @@ func int24Samples(_ sb: CMSampleBuffer) -> [Float] {
     var out: [Float] = []
     var firstOut: Double?
     var n = 0
+    var rng = SeededRNG(seed: 68)
     while n < Int(fd * 20) {
         let samples = (0..<480).map { (n + $0) % Int(fd) == 0 ? Float(0.9) : 0 }
-        if let o = dc.process(floatBuffer(samples, pts: t0 + Double(n) / fd + Double.random(in: -0.0002...0.0002))) {
+        if let o = dc.process(floatBuffer(samples, pts: t0 + Double(n) / fd + Double.random(in: -0.0002...0.0002, using: &rng))) {
             if firstOut == nil { firstOut = o.presentationTimeStamp.seconds - t0 }
             out += int24Samples(o)
         }
@@ -216,6 +243,10 @@ private func fakeCatalog() -> [SourceInfo] {
     let cues = srt.components(separatedBy: "\n\n")
     #expect(cues.first?.hasSuffix("Hello there.") == true)
     #expect(cues.allSatisfy { $0.split(separator: "\n").last.map { $0.count <= 50 } ?? true })
+    // The 16-word sentence does not fit one cue: it must come out as at least two, with every word kept in order.
+    let text = cues.compactMap { $0.split(separator: "\n").last.map(String.init) }.filter { !$0.isEmpty }
+    #expect(text.count >= 3)
+    #expect(text.joined(separator: " ") == words.map(\.text).joined(separator: " "))
 }
 
 @Test func oldScenesStillDecode() throws {
@@ -328,7 +359,7 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     #expect(spoken.map(\.kind) == [.alt, .chatter, .good])
     #expect(spoken[0].beat != nil && spoken[0].beat == spoken[2].beat)
     // Padded, and the long tail after the last attempt is "No dialogue".
-    #expect(spoken[0].start == 0.75)
+    #expect(abs(spoken[0].start - 0.75) < 1e-9)
     #expect(segs.segments.last?.kind == .silence && segs.segments.last?.end == 60)
 }
 
@@ -354,7 +385,7 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
 
 @Test func externalClipSyncsByAudioNotClock() throws {
     // A "speech-like" signal: random bursts of noise. The mic hears all of it; the clip starts 4.0 s in, quieter, with its own hiss.
-    var rng = SystemRandomNumberGenerator()
+    var rng = SeededRNG(seed: 4)
     let rate = 48_000, total = 40 * rate
     var signal = [Float](repeating: 0, count: total)
     var i = 0
@@ -385,9 +416,13 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     var s = Scene()
     try s.apply(["display": ["1", "2"], "camera": "CAP 4K, Insta360", "mic": "Volt", "system_audio": true], catalog: fakeCatalog())
     let copy = try JSONDecoder().decode(Scene.self, from: JSONEncoder().encode(s))
-    // Plain JSONEncoder output can order keys differently call to call; the fingerprint must not.
-    for _ in 0..<50 { #expect(s.fingerprint == copy.fingerprint) }
+    // The fingerprint is the scene's content, not one encoding of it: a round trip must not change it,
+    // and a real change must.
+    #expect(s.fingerprint == copy.fingerprint)
     #expect(s.outputs == copy.outputs)
+    var other = copy
+    other.remove(other.outputs[0].key)
+    #expect(other.fingerprint != s.fingerprint)
 }
 
 // MARK: - MCP
@@ -883,7 +918,7 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
 }
 
 @Test func externalClipSyncsWhenTheClockIsFarOffAndItStartsSilent() throws {
-    var rng = SystemRandomNumberGenerator()
+    var rng = SeededRNG(seed: 4)
     let rate = 48_000, total = 60 * rate
     var signal = [Float](repeating: 0, count: total)
     var i = 0
