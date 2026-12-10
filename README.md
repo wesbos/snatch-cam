@@ -18,7 +18,7 @@ The repo has the engine (`SnatchCore`), the `snatch` CLI and MCP server, and the
 ## The app
 
 ```sh
-scripts/build-app.sh            # → dist/Snatch Cam.app (release, ad-hoc signed)
+scripts/build-app.sh            # → dist/Snatch Cam.app (release; signed with your Apple Development or Developer ID identity, else ad hoc)
 open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + system audio permission
 ```
 
@@ -229,7 +229,7 @@ When Snatch Cam.app is running, `snatch mcp` relays to it over 127.0.0.1. The en
 ## Error reporting (Sentry)
 
 The app reports crashes, app hangs, and every error shown in the bottom message bar (`Sources/SnatchCam/Telemetry.swift`). Where they go depends on the build:
-- **With a DSN:** put your Sentry project's DSN in `SENTRY_DSN` or a `.sentry-dsn` file (git-ignored) before running `scripts/build-app.sh`. The DSN is written into the app's Info.plist, and the app reports there.
+- **With a DSN:** put your Sentry project's DSN in a `.sentry-dsn` file (git-ignored; `#` comment lines are fine) or in `SNATCH_SENTRY_DSN` before running `scripts/build-app.sh`. The DSN is written into the app's Info.plist, the script prints where it came from, and the app reports there. A plain `SENTRY_DSN` is ignored at build time, since it may belong to another project.
 - **Without one:** the app reports only to Sentry Local on this Mac (`sentry local serve --open`, localhost:8969), and nothing leaves the machine.
 
 ```
