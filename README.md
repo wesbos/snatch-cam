@@ -220,8 +220,16 @@ When Snatch Cam.app is running, `snatch mcp` relays to it over 127.0.0.1. The en
 - `snatch selftest-drift [--clicks] [--ppm -68]`: runs the resampler against a simulated drifting device.
 - `snatch tap-probe`: counts system-audio callbacks per 250 ms.
 - `scripts/verify-take.sh DIR`: checks per-file duration, frames, gaps and timecode.
-- `scripts/crash-test.sh DIR SECS -- …`: runs a take and `kill -9`s it after SECS seconds.
+- `scripts/crash-test.sh DIR SECS -- …`: runs a take and `kill -9`s it after SECS seconds, then verifies it.
 - `scripts/unique-frames.sh FILE`: counts frames whose content actually changed (true content fps).
+- `scripts/make-avsync.sh OUT.mov`: writes a 20 s test video with a white flash and a beep at every whole second.
+- `scripts/avsync-test.sh DIR OUT.mov -- …`: records while that video plays and has `scripts/av-sync.py` measure how
+  far each recorded beep lands from its flash. `scripts/frame-counter.html` is a page that shows a running frame
+  number, to record and count.
+
+The scripts use the release build of `snatch` if there is one, else the debug build. They need `ffmpeg` (with
+libx264), `ffprobe` and `ffplay`, plus `python3` with `numpy` for `av-sync.py`. `crash-test.sh` and `avsync-test.sh`
+reuse DIR: they delete it first, but only if it holds a `take.json` and nothing but a take's files.
 - `SNATCH_HOME=/tmp/x snatch …`: uses a throwaway library.
 
 ## Error reporting (Sentry)
