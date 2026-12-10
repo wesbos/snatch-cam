@@ -107,7 +107,7 @@ public final class Library: @unchecked Sendable {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !clean.contains("/") else { throw SnatchError.capture("invalid project name") }
         if try project(named: clean) != nil { throw SnatchError.capture("project \"\(clean)\" already exists") }
-        let dir = folder ?? root.appendingPathComponent(clean)
+        let dir = folder ?? projectsFolder.appendingPathComponent(clean)
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("takes"), withIntermediateDirectories: true)
         // A new project starts from the current project's scene, so devices carry over.
         let scene = (try? currentProject())?.scene ?? Scene()

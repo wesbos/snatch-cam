@@ -53,7 +53,7 @@ struct IconButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(label)
+        .tooltip(label)
         .accessibilityLabel(label)
         .onHover { hover = $0 }
     }
@@ -113,5 +113,76 @@ struct MaybeScroll<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         if snapshotting { VStack(spacing: 0) { content; Spacer(minLength: 0) } } else { ScrollView { content } }
+    }
+}
+
+// MARK: - Tooltips
+
+extension View {
+    /// A tooltip shown after a short hover, in its own little window by the pointer. `.help` loses its tooltip
+    /// whenever SwiftUI re-renders the view (hover highlights, live meters), so the app draws its own.
+    func tooltip(_ text: String) -> some View {
+        onHover { inside in Tooltip.shared.hover(inside, text) }
+            .accessibilityHint(text)
+    }
+}
+
+@MainActor
+final class Tooltip {
+    static let shared = Tooltip()
+    private var panel: NSPanel?
+    private var pending: DispatchWorkItem?
+    private var current: String?
+
+    func hover(_ inside: Bool, _ text: String) {
+        pending?.cancel()
+        guard inside, !text.isEmpty else {
+            if current == text || !inside { hide() }
+            return
+        }
+        current = text
+        let work = DispatchWorkItem { [weak self] in self?.show(text) }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    private func hide() {
+        current = nil
+        panel?.orderOut(nil)
+    }
+
+    private func show(_ text: String) {
+        guard current == text else { return }
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .systemFont(ofSize: 11)
+        label.textColor = .white
+        label.preferredMaxLayoutWidth = 320
+        let size = label.fittingSize
+        let pad: CGFloat = 6
+        let p = panel ?? {
+            let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+            p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
+            p.level = .popUpMenu; p.ignoresMouseEvents = true; p.isReleasedWhenClosed = false
+            panel = p
+            return p
+        }()
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: size.width + pad * 2, height: size.height + pad * 2))
+        box.wantsLayer = true
+        box.layer?.backgroundColor = NSColor(white: 0.16, alpha: 0.97).cgColor
+        box.layer?.cornerRadius = 5
+        box.layer?.borderWidth = 0.5
+        box.layer?.borderColor = NSColor(white: 1, alpha: 0.12).cgColor
+        label.frame = NSRect(x: pad, y: pad, width: size.width, height: size.height)
+        box.addSubview(label)
+        p.contentView = box
+        // Below-right of the pointer, kept on screen.
+        let m = NSEvent.mouseLocation
+        var origin = NSPoint(x: m.x + 10, y: m.y - box.frame.height - 18)
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(m) })?.visibleFrame {
+            origin.x = min(origin.x, screen.maxX - box.frame.width - 4)
+            if origin.y < screen.minY { origin.y = m.y + 18 }
+        }
+        p.setFrame(NSRect(origin: origin, size: box.frame.size), display: true)
+        p.orderFront(nil)
     }
 }

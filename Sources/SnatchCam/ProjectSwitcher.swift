@@ -45,10 +45,20 @@ struct ProjectSwitcher: View {
                     if canCreate {
                         row(selected: selection == matches.count) {
                             Image(systemName: "plus").frame(width: 16).foregroundStyle(Theme.blue)
-                            Text("New project “\(query.trimmingCharacters(in: .whitespaces))”").font(Theme.ui(13, .medium))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("New project “\(query.trimmingCharacters(in: .whitespaces))”").font(Theme.ui(13, .medium))
+                                Text("in \((model.library.projectsFolder.path as NSString).abbreviatingWithTildeInPath)")
+                                    .font(Theme.ui(10)).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
+                            }
                             Spacer()
                         }
                         .onTapGesture(perform: create)
+                        row(selected: selection == matches.count + 1) {
+                            Image(systemName: "folder.badge.plus").frame(width: 16).foregroundStyle(Theme.blue)
+                            Text("New project “\(query.trimmingCharacters(in: .whitespaces))” in…").font(Theme.ui(13, .medium))
+                            Spacer()
+                        }
+                        .onTapGesture(perform: createElsewhere)
                     }
                 }
                 .padding(6)
@@ -61,7 +71,7 @@ struct ProjectSwitcher: View {
         .onChange(of: query) { selection = 0 }
     }
 
-    var rows: Int { matches.count + (canCreate ? 1 : 0) }
+    var rows: Int { matches.count + (canCreate ? 2 : 0) }
 
     func row<C: View>(selected: Bool, @ViewBuilder _ content: () -> C) -> some View {
         HStack(spacing: 10, content: content)
@@ -71,8 +81,20 @@ struct ProjectSwitcher: View {
     }
 
     func commit() {
-        if selection < matches.count { pick(matches[selection]) } else if canCreate { create() }
+        if selection < matches.count { pick(matches[selection]) }
+        else if canCreate { selection == matches.count + 1 ? createElsewhere() : create() }
     }
     func pick(_ p: Project) { model.switchProject(p); model.showProjects = false }
     func create() { model.createProject(query.trimmingCharacters(in: .whitespaces)); model.showProjects = false }
+
+    /// Pick the folder the project's folder goes in (a drive, a client folder…).
+    func createElsewhere() {
+        let name = query.trimmingCharacters(in: .whitespaces)
+        model.showProjects = false
+        DispatchQueue.main.async {
+            if let parent = AppModel.chooseFolder(prompt: "Create “\(name)” Here", from: model.library.projectsFolder) {
+                model.createProject(name, in: parent)
+            }
+        }
+    }
 }

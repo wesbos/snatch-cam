@@ -24,7 +24,7 @@ open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + 
 
 **Main window:**
 - Sources are listed on the left. Click the circle to arm one. Right-click an input to hide it; "+ N hidden" under a group shows them again. Hover an armed source and click **⋯** for its settings: name, codec, bitrate, fps, size, bit depth.
-- Previews are live before you record. Record reuses the open devices, so a take starts in under a second. The camera tile has grid overlays (thirds, centre, safe).
+- Previews are live before you record. Record reuses the open devices, so a take starts in under a second. The camera tile has overlays: thirds, centre, title safe, and 16:9 or 9:16 crop frames (the outside is dimmed).
 - The footer has labelled meters, Record, a timer, the size of 10 minutes with the current outputs (hover for each file, and time left on the disk), and health. While recording it shows the disk time left at the real data rate.
 
 **Shortcuts:**
@@ -35,6 +35,7 @@ open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + 
 | ⌥⌘B | Stop and mark the take bad |
 | ⌥⌘M | Add a marker |
 | ⌘P | Open a project in a new tab (type to filter; Return creates a new project) |
+| (⌘P) “New project … in…” | Create the project in a folder you pick; Settings › Recording sets the default folder |
 | ⌘1–⌘9 | Switch to project tab 1–9 |
 | ⌘T | Show / hide the Takes drawer (pop it out into its own window from its header) |
 | ⌘\\ | Hide all previews |

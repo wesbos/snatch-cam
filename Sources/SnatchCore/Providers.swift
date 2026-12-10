@@ -227,6 +227,13 @@ extension Library {
         }
     }
 
+    /// Where new projects go (a folder per project inside it): Settings › Recording, default ~/Movies/Snatch Cam.
+    public var projectsFolder: URL {
+        get { ((try? setting("projects_folder")) ?? nil).map { URL(fileURLWithPath: $0) } ?? root }
+    }
+
+    public func setProjectsFolder(_ url: URL?) throws { try setSetting("projects_folder", url?.path) }
+
     public var transcriptionSettings: TranscriptionSettings {
         get {
             guard let s = try? setting("transcription"), let d = s.data(using: .utf8),

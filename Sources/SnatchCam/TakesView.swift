@@ -94,7 +94,7 @@ struct TakesView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(f.rawValue.capitalized)
+                    .tooltip(f.rawValue.capitalized)
                 }
             }
             .padding(2).background(RoundedRectangle(cornerRadius: 7).fill(Theme.bg)).padding(10)
@@ -136,7 +136,7 @@ struct TakesView: View {
             Label(title, systemImage: icon).font(Theme.ui(11)).frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.plain).foregroundStyle(Theme.blue)
-        .help("Queued one at a time with the provider chosen in Settings (⌘,)")
+        .tooltip("Queued one at a time with the provider chosen in Settings (⌘,)")
     }
 
     func count(_ f: TakeFilter) -> Int {
@@ -175,12 +175,12 @@ struct TakeRow: View {
                 HStack(spacing: 6) {
                     Text(model.duration(take.durationSeconds ?? 0)).font(Theme.mono(11)).foregroundStyle(Theme.muted)
                     if take.problems > 0 { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(Theme.amber) }
-                    if take.status == "recovered" { Image(systemName: "bandage").font(.system(size: 10)).foregroundStyle(Theme.amber).help("Recovered after a crash") }
+                    if take.status == "recovered" { Image(systemName: "bandage").font(.system(size: 10)).foregroundStyle(Theme.amber).tooltip("Recovered after a crash") }
                     if PipelineStatus.running.contains(take.pipeline ?? "") {
-                        ProgressView().controlSize(.mini).help(PipelineLabel.text(take.pipeline))
+                        ProgressView().controlSize(.mini).tooltip(PipelineLabel.text(take.pipeline))
                     } else if let p = take.pipeline, p == PipelineStatus.interrupted || p.hasPrefix(PipelineStatus.failedPrefix) {
                         Image(systemName: "text.bubble.badge.exclamationmark").font(.system(size: 10)).foregroundStyle(Theme.amber)
-                            .help(PipelineLabel.text(p))
+                            .tooltip(PipelineLabel.text(p))
                     }
                 }
             }
@@ -285,11 +285,11 @@ struct TakeDetail: View {
                         Theme.line.frame(width: 1, height: 16)
                         Group {
                             Button { jump(-1) } label: { Image(systemName: "backward.end").frame(width: 24, height: 24) }
-                                .keyboardShortcut("[", modifiers: []).help("Previous segment  [")
+                                .keyboardShortcut("[", modifiers: []).tooltip("Previous segment  [")
                             Button { jump(1) } label: { Image(systemName: "forward.end").frame(width: 24, height: 24) }
-                                .keyboardShortcut("]", modifiers: []).help("Next segment  ]")
+                                .keyboardShortcut("]", modifiers: []).tooltip("Next segment  ]")
                             Button { jump(1, goodOnly: true) } label: { Image(systemName: "forward.end.fill").foregroundStyle(Theme.green).frame(width: 24, height: 24) }
-                                .keyboardShortcut("]", modifiers: .shift).help("Next good take  ⇧]")
+                                .keyboardShortcut("]", modifiers: .shift).tooltip("Next good take  ⇧]")
                         }
                         .buttonStyle(.plain).foregroundStyle(Theme.muted).font(.system(size: 12, weight: .medium)).contentShape(Rectangle())
                     }
@@ -407,7 +407,7 @@ struct TakeDetail: View {
                     Label(failed ? "Retry" : p == nil ? "Transcribe" : "Re-transcribe", systemImage: "text.bubble")
                 }
                 .controlSize(.small)
-                .help("Runs transcription and the title again with the providers chosen in Settings (⌘,)")
+                .tooltip("Runs transcription and the title again with the providers chosen in Settings (⌘,)")
             }
         }
     }
@@ -445,7 +445,7 @@ struct TakeDetail: View {
                                 .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(isMain ? Theme.blue : .clear, lineWidth: 2))
                                 .frame(width: w - 2, height: h - 2)
                                 .onTapGesture { if !isMain { makeMain(v.name) } }
-                                .help(isMain ? "Plays the sound; the others follow it" : "Click to hear this angle")
+                                .tooltip(isMain ? "Plays the sound; the others follow it" : "Click to hear this angle")
                         }
                     }
                 }
@@ -548,7 +548,9 @@ struct TakeDetail: View {
         let takeTime = player.currentTime().seconds.isFinite ? player.currentTime().seconds + currentOffset : 0
         player.replaceCurrentItem(with: AVPlayerItem(url: folder.appendingPathComponent(name)))
         currentVideo = name
-        player.seek(to: CMTime(seconds: max(0, takeTime - currentOffset), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        // A little tolerance after: older takes' camera track starts a frame after 0:00, and an exact seek to 0 shows black.
+        player.seek(to: CMTime(seconds: max(0, takeTime - currentOffset), preferredTimescale: 600), toleranceBefore: .zero,
+                    toleranceAfter: CMTime(seconds: 0.05, preferredTimescale: 600))
     }
 }
 

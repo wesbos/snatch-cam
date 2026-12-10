@@ -8,6 +8,7 @@ struct SettingsView: View {
     @State private var settings = TranscriptionSettings()
     @State private var expanded: String?
     @State private var keyed: Set<String> = []
+    @State private var projectsFolder = URL(fileURLWithPath: NSHomeDirectory())
 
     var body: some View {
         ScrollView {
@@ -23,6 +24,19 @@ struct SettingsView: View {
                         }
                         Text("Devices are already rolling during the countdown; the take starts exactly when it reaches zero and the previews turn red.")
                             .font(Theme.ui(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            Text("New projects go in").font(Theme.ui(12))
+                            Text((projectsFolder.path as NSString).abbreviatingWithTildeInPath).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                                .lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Button("Change…") {
+                                if let u = AppModel.chooseFolder(prompt: "Use for New Projects", from: projectsFolder) {
+                                    try? model.library.setProjectsFolder(u); projectsFolder = u
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(.top, 4)
                     }
                     Theme.line.frame(height: 1)
                 }
@@ -53,6 +67,7 @@ struct SettingsView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             settings = model?.library.transcriptionSettings ?? TranscriptionSettings()
+            if let m = model { projectsFolder = m.library.projectsFolder }
             refreshKeys()
         }
         .onChange(of: settings) { _, new in

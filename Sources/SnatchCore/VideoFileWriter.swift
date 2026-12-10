@@ -151,10 +151,22 @@ public final class VideoFileWriter: @unchecked Sendable {
         return (input, sample)
     }
 
+    /// Set on the writer queue once the first frame is in.
+    private var wroteFirstFrame = false
+
     public func appendVideo(_ pixelBuffer: CVPixelBuffer, at pts: CMTime) {
         _queued.mutate { $0 += 1 }
         queue.async { [self] in
             guard !finished, pts >= origin.host, writer.status == .writing else { _queued.mutate { $0 -= 1 }; return }
+            // A camera's first frame lands a little after t0 (up to one frame). Without a frame at exactly t0 the track
+            // starts with a gap: players show black at 0:00 and editors a black first frame. Hold the first frame from t0.
+            if !wroteFirstFrame {
+                wroteFirstFrame = true
+                let gap = (pts - origin.host).seconds
+                if gap > 0.0005, gap < 1, waitUntilReady(video), adaptor.append(pixelBuffer, withPresentationTime: origin.host) {
+                    _stats.mutate { $0.framesWritten += 1 }
+                }
+            }
             if waitUntilReady(video), adaptor.append(pixelBuffer, withPresentationTime: pts) {
                 let t = (pts - origin.host).seconds
                 _stats.mutate { $0.framesWritten += 1; $0.lastPTSSeconds = t }

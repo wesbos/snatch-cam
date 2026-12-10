@@ -4,7 +4,19 @@ import Observation
 import SnatchCore
 import SwiftUI
 
-enum GridMode: String, CaseIterable { case off, thirds, center, safe }
+enum GridMode: String, CaseIterable {
+    case off, thirds, center, safe, wide = "16:9", vertical = "9:16"
+    var title: String {
+        switch self {
+        case .off: "Off"
+        case .thirds: "Rule of thirds"
+        case .center: "Centre"
+        case .safe: "Title safe (90%)"
+        case .wide: "16:9 frame"
+        case .vertical: "9:16 frame (vertical crop)"
+        }
+    }
+}
 
 /// UI state over SnatchController. Everything the window shows comes from here.
 @MainActor @Observable
@@ -221,6 +233,15 @@ final class AppModel {
     /// Which connected device each output is using now.
     var resolved: [String: SnatchCore.Scene.Match] { scene.resolve(catalog: catalog) }
 
+    /// Asks for a folder (for new projects).
+    static func chooseFolder(prompt: String, from start: URL?) -> URL? {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
+        p.allowsMultipleSelection = false; p.prompt = prompt
+        p.directoryURL = start
+        return p.runModal() == .OK ? p.url : nil
+    }
+
     // MARK: External cameras
 
     /// Camera cards mounted now (scanned), newest mount first.
@@ -377,10 +398,10 @@ final class AppModel {
         Task { await restartMonitoring() }
     }
 
-    func createProject(_ name: String) {
+    func createProject(_ name: String, in parent: URL? = nil) {
         guard !recording else { return }
         do {
-            _ = try library.createProject(name: name)
+            _ = try library.createProject(name: name, folder: parent?.appendingPathComponent(name))
             reload()
             Task { await restartMonitoring() }
         } catch { fail(error) }

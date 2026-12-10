@@ -27,6 +27,7 @@ struct MainView: View {
             Footer(model: model)
         }
         .background(Theme.bg)
+        .ignoresSafeArea(.container, edges: .top)   // the header is the title bar
         .onChange(of: model.takesPlacement) { old, new in
             if new == .window { openWindow(id: "takes"); model.takesPrefersWindow = true }
             if new == .drawer { model.takesPrefersWindow = false }
@@ -55,14 +56,16 @@ struct Header: View {
                 }
                 .padding(.leading, 6)
             }
-            Spacer()
+            // Empty title-bar space still drags the window.
+            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
+                .gesture(WindowDragGesture())
             if let port = model.mcpPort {
                 HStack(spacing: 4) {
                     Image(systemName: "powerplug").font(.system(size: 12))
                     Circle().fill(Theme.green).frame(width: 6, height: 6)
                 }
                 .foregroundStyle(Theme.muted).frame(height: 28).padding(.horizontal, 6)
-                .help("MCP server on 127.0.0.1:\(port) — agents connect with `snatch mcp`")
+                .tooltip("MCP server on 127.0.0.1:\(port) — agents connect with `snatch mcp`")
             }
             if model.permissionsMissing {
                 IconButton(symbol: "lock.shield", label: "Permissions needed", tint: Theme.amber) { model.showPermissions = true }
@@ -74,8 +77,8 @@ struct Header: View {
                 if let f = model.project?.folder { NSWorkspace.shared.open(URL(fileURLWithPath: f)) }
             }
         }
-        .padding(.leading, 78).padding(.trailing, 10)   // room for the traffic lights
-        .frame(height: 44)
+        .padding(.leading, 78).padding(.trailing, 8)   // room for the traffic lights, in the title bar row
+        .frame(height: 38)
         .background(Theme.panel)
         .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
     }
@@ -102,7 +105,7 @@ struct Sidebar: View {
     @ViewBuilder func group(_ symbol: String, _ label: String, _ sources: [SourceInfo]) -> some View {
         Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(Theme.muted)
             .frame(height: 28).padding(.leading, 16).padding(.top, 10)
-            .help(label).accessibilityLabel(label)
+            .tooltip(label).accessibilityLabel(label)
         ForEach(sources.filter { !model.isHidden($0) }, id: \.id) { s in SourceRow(model: model, source: s) }
         let hidden = sources.filter { model.isHidden($0) }
         if !hidden.isEmpty { HiddenSources(model: model, sources: hidden) }
@@ -159,6 +162,7 @@ struct SourceRow: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.recording)
+                .tooltip(armed ? "Disarm \(source.name): stop recording it" : "Arm \(source.name): record it to its own file")
                 .accessibilityLabel("\(armed ? "Disarm" : "Arm") \(source.name)")
 
                 VStack(alignment: .leading, spacing: 1) {
@@ -176,7 +180,7 @@ struct SourceRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if armed, let tier = model.matchTier(source), tier != .exact {
                     Image(systemName: "link").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.blue)
-                        .help("Device moved; found again by \(tier == .vendorModel ? "model" : "name")")
+                        .tooltip("Device moved; found again by \(tier == .vendorModel ? "model" : "name")")
                 }
                 Text(spec).font(Theme.mono(11)).foregroundStyle(Theme.muted)
                 if let o = output, (hover || showSettings) && !model.recording {
@@ -185,12 +189,12 @@ struct SourceRow: View {
                             .frame(width: 22, height: 22).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("\(source.name) settings")
+                    .tooltip("\(source.name) settings")
                     .popover(isPresented: $showSettings, arrowEdge: .trailing) { SourceSettings(model: model, key: o.key) }
                 }
             }
             .frame(minHeight: 32)
-            .help(source.unavailable.map { "\($0): it's listed, but sends no video until it's open" } ?? "")
+            .tooltip(source.unavailable.map { "\($0): it's listed, but sends no video until it's open" } ?? "")
             .contextMenu {
                 Button("Hide \(shortName)") { model.setHidden(source, true) }
                     .disabled(armed)
@@ -252,7 +256,7 @@ struct AudioRoute: View {
             Image(systemName: video.audio.isEmpty ? "speaker.slash" : "speaker.wave.2")
                 .font(.system(size: 10)).foregroundStyle(video.audio.isEmpty ? Theme.faint : Theme.muted)
                 .frame(width: 14)
-                .help(video.audio.isEmpty ? "\(video.name).mov has no audio" : "Audio embedded in \(video.name).mov")
+                .tooltip(video.audio.isEmpty ? "\(video.name).mov has no audio" : "Audio embedded in \(video.name).mov")
             ForEach(model.scene.audios) { a in
                 let on = video.audio.contains(a.key)
                 Button { model.setEmbedded(a, in: video, !on) } label: {
@@ -268,7 +272,7 @@ struct AudioRoute: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.recording)
-                .help(on ? "\(a.source.name) is embedded in \(video.name).mov, in sync. Click to leave it out."
+                .tooltip(on ? "\(a.source.name) is embedded in \(video.name).mov, in sync. Click to leave it out."
                          : "\(a.source.name) is not in \(video.name).mov (still recorded to \(a.name).wav). Click to embed it.")
                 .accessibilityLabel("\(SourceRow.shortName(a.source)) in \(video.name)")
                 .accessibilityValue(on ? "on" : "off")
@@ -364,15 +368,22 @@ struct PreviewTile: View {
                                                                      lineWidth: model.live || model.preparing ? 2 : 1))
         .overlay(alignment: .topLeading) { Chip(text: output.name).padding(10) }
         .overlay(alignment: .bottomLeading) { Chip(text: stats, mono: true, color: Theme.chipText).padding(10) }
-        .overlay(alignment: .bottomTrailing) { Chip(text: audioText, color: output.audio.isEmpty ? Theme.muted : Theme.chipText).padding(10).help("Audio embedded in \(output.name).mov") }
+        .overlay(alignment: .bottomTrailing) { Chip(text: audioText, color: output.audio.isEmpty ? Theme.muted : Theme.chipText).padding(10).tooltip("Audio embedded in \(output.name).mov") }
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 2) {
                 if isCamera {
-                    IconButton(symbol: "squareshape.split.3x3", label: "Grid: \(model.grid.rawValue)",
-                               tint: model.grid == .off ? Theme.chipText : Theme.blue) {
-                        let all = GridMode.allCases
-                        model.grid = all[(all.firstIndex(of: model.grid)! + 1) % all.count]
+                    Menu {
+                        Picker("Overlay", selection: $model.grid) {
+                            ForEach(GridMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Image(systemName: "squareshape.split.3x3").font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(model.grid == .off ? Theme.chipText : Theme.blue)
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
                     }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .tooltip("Overlay: \(model.grid.title)")
                 }
                 IconButton(symbol: model.previewOff.contains(key) ? "eye.slash" : "eye", label: "Preview", tint: Theme.chipText) {
                     if model.previewOff.contains(key) { model.previewOff.remove(key) } else { model.previewOff.insert(key) }
@@ -417,6 +428,15 @@ struct GridOverlay: View {
     var body: some View {
         GeometryReader { g in
             let w = g.size.width, h = g.size.height
+            if mode == .wide || mode == .vertical {
+                // The largest centred frame of that shape; everything outside it is dimmed.
+                let ratio: CGFloat = mode == .wide ? 16.0 / 9 : 9.0 / 16
+                let fw = min(w, h * ratio), fh = fw / ratio
+                let frame = CGRect(x: (w - fw) / 2, y: (h - fh) / 2, width: fw, height: fh)
+                Path { p in p.addRect(CGRect(x: 0, y: 0, width: w, height: h)); p.addRect(frame) }
+                    .fill(Color.black.opacity(0.5), style: FillStyle(eoFill: true))
+                Path { p in p.addRect(frame) }.stroke(Color.white.opacity(0.6), lineWidth: 1)
+            }
             Path { p in
                 switch mode {
                 case .thirds:
@@ -430,7 +450,7 @@ struct GridOverlay: View {
                     p.addEllipse(in: CGRect(x: w / 2 - 36, y: h / 2 - 36, width: 72, height: 72))
                 case .safe:
                     p.addRect(CGRect(x: w * 0.05, y: h * 0.05, width: w * 0.9, height: h * 0.9))
-                case .off: break
+                case .off, .wide, .vertical: break
                 }
             }
             .stroke(Color.white.opacity(0.3), style: StrokeStyle(lineWidth: 1, dash: mode == .safe ? [4, 3] : []))
@@ -449,7 +469,7 @@ struct Footer: View {
             VStack(spacing: model.scene.audios.count > 2 ? 4 : 7) {
                 ForEach(model.scene.audios.filter(model.isConnected).prefix(4)) { a in
                     meter(a.kind == .systemAudio ? "desktopcomputer" : "mic", label: SourceRow.shortName(a.source), a.name)
-                        .help("\(SourceRow.shortName(a.source)) → \(a.name).wav")
+                        .tooltip("\(SourceRow.shortName(a.source)) → \(a.name).wav")
                 }
             }
             .frame(maxWidth: 300)
@@ -468,7 +488,7 @@ struct Footer: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.busy || model.project == nil || model.scene.isEmpty)
-                .help(model.live ? "Stop recording ⌥⌘R" : model.recording ? "Cancel before it starts ⌥⌘R" : "Start recording ⌥⌘R")
+                .tooltip(model.live ? "Stop recording ⌥⌘R" : model.recording ? "Cancel before it starts ⌥⌘R" : "Start recording ⌥⌘R")
                 .accessibilityLabel(model.recording ? "Stop recording" : "Start recording")
                 Group {
                     if model.preparing {
@@ -544,7 +564,7 @@ struct Footer: View {
 
     func stat(_ symbol: String, _ text: String, tip: String, color: Color = Theme.muted) -> some View {
         HStack(spacing: 6) { Image(systemName: symbol).font(.system(size: 12)); Text(text).font(Theme.mono(12)).lineLimit(1).fixedSize() }
-            .foregroundStyle(color).help(tip)
+            .foregroundStyle(color).tooltip(tip)
     }
 
     @ViewBuilder var health: some View {
@@ -620,7 +640,7 @@ struct DrawerHandle: View {
                 height = min(900, max(220, (start ?? height) - g.translation.height))
             }
             .onEnded { _ in start = nil })
-        .help("Drag to resize")
+        .tooltip("Drag to resize")
     }
 }
 
@@ -630,7 +650,8 @@ struct ProjectTabs: View {
     @State private var hover: Int?
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
+            Theme.line.frame(width: 1, height: 38)
             ForEach(Array(model.openProjects.enumerated()), id: \.element.id) { i, p in
                 tab(p, index: i)
             }
@@ -639,7 +660,7 @@ struct ProjectTabs: View {
                     .frame(width: 26, height: 26).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Open or create a project ⌘P")
+            .tooltip("Open or create a project ⌘P")
             .popover(isPresented: $model.showProjects, arrowEdge: .bottom) { ProjectSwitcher(model: model) }
             // ⌘1…⌘9
             ForEach(0..<9, id: \.self) { i in
@@ -649,32 +670,34 @@ struct ProjectTabs: View {
         }
     }
 
+    /// Flat, full-height tabs like VS Code: the active one is the colour of the area below and has an accent line.
     func tab(_ p: Project, index: Int) -> some View {
         let current = p.id == model.project?.id
         let recordingHere = current && model.recording
         return HStack(spacing: 6) {
-            if recordingHere { Circle().fill(Theme.red).frame(width: 6, height: 6) }
-            else { Image(systemName: "folder").font(.system(size: 11)).foregroundStyle(current ? Theme.text : Theme.faint) }
+            if recordingHere { Circle().fill(model.live ? Theme.red : Theme.amber).frame(width: 6, height: 6) }
             Text(p.name.count > 28 ? p.name.prefix(27) + "…" : p.name).font(Theme.ui(12, current ? .medium : .regular)).lineLimit(1)
                 .foregroundStyle(current ? Theme.text : Theme.muted)
-            if model.openProjectIDs.count > 1 {
-                Button { model.closeTab(p.id) } label: {
-                    Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.muted)
-                        .frame(width: 14, height: 14)
-                }
-                .buttonStyle(.plain)
-                .opacity(hover == p.id || current ? 1 : 0)
-                .disabled(recordingHere)
-                .help("Close tab (the project stays on disk)")
+            Button { model.closeTab(p.id) } label: {
+                Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.muted)
+                    .frame(width: 16, height: 16)
+                    .background(RoundedRectangle(cornerRadius: 3).fill(hover == p.id ? Theme.hover : .clear))
             }
+            .buttonStyle(.plain)
+            .opacity(model.openProjectIDs.count > 1 && (hover == p.id || current) ? 1 : 0)
+            .disabled(recordingHere || model.openProjectIDs.count < 2)
+            .tooltip("Close tab (the project stays on disk)")
         }
-        .padding(.horizontal, 10).frame(height: 28)
+        .padding(.leading, 12).padding(.trailing, 6)
+        .frame(height: 38)
         .fixedSize()
-        .background(RoundedRectangle(cornerRadius: 6).fill(current ? Theme.hover : (hover == p.id ? Theme.rowHover : .clear)))
+        .background(current ? Theme.bg : (hover == p.id ? Theme.rowHover : Theme.panel))
+        .overlay(alignment: .top) { if current { Theme.blue.frame(height: 1.5) } }
+        .overlay(alignment: .trailing) { Theme.line.frame(width: 1) }
         .contentShape(Rectangle())
         .onTapGesture { if !current { model.switchProject(p) } }
         .onHover { hover = $0 ? p.id : (hover == p.id ? nil : hover) }
-        .help(index < 9 ? "\(p.name) ⌘\(index + 1)" : p.name)
+        .tooltip(index < 9 ? "\(p.name) · ⌘\(index + 1)" : p.name)
         .contextMenu {
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p.folder)]) }
             if model.openProjectIDs.count > 1 { Button("Close Tab") { model.closeTab(p.id) } }
