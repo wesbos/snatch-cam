@@ -197,7 +197,7 @@ struct MenuBarLabel: View {
         return img
     }
     var body: some View {
-        if let model, model.recording {
+        if let model, model.live {
             // Menu bar images are drawn as one-colour templates; a non-template image keeps the dot red.
             Image(nsImage: Self.recordingImage(model.elapsedText))
         } else {

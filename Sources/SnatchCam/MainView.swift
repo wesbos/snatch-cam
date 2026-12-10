@@ -50,8 +50,8 @@ struct Header: View {
             ProjectTabs(model: model)
             if model.recording, let n = model.takeNumber {
                 HStack(spacing: 6) {
-                    Circle().fill(Theme.red).frame(width: 7, height: 7)
-                    Text("Take \(n)").font(Theme.mono(12)).foregroundStyle(Theme.redText)
+                    Circle().fill(model.live ? Theme.red : Theme.amber).frame(width: 7, height: 7)
+                    Text(model.live ? "Take \(n)" : "Take \(n) starting").font(Theme.mono(12)).foregroundStyle(model.live ? Theme.redText : Theme.amber)
                 }
                 .padding(.leading, 6)
             }
@@ -282,6 +282,23 @@ struct AudioRoute: View {
 struct Previews: View {
     @Bindable var model: AppModel
     var body: some View {
+        grid
+            .overlay {
+                // Big countdown: speak when it says "Recording".
+                if let c = model.countdown, model.countdownSetting > 0 {
+                    VStack(spacing: 6) {
+                        Text(c > 0.9 ? "\(Int(c.rounded(.up)))" : "●").font(.system(size: 120, weight: .bold, design: .rounded)).monospacedDigit()
+                        Text("Recording starts…").font(Theme.ui(14, .medium))
+                    }
+                    .foregroundStyle(Theme.amber)
+                    .padding(40)
+                    .background(RoundedRectangle(cornerRadius: 24).fill(Color.black.opacity(0.55)))
+                    .allowsHitTesting(false)
+                }
+            }
+    }
+
+    var grid: some View {
         GeometryReader { g in
             let tiles = activeTiles
             let (cols, w) = Self.layout(count: tiles.count, in: CGSize(width: g.size.width - 16, height: g.size.height - 16))
@@ -343,7 +360,8 @@ struct PreviewTile: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(model.recording ? Theme.red.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(model.live ? Theme.red.opacity(0.7) : model.preparing ? Theme.amber.opacity(0.6) : Color.white.opacity(0.06),
+                                                                     lineWidth: model.live || model.preparing ? 2 : 1))
         .overlay(alignment: .topLeading) { Chip(text: output.name).padding(10) }
         .overlay(alignment: .bottomLeading) { Chip(text: stats, mono: true, color: Theme.chipText).padding(10) }
         .overlay(alignment: .bottomTrailing) { Chip(text: audioText, color: output.audio.isEmpty ? Theme.muted : Theme.chipText).padding(10).help("Audio embedded in \(output.name).mov") }
@@ -440,20 +458,27 @@ struct Footer: View {
                 Button { model.toggleRecording() } label: {
                     ZStack {
                         Circle().strokeBorder(Theme.text, lineWidth: 2)
-                        if model.recording { RoundedRectangle(cornerRadius: 3).fill(Theme.red).frame(width: 16, height: 16) }
+                        if model.live { RoundedRectangle(cornerRadius: 3).fill(Theme.red).frame(width: 16, height: 16) }
+                        else if model.recording { RoundedRectangle(cornerRadius: 3).fill(Theme.amber).frame(width: 16, height: 16) }
+                        else if model.busy { ProgressView().controlSize(.small).tint(Theme.amber) }
                         else { Circle().fill(Theme.red).frame(width: 32, height: 32) }
                     }
                     .frame(width: 44, height: 44)
-                    .opacity(model.busy ? 0.5 : 1)
                     .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(model.busy || model.project == nil || model.scene.isEmpty)
-                .help(model.recording ? "Stop recording ⌥⌘R" : "Start recording ⌥⌘R")
+                .help(model.live ? "Stop recording ⌥⌘R" : model.recording ? "Cancel before it starts ⌥⌘R" : "Start recording ⌥⌘R")
                 .accessibilityLabel(model.recording ? "Stop recording" : "Start recording")
-                Text(model.elapsedText).font(Theme.mono(22, .medium))
-                    .foregroundStyle(model.recording ? Theme.redText : Theme.muted)
-                    .frame(minWidth: 112, alignment: .leading)
+                Group {
+                    if model.preparing {
+                        Text(model.countdown.map { $0 > 1 ? "in \(Int($0.rounded(.up)))" : "Starting…" } ?? "Getting ready…")
+                            .font(Theme.ui(18, .medium)).foregroundStyle(Theme.amber)
+                    } else {
+                        Text(model.elapsedText).font(Theme.mono(22, .medium)).foregroundStyle(model.live ? Theme.redText : Theme.muted)
+                    }
+                }
+                .frame(minWidth: 140, alignment: .leading)
             }
             Spacer()
             HStack(spacing: 14) {

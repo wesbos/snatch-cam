@@ -44,6 +44,8 @@ public final class SnatchController: @unchecked Sendable {
         public var folder: String
         public var startTimecode: String?
         public var sources: [Scene.Resolution]
+        /// Frame zero (wall clock): the files start here, a little after start() returns (or after a countdown).
+        public var startsAt: Date?
     }
 
     public struct Stopped: Codable, Sendable {
@@ -66,7 +68,8 @@ public final class SnatchController: @unchecked Sendable {
     public var isRecording: Bool { lock.withLock { session != nil } }
 
     /// Starts a take in the current project (or `projectName`) using its scene, optionally overridden.
-    public func start(projectName: String? = nil, scene override: Scene? = nil) async throws -> Started {
+    /// `lead`: seconds from now to frame zero (a countdown); default half a second so every writer is open first.
+    public func start(projectName: String? = nil, scene override: Scene? = nil, lead: Double? = nil) async throws -> Started {
         guard !isRecording else { throw SnatchError.capture("already recording") }
         guard let project = try projectName.map({ try library.findProject($0) }) ?? library.currentProject() else {
             throw SnatchError.notFound(projectName.map { "project \"\($0)\"" } ?? "no current project; create one first")
@@ -88,7 +91,7 @@ public final class SnatchController: @unchecked Sendable {
         let s = reused ?? TakeSession(config: config)
         lock.withLock { session = s; activeTake = (project, number, folder) }
         do {
-            if reused != nil { try await s.beginTake(folder: folder) } else { try await s.start() }
+            if reused != nil { try await s.beginTake(folder: folder, lead: lead) } else { try await s.start(lead: lead) }
         } catch {
             lock.withLock { session = nil; activeTake = nil }
             // Leave nothing half-made behind: the folder only has a manifest if start got that far.
@@ -100,7 +103,7 @@ public final class SnatchController: @unchecked Sendable {
         try? library.indexTake(folder: folder, project: project)
         try? library.setCurrent(project.id)
         return Started(project: project.name, take: number, folder: folder.path,
-                       startTimecode: try? TakeManifest.load(folder).startTimecode, sources: resolutions)
+                       startTimecode: try? TakeManifest.load(folder).startTimecode, sources: resolutions, startsAt: s.originWall)
     }
 
     public func stop() async throws -> Stopped {

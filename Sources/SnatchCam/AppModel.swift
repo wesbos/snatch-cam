@@ -18,6 +18,16 @@ final class AppModel {
     var takes: [TakeRecord] = []
 
     var recording = false
+    /// Frame zero has passed: the files are really recording. Red UI only shows when this is true.
+    var live = false
+    /// Seconds left before frame zero (a countdown, or the short lead); nil when not counting down.
+    var countdown: Double?
+    /// Seconds of countdown before each take (Settings › Recording); 0 = off.
+    var countdownSetting: Int = UserDefaults.standard.integer(forKey: "recordCountdown") {
+        didSet { UserDefaults.standard.set(countdownSetting, forKey: "recordCountdown") }
+    }
+    /// Opening devices / waiting for every source before frame zero is set.
+    var preparing: Bool { (busy && !recording) || (recording && !live) }
     var takeNumber: Int?
     var recordStart: Date?
     var elapsed: TimeInterval = 0
@@ -160,10 +170,10 @@ final class AppModel {
         if live && !recording {
             let st = controller.status()
             recording = true; takeNumber = st.take
-            recordStart = Date().addingTimeInterval(-(st.health?.elapsedSeconds ?? 0))
+            recordStart = controller.liveSession?.originWall ?? Date().addingTimeInterval(-(st.health?.elapsedSeconds ?? 0))
             reload()
         } else if !live && recording && !busy {
-            recording = false; recordStart = nil; takeNumber = nil; health = nil
+            recording = false; self.live = false; countdown = nil; recordStart = nil; takeNumber = nil; health = nil
             reload()
             Task { await restartMonitoring() }
         }
@@ -383,7 +393,16 @@ final class AppModel {
         busy = true
         Task {
             defer { busy = false }
-            if recording {
+            if recording && !live {
+                // Pressed again during the countdown: cancel. Nothing was recorded, so the empty take goes away.
+                if let s = try? await controller.stop(), let t = try? library.take(folder: s.folder) {
+                    _ = try? library.trash(take: t)
+                }
+                recording = false; live = false; countdown = nil; recordStart = nil; takeNumber = nil; health = nil
+                message = "Cancelled"
+                reload()
+                await restartMonitoring()
+            } else if recording {
                 do {
                     let s = try await controller.stop()
                     lastProblems = s.problems
@@ -392,13 +411,16 @@ final class AppModel {
                     if !s.problems.isEmpty { Telemetry.capture(message: message ?? "", problems: s.problems, "take") }
                     controller.processInBackground(folder: s.folder)
                 } catch { fail(error) }
-                recording = false; recordStart = nil; takeNumber = nil; health = nil
+                recording = false; live = false; countdown = nil; recordStart = nil; takeNumber = nil; health = nil
                 reload()
                 await restartMonitoring()
             } else {
                 do {
-                    let s = try await controller.start()
-                    recording = true; recordStart = Date(); takeNumber = s.take; message = nil; lastProblems = []
+                    let lead = countdownSetting > 0 ? Double(countdownSetting) : nil
+                    let s = try await controller.start(lead: lead)
+                    // Red, the timer and "live" all start at frame zero, not when the button was pressed.
+                    recordStart = s.startsAt ?? Date()
+                    recording = true; live = false; takeNumber = s.take; message = nil; lastProblems = []
                     reload()
                 } catch { fail(error) }
             }
@@ -417,7 +439,13 @@ final class AppModel {
     private func onTick() {
         tick += 1
         syncWithController()
-        if let start = recordStart { elapsed = Date().timeIntervalSince(start) } else { elapsed = 0 }
+        if let start = recordStart {
+            let t = Date().timeIntervalSince(start)
+            elapsed = max(0, t)
+            let isLive = t >= 0
+            if isLive != live { live = isLive }
+            countdown = isLive ? nil : -t
+        } else { elapsed = 0; if live { live = false }; countdown = nil }
         if previewsOn, let s = controller.liveSession {
             // Smaller previews when there are many tiles: each is converted 12 times a second.
             let width: CGFloat = scene.videos.count > 2 ? 960 : 1280
@@ -479,6 +507,12 @@ final class AppModel {
     }
 
     // MARK: Takes
+
+    /// Sets the rating exactly (the G / B keys toggle instead).
+    func setRating(_ t: TakeRecord, _ r: TakeRating?) {
+        _ = try? library.rate(take: t, r)
+        refreshTakes()
+    }
 
     func rate(_ t: TakeRecord, _ r: TakeRating?) {
         _ = try? library.rate(take: t, t.rating == r ? nil : r)

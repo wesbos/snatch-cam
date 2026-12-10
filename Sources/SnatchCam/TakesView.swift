@@ -192,6 +192,10 @@ struct TakeRow: View {
         .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Theme.hover : .clear))
         .contentShape(Rectangle())
         .contextMenu {
+            Button { model.setRating(take, .good) } label: { Label("Good Take", systemImage: take.rating == .good ? "checkmark.circle.fill" : "checkmark") }
+            Button { model.setRating(take, .bad) } label: { Label("Bad Take", systemImage: take.rating == .bad ? "xmark.circle.fill" : "xmark") }
+            if take.rating != nil { Button("Clear Rating") { model.setRating(take, nil) } }
+            Divider()
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: take.folder)]) }
             Divider()
             Button(take.pipeline == nil ? "Transcribe" : "Re-transcribe") { model.transcribe([take]) }

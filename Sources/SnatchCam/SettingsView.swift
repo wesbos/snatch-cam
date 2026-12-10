@@ -12,6 +12,20 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                if let model {
+                    section("Recording", icon: "record.circle") {
+                        HStack(spacing: 8) {
+                            Text("Countdown before each take").font(Theme.ui(12))
+                            Picker("", selection: Binding(get: { model.countdownSetting }, set: { model.countdownSetting = $0 })) {
+                                Text("Off").tag(0); Text("3 s").tag(3); Text("5 s").tag(5); Text("10 s").tag(10)
+                            }
+                            .labelsHidden().pickerStyle(.segmented).frame(width: 220)
+                        }
+                        Text("Devices are already rolling during the countdown; the take starts exactly when it reaches zero and the previews turn red.")
+                            .font(Theme.ui(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Theme.line.frame(height: 1)
+                }
                 section("Transcription", icon: "waveform") {
                     picker(Providers.transcription, selection: $settings.transcription, effective: settings.effectiveTranscription)
                     Text("Automatic uses the first provider below that has a key, else Apple's on-device model.")

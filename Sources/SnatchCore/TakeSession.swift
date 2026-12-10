@@ -148,9 +148,9 @@ public final class TakeSession: @unchecked Sendable {
     private var power: PowerAssertion?
 
     /// Opens every source and starts recording: `startCaptures()` then `beginTake()`.
-    public func start() async throws {
+    public func start(lead: Double? = nil) async throws {
         try await startCaptures()
-        try await beginTake()
+        try await beginTake(lead: lead)
     }
 
     /// Opens and runs every source without writing anything: monitoring (previews, meters). `beginTake()` then
@@ -228,7 +228,10 @@ public final class TakeSession: @unchecked Sendable {
     private var timecodeFPS: Int { Int(config.videos.first { $0.source.kind == .display }?.fps ?? 30) }
 
     /// Starts writing the take (into `folder`, or the configured folder). Captures must be running.
-    public func beginTake(folder: URL? = nil) async throws {
+    /// When frame zero of the current take is (wall clock), once a take has begun.
+    public var originWall: Date? { origin?.wall }
+
+    public func beginTake(folder: URL? = nil, lead: Double? = nil) async throws {
         guard capturing else { throw SnatchError.capture("captures are not running") }
         guard origin == nil else { throw SnatchError.capture("already recording") }
         if let folder { config.folder = folder }
@@ -238,7 +241,7 @@ public final class TakeSession: @unchecked Sendable {
 
         // 2. Pick the take origin slightly in the future, then open every file against it.
         //    Samples before t0 are trimmed by the writers; nothing after t0 can arrive before its writer exists.
-        let lead = config.originLeadSeconds
+        let lead = lead ?? config.originLeadSeconds
         let origin = TakeOrigin(host: HostClock.now() + CMTime(seconds: lead, preferredTimescale: 1_000_000_000), wall: Date().addingTimeInterval(lead))
         self.origin = origin
         var files: [TakeManifest.File] = []
