@@ -389,3 +389,83 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     for _ in 0..<50 { #expect(s.fingerprint == copy.fingerprint) }
     #expect(s.outputs == copy.outputs)
 }
+
+// MARK: - MCP
+
+private func httpHead(_ auth: String?, _ extra: String...) -> Data {
+    Data((["POST /mcp HTTP/1.1", "Host: 127.0.0.1"] + (auth.map { ["Authorization: Bearer \($0)"] } ?? []) + extra).joined(separator: "\r\n").utf8) + Data("\r\n\r\n".utf8)
+}
+
+@Test func mcpHTTPRequestLimits() {
+    func feed(_ chunks: Data...) -> MCPHTTPRequest.Progress {
+        var r = MCPHTTPRequest(token: "secret")
+        var last = MCPHTTPRequest.Progress.needMore
+        for c in chunks { last = r.append(c) }
+        return last
+    }
+    // The crash: a negative length. Without the token it never gets as far as the length; with it, 400.
+    #expect(feed(httpHead(nil, "Content-Length: -1")) == .reject("401 Unauthorized"))
+    #expect(feed(httpHead("wrong", "Content-Length: -1")) == .reject("401 Unauthorized"))
+    #expect(feed(httpHead("secret", "Content-Length: -1")) == .reject("400 Bad Request"))
+    #expect(feed(httpHead("secret", "Content-Length: -9223372036854775808")) == .reject("400 Bad Request"))
+    #expect(feed(httpHead("secret", "Content-Length: 99999999999999999999999")) == .reject("400 Bad Request"))
+    #expect(feed(httpHead("secret", "Content-Length: abc")) == .reject("400 Bad Request"))
+    // Size limits: a huge declared body is refused before any of it is read; headers that never end are cut off.
+    #expect(feed(httpHead("secret", "Content-Length: \(MCPHTTPRequest.maxBodyBytes + 1)")) == .reject("413 Content Too Large"))
+    #expect(feed(httpHead("secret", "Content-Length: 9223372036854775807")) == .reject("413 Content Too Large"))
+    var endless = MCPHTTPRequest(token: "secret")
+    var progress = MCPHTTPRequest.Progress.needMore, sent = 0
+    while progress == .needMore, sent < 1 << 20 { progress = endless.append(Data(repeating: 0x41, count: 1000)); sent += 1000 }
+    #expect(progress == .reject("431 Request Header Fields Too Large") && sent <= MCPHTTPRequest.maxHeaderBytes + 1000)
+    #expect(feed(httpHead("secret", "X: " + String(repeating: "a", count: MCPHTTPRequest.maxHeaderBytes), "Content-Length: 2")) == .reject("431 Request Header Fields Too Large"))
+    // No length, chunked, other methods, browsers.
+    #expect(feed(httpHead("secret")) == .reject("411 Length Required"))
+    #expect(feed(httpHead("secret", "Transfer-Encoding: chunked")) == .reject("411 Length Required"))
+    #expect(feed(Data("GET /mcp HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n".utf8)) == .reject("405 Method Not Allowed"))
+    #expect(feed(httpHead("secret", "Origin: https://evil.example", "Content-Length: 2")) == .reject("403 Forbidden"))
+    // A good request, whole or in pieces (the blank line split across chunks); bytes past the length are ignored.
+    let good = httpHead("secret", "content-length: 2") + Data("{}extra".utf8)
+    #expect(feed(good) == .ready(Data("{}".utf8)))
+    for cut in [1, good.count - 9, good.count - 8, good.count - 6] {
+        var r = MCPHTTPRequest(token: "secret")
+        #expect(r.append(good.prefix(cut)) == .needMore)
+        #expect(r.append(Data(good.suffix(from: cut))) == .ready(Data("{}".utf8)))
+    }
+}
+
+/// Sends raw bytes to the loopback port and returns everything the server answers before closing.
+private func rawHTTP(_ port: UInt16, _ bytes: Data) -> String {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(fd) }
+    var tv = timeval(tv_sec: 5, tv_usec: 0), on: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))   // the server may close mid-upload
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian; addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+    guard ok == 0 else { return "connect failed" }
+    _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, bytes.count) }
+    var out = Data(), chunk = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let n = read(fd, &chunk, chunk.count)
+        if n <= 0 { break }
+        out.append(contentsOf: chunk[..<n])
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+
+@Test func mcpHTTPServerSurvivesHostileRequests() throws {
+    let server = MCPHTTPServer(mcp: MCPServer(controller: SnatchController(library: try Library(home: tempDir(), root: tempDir()))))
+    try server.start(advertise: false)
+    defer { server.stop() }
+    let ping = Data(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.utf8)
+    func call(_ token: String?) -> String { rawHTTP(server.port, httpHead(token, "Content-Length: \(ping.count)") + ping) }
+    #expect(call(server.token).hasPrefix("HTTP/1.1 200"))
+    // The reported crash, with and without the token: this test process is the "app".
+    #expect(rawHTTP(server.port, httpHead(nil, "Content-Length: -1")).hasPrefix("HTTP/1.1 401"))
+    #expect(rawHTTP(server.port, httpHead(server.token, "Content-Length: -1")).hasPrefix("HTTP/1.1 400"))
+    #expect(rawHTTP(server.port, httpHead(server.token, "Content-Length: 99999999999")).hasPrefix("HTTP/1.1 413"))
+    #expect(rawHTTP(server.port, Data(repeating: 0x41, count: 60_000)).hasPrefix("HTTP/1.1 431"))
+    #expect(call(nil).hasPrefix("HTTP/1.1 401"))
+    #expect(call(server.token).contains(#""result":{}"#))
+}

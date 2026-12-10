@@ -29,6 +29,58 @@ public struct MCPEndpoint: Codable, Sendable {
     }
 }
 
+/// One HTTP request, read as its bytes arrive. Anything on this Mac can connect to the loopback port, so nothing here
+/// trusts the sender: the headers and the body are capped, and the method and the bearer token are checked as soon as
+/// the headers are complete, before a single body byte is kept or the Content-Length is used.
+struct MCPHTTPRequest {
+    static let maxHeaderBytes = 16 << 10
+    static let maxBodyBytes = 4 << 20
+
+    enum Progress: Equatable {
+        case needMore
+        case ready(Data)
+        /// Answer with this status line and close.
+        case reject(String)
+    }
+
+    let token: String
+    private var buf = Data()
+    /// Bytes already searched for the blank line, so each chunk is scanned once.
+    private var scanned = 0
+    private var bodyStart: Int?
+    private var length = 0
+
+    init(token: String) { self.token = token }
+
+    mutating func append(_ data: Data) -> Progress {
+        buf.append(data)
+        if bodyStart == nil {
+            guard let end = buf.range(of: Data("\r\n\r\n".utf8), in: max(0, scanned - 3)..<buf.count), end.lowerBound <= Self.maxHeaderBytes else {
+                scanned = buf.count
+                return buf.count > Self.maxHeaderBytes ? .reject("431 Request Header Fields Too Large") : .needMore
+            }
+            let lines = String(decoding: buf[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
+            var headers: [String: String] = [:]
+            for l in lines.dropFirst() {
+                if let i = l.firstIndex(of: ":") { headers[l[..<i].lowercased()] = l[l.index(after: i)...].trimmingCharacters(in: .whitespaces) }
+            }
+            guard lines[0].hasPrefix("POST ") else { return .reject("405 Method Not Allowed") }
+            // Browsers put Origin on every cross-site POST; agents and `snatch mcp` never send it. A web page has no
+            // business here even with a token.
+            guard headers["origin"] == nil else { return .reject("403 Forbidden") }
+            guard headers["authorization"] == "Bearer \(token)" else { return .reject("401 Unauthorized") }
+            guard headers["transfer-encoding"] == nil, let declared = headers["content-length"] else { return .reject("411 Length Required") }
+            // A negative length used to reach `prefix(_:)` and trap the app.
+            guard let n = Int(declared), n >= 0 else { return .reject("400 Bad Request") }
+            guard n <= Self.maxBodyBytes else { return .reject("413 Content Too Large") }
+            length = n
+            bodyStart = end.upperBound
+        }
+        guard let bodyStart, buf.count - bodyStart >= length else { return .needMore }
+        return .ready(buf.subdata(in: bodyStart..<bodyStart + length))
+    }
+}
+
 /// MCP over HTTP on 127.0.0.1 (JSON request → JSON response; the subset of Streamable HTTP agents need).
 /// Requests must carry `Authorization: Bearer <token>` from the endpoint file.
 public final class MCPHTTPServer: @unchecked Sendable {
@@ -37,10 +89,23 @@ public final class MCPHTTPServer: @unchecked Sendable {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "mcp.http")
     public private(set) var port: UInt16 = 0
+    private var advertised = false
+
+    /// A client gets this long to send its whole request; after that the connection only waits for the tool's answer.
+    static let readSeconds = 10.0
+    /// Connections still sending their request. More than this at once is not an agent.
+    static let maxReading = 16
+    private var reading = 0   // `queue` only
+    private final class Connection {
+        var request: MCPHTTPRequest
+        var reading = true
+        init(token: String) { request = MCPHTTPRequest(token: token) }
+    }
 
     public init(mcp: MCPServer) { self.mcp = mcp }
 
-    public func start() throws {
+    /// `advertise: false` keeps the endpoint file untouched (tests must not replace a running app's).
+    public func start(advertise: Bool = true) throws {
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
         let l = try NWListener(using: params)
@@ -52,60 +117,66 @@ public final class MCPHTTPServer: @unchecked Sendable {
         guard let p = l.port?.rawValue else { throw SnatchError.capture("MCP listener did not start") }
         listener = l
         port = p
-        try MCPEndpoint(port: p, token: token, pid: getpid()).save()
+        if advertise { try MCPEndpoint(port: p, token: token, pid: getpid()).save(); advertised = true }
     }
 
     public func stop() {
         listener?.cancel()
-        try? FileManager.default.removeItem(at: MCPEndpoint.url)
+        if advertised { try? FileManager.default.removeItem(at: MCPEndpoint.url) }
     }
 
     private func serve(_ c: NWConnection) {
+        guard reading < Self.maxReading else { c.cancel(); return }
+        reading += 1
+        let conn = Connection(token: token)
         c.start(queue: queue)
-        receive(c, buffer: Data())
+        // A client that connects and then says nothing (or trickles bytes) is dropped.
+        queue.asyncAfter(deadline: .now() + Self.readSeconds) { [weak self] in
+            if conn.reading { self?.doneReading(conn); c.cancel() }
+        }
+        receive(c, conn)
+    }
+
+    private func doneReading(_ conn: Connection) {
+        guard conn.reading else { return }
+        conn.reading = false
+        reading -= 1
     }
 
     /// Reads one HTTP request (headers + Content-Length body), answers, closes.
-    private func receive(_ c: NWConnection, buffer: Data) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, done, err in
-            guard let self else { return }
-            var buf = buffer
-            if let data { buf.append(data) }
-            if let end = buf.range(of: Data("\r\n\r\n".utf8)) {
-                let head = String(decoding: buf[..<end.lowerBound], as: UTF8.self)
-                let lines = head.components(separatedBy: "\r\n")
-                var headers: [String: String] = [:]
-                for l in lines.dropFirst() {
-                    if let i = l.firstIndex(of: ":") { headers[l[..<i].lowercased()] = l[l.index(after: i)...].trimmingCharacters(in: .whitespaces) }
-                }
-                let length = Int(headers["content-length"] ?? "0") ?? 0
-                let body = buf[end.upperBound...]
-                if body.count >= length {
-                    self.respond(c, requestLine: lines.first ?? "", headers: headers, body: Data(body.prefix(length)))
-                    return
-                }
+    private func receive(_ c: NWConnection, _ conn: Connection) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 64 << 10) { [weak self] data, _, done, err in
+            guard let self else { c.cancel(); return }
+            guard conn.reading else { return }   // the deadline got there first
+            switch conn.request.append(data ?? Data()) {
+            case .ready(let body):
+                self.doneReading(conn)
+                self.respond(c, body: body)
+            case .reject(let status):
+                self.doneReading(conn)
+                Self.send(c, status, nil)
+            case .needMore:
+                if done || err != nil { self.doneReading(conn); c.cancel(); return }
+                self.receive(c, conn)
             }
-            if done || err != nil { c.cancel(); return }
-            self.receive(c, buffer: buf)
         }
     }
 
-    private func respond(_ c: NWConnection, requestLine: String, headers: [String: String], body: Data) {
-        func send(_ status: String, _ json: Data?) {
-            var head = "HTTP/1.1 \(status)\r\nContent-Length: \(json?.count ?? 0)\r\nConnection: close\r\n"
-            if json != nil { head += "Content-Type: application/json\r\n" }
-            var out = Data((head + "\r\n").utf8)
-            if let json { out.append(json) }
-            c.send(content: out, completion: .contentProcessed { _ in c.cancel() })
-        }
-        guard requestLine.hasPrefix("POST ") else { send("405 Method Not Allowed", nil); return }
-        guard headers["authorization"] == "Bearer \(token)" else { send("401 Unauthorized", nil); return }
-        guard let msg = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { send("400 Bad Request", nil); return }
+    private static func send(_ c: NWConnection, _ status: String, _ json: Data?) {
+        var head = "HTTP/1.1 \(status)\r\nContent-Length: \(json?.count ?? 0)\r\nConnection: close\r\n"
+        if json != nil { head += "Content-Type: application/json\r\n" }
+        var out = Data((head + "\r\n").utf8)
+        if let json { out.append(json) }
+        c.send(content: out, completion: .contentProcessed { _ in c.cancel() })
+    }
+
+    private func respond(_ c: NWConnection, body: Data) {
+        guard let msg = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { Self.send(c, "400 Bad Request", nil); return }
         Task {
             if let reply = await self.mcp.handle(msg), let data = try? JSONSerialization.data(withJSONObject: reply) {
-                send("200 OK", data)
+                Self.send(c, "200 OK", data)
             } else {
-                send("202 Accepted", nil)
+                Self.send(c, "202 Accepted", nil)
             }
         }
     }
