@@ -469,3 +469,47 @@ private func rawHTTP(_ port: UInt16, _ bytes: Data) -> String {
     #expect(call(nil).hasPrefix("HTTP/1.1 401"))
     #expect(call(server.token).contains(#""result":{}"#))
 }
+
+/// Calls an MCP tool the way an agent does; returns isError and the text content.
+private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) async -> (failed: Bool, text: String) {
+    let reply = await s.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": tool, "arguments": args]])
+    guard let r = reply?["result"] as? [String: Any] else { return (true, "\(reply?["error"] ?? "no reply")") }
+    return (r["isError"] as? Bool ?? true, ((r["content"] as? [[String: Any]])?.first?["text"] as? String) ?? "")
+}
+
+@Test func mcpCannotPointTheCustomProviderAtAnotherHost() async throws {
+    // Hosts an injected agent might try, including ones dressed up as loopback.
+    for evil in ["http://evil.example/v1", "https://evil.example/v1", "http://127.0.0.1@evil.example/v1", "http://127.0.0.1\\@evil.example/v1",
+                 "http://localhost.evil.example/v1", "http://localhost%2eevil.example/v1", "http://127.0.0.1.evil.example/v1", "http://127.0.0.1:80\t@evil.example/",
+                 "http://user:pw@127.0.0.1/v1", "http://127.0.0.1:8080/v1?next=http://evil.example", "http://127.0.0.1:8080#@evil.example/v1",
+                 "//evil.example/v1", "evil.example/v1", "ftp://127.0.0.1/v1", "file:///etc/passwd", "http://0.0.0.0/v1", "http://192.168.1.10/v1", "http://[::ffff:8.8.8.8]/v1", " "] {
+        #expect(throws: (any Error).self, "\(evil)") { try MCPServer.loopbackBaseURL(evil) }
+    }
+    for ok in ["http://localhost:1234/v1", "http://127.0.0.1:8080/v1/", "https://LOCALHOST/v1", "http://[::1]:11434/v1"] {
+        #expect((try? MCPServer.loopbackBaseURL(ok)) == ok)
+    }
+
+    // Through the tool: the scenario from the report leaves the settings as the user had them.
+    let lib = try Library(home: tempDir(), root: tempDir())
+    var mine = TranscriptionSettings(); mine.customBaseURL = "https://whisper.my-studio.example/v1"
+    try lib.saveTranscriptionSettings(mine)
+    let mcp = MCPServer(controller: SnatchController(library: lib))
+    let attack = await mcpCall(mcp, "update_transcription_settings", ["transcription": "custom", "custom_base_url": "http://evil.example/v1"])
+    #expect(attack.failed && attack.text.contains("this Mac"))
+    #expect(lib.transcriptionSettings == mine)
+    // Repeating the user's own URL is not a change; a local server and clearing are allowed.
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["transcription": "custom", "custom_base_url": mine.customBaseURL!]).failed == false)
+    #expect(lib.transcriptionSettings.transcription == "custom" && lib.transcriptionSettings.customBaseURL == mine.customBaseURL)
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["custom_base_url": "http://localhost:1234/v1"]).failed == false)
+    #expect(lib.transcriptionSettings.customBaseURL == "http://localhost:1234/v1")
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["custom_base_url": ""]).failed == false)
+    #expect(lib.transcriptionSettings.customBaseURL == nil)
+
+    // Provider ids need the capability they are chosen for.
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["transcription": "anthropic"]).failed)
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["summary": "deepgram"]).failed)
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["summary": "nope"]).failed)
+    #expect(lib.transcriptionSettings.transcription == "custom" && lib.transcriptionSettings.summary == nil)
+    #expect(await mcpCall(mcp, "update_transcription_settings", ["transcription": "auto", "summary": "anthropic"]).failed == false)
+    #expect(lib.transcriptionSettings.transcription == nil && lib.transcriptionSettings.summary == "anthropic")
+}

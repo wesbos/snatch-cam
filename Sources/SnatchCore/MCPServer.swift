@@ -129,6 +129,19 @@ public final class MCPServer: @unchecked Sendable {
         return t
     }
 
+    /// What an agent may set the custom endpoint to. Every later take's audio, and the stored custom key as a bearer
+    /// token, go to this URL, so a prompt-injected agent must not be able to point it at a host of its choosing:
+    /// over MCP only a server on this Mac is accepted. Any other host is typed by the user (Settings or the CLI).
+    static func loopbackBaseURL(_ u: String) throws -> String {
+        // Checked both as components and as the URL the provider builds, so a parser difference can't hide the host.
+        guard let c = URLComponents(string: u), let host = URL(string: u + "/audio/transcriptions")?.host?.lowercased(),
+              ["http", "https"].contains(c.scheme?.lowercased() ?? ""), c.user == nil, c.password == nil, c.query == nil, c.fragment == nil,
+              ["localhost", "127.0.0.1", "::1"].contains(host), c.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")) == host else {
+            throw SnatchError.permission("custom_base_url can only point at a server on this Mac over MCP (http://localhost:PORT/v1). Recordings and the API key are sent there, so the user sets any other host in Snatch Cam's Settings (Providers › Custom) or with `snatch config custom-url`.")
+        }
+        return u
+    }
+
     struct ProjectSummary: Encodable { var name: String; var folder: String; var current: Bool; var takes: Int; var scene: Scene }
 
     private static let sourcesProp: [String: Any] = ["description": "A device name, a list of device names, or \"none\".",
@@ -326,20 +339,26 @@ public final class MCPServer: @unchecked Sendable {
         },
 
         Tool(name: "update_transcription_settings",
-             description: "Choose the transcription and/or summary provider (\"auto\" = first provider with a key, else Apple on-device), a provider's model, or the custom OpenAI-compatible base URL. API keys are set by the user in the app's Settings, not here.",
+             description: "Choose the transcription and/or summary provider (\"auto\" = first provider with a key, else Apple on-device), or a provider's model. custom_base_url (the OpenAI-compatible server) can only be set to a server on this Mac (http://localhost:PORT/v1) or cleared with \"\"; any other host, and every API key, is set by the user in the app's Settings, not here.",
              properties: ["transcription": ["type": "string", "enum": ["auto"] + Providers.transcription.map(\.id)],
                           "summary": ["type": "string", "enum": ["auto"] + Providers.summary.map(\.id)],
                           "model": ["type": "object", "description": "{\"provider\": \"openai\", \"transcription\": \"whisper-1\", \"summary\": \"gpt-5-mini\"}; empty string resets to the default."],
-                          "custom_base_url": ["type": "string"]]) { [unowned self] a in
+                          "custom_base_url": ["type": "string", "description": "http://localhost:PORT/v1 only; \"\" clears it."]]) { [unowned self] a in
             var s = library.transcriptionSettings
-            if let t = a["transcription"] as? String { s.transcription = t == "auto" ? nil : t }
-            if let t = a["summary"] as? String { s.summary = t == "auto" ? nil : t }
+            // A known provider without the capability (transcription: anthropic) would make every take fail later.
+            for (key, cap, list) in [("transcription", ProviderInfo.Capability.transcription, Providers.transcription), ("summary", .summary, Providers.summary)] {
+                guard let t = a[key] as? String else { continue }
+                guard t == "auto" || Providers.info(t)?.capabilities.contains(cap) == true else {
+                    throw SnatchError.notFound("\(key) provider \"\(t)\" (auto, \(list.map(\.id).joined(separator: ", ")))")
+                }
+                if cap == .summary { s.summary = t == "auto" ? nil : t } else { s.transcription = t == "auto" ? nil : t }
+            }
             if let m = a["model"] as? [String: Any], let id = m["provider"] as? String {
                 guard Providers.info(id) != nil else { throw SnatchError.notFound("provider \(id)") }
                 if let v = m["transcription"] as? String { s.models[id] = v.isEmpty ? nil : v }
                 if let v = m["summary"] as? String { s.summaryModels[id] = v.isEmpty ? nil : v }
             }
-            if let u = a["custom_base_url"] as? String { s.customBaseURL = u.isEmpty ? nil : u }
+            if let u = a["custom_base_url"] as? String, u != s.customBaseURL ?? "" { s.customBaseURL = u.isEmpty ? nil : try Self.loopbackBaseURL(u) }
             try library.saveTranscriptionSettings(s)
             return s
         },
