@@ -1,13 +1,28 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
-/// The one object the CLI, MCP server and (later) UI drive: library + at most one running take.
+/// The one object the CLI, MCP server and UI drive: library + at most one running take.
+///
+/// Record buttons, hot keys, MCP calls, the auto-stop timer and ⌘Q can all arrive at once. `phase` is checked and
+/// advanced under `lock` before the first `await` of start and stop, so only one of each proceeds; everything that
+/// opens or closes the monitoring captures runs one at a time through `serialized`.
 public final class SnatchController: @unchecked Sendable {
     public let library: Library
+    private enum Phase { case idle, starting, recording, stopping }
+    private var phase = Phase.idle
+    /// The take's session, published once its captures are open.
     private var session: TakeSession?
-    /// Captures running without a take (previews and meters). Record reuses it when the scene is unchanged.
-    private var monitor: (session: TakeSession, scene: Data, project: Int)?
+    /// Captures running without a take (previews and meters). Record reuses it when the scene and the devices
+    /// it resolved to are unchanged.
+    private var monitor: (session: TakeSession, key: Data, project: Int)?
     private var activeTake: (project: Project, number: Int, folder: URL)?
+    /// The stop in progress: a second caller (⌘Q during "Saving…", an auto-stop racing the button) joins it.
+    private var stopTask: Task<Stopped, Error>?
+    private var monitorTail: Task<Void, Never>?
+    private var monitorRequest = 0
+    private var monitorForce = false
+    private var sleepObservers: [NSObjectProtocol] = []
     private let lock = NSLock()
 
     public let pipeline: PostTakePipeline
@@ -16,7 +31,16 @@ public final class SnatchController: @unchecked Sendable {
     public init(library: Library) {
         self.library = library
         pipeline = PostTakePipeline(library: library)
+        // Delivered where there is an AppKit run loop (the app); a forced sleep mid-take is then marked in the take.
+        let nc = NSWorkspace.shared.notificationCenter
+        for (name, waking) in [(NSWorkspace.willSleepNotification, false), (NSWorkspace.didWakeNotification, true)] {
+            sleepObservers.append(nc.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.lock.withLock { self?.session }?.noteSleep(waking: waking)
+            })
+        }
     }
+
+    deinit { sleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) } }
 
     /// Transcribes and summarises a finished take in the background (status in TakeRecord.pipeline).
     /// Takes are processed one at a time, in order: a batch re-transcription doesn't upload ten files at once.
@@ -65,12 +89,44 @@ public final class SnatchController: @unchecked Sendable {
         public var health: TakeHealth?
     }
 
-    public var isRecording: Bool { lock.withLock { session != nil } }
+    /// A take is starting, running or being saved.
+    public var isRecording: Bool { lock.withLock { phase != .idle } }
+    /// Frame zero of the running take (wall clock): nil while idle and while a start is still opening devices.
+    public var recordingSince: Date? { lock.withLock { phase == .recording || phase == .stopping ? session : nil }?.originWall }
+
+    /// Scene plus the devices it resolved to: plugging a device in changes the key even though the scene did not.
+    static func monitorKey(_ scene: Scene, _ config: TakeConfig) -> Data { scene.fingerprint + Data(config.sourceKey.utf8) }
+
+    /// Runs `op` after every earlier one has finished: monitoring restarts, and a take taking the captures over,
+    /// never overlap (two sessions opening the same camera, or an older scene finishing last and winning).
+    private func serialized<T: Sendable>(_ op: @escaping @Sendable () async throws -> T) async throws -> T {
+        let task: Task<T, Error> = lock.withLock {
+            let previous = monitorTail
+            let t = Task<T, Error> { await previous?.value; return try await op() }
+            monitorTail = Task { _ = try? await t.value }
+            return t
+        }
+        return try await task.value
+    }
 
     /// Starts a take in the current project (or `projectName`) using its scene, optionally overridden.
     /// `lead`: seconds from now to frame zero (a countdown); default half a second so every writer is open first.
     public func start(projectName: String? = nil, scene override: Scene? = nil, lead: Double? = nil) async throws -> Started {
-        guard !isRecording else { throw SnatchError.capture("already recording") }
+        try lock.withLock {
+            guard phase == .idle else { throw SnatchError.capture(phase == .starting ? "a take is already starting" : "already recording") }
+            phase = .starting
+        }
+        do {
+            let started = try await begin(projectName: projectName, scene: override, lead: lead)
+            lock.withLock { phase = .recording }
+            return started
+        } catch {
+            lock.withLock { phase = .idle; session = nil; activeTake = nil }
+            throw error
+        }
+    }
+
+    private func begin(projectName: String?, scene override: Scene?, lead: Double?) async throws -> Started {
         guard let project = try projectName.map({ try library.findProject($0) }) ?? library.currentProject() else {
             throw SnatchError.notFound(projectName.map { "project \"\($0)\"" } ?? "no current project; create one first")
         }
@@ -79,39 +135,77 @@ public final class SnatchController: @unchecked Sendable {
         // A sleeping display is missing from the display list: wake displays before matching sources.
         if !scene.outputs(.display).isEmpty { await PowerAssertion.wakeDisplays() }
         let (number, folder) = try library.newTakeFolder(in: project)
-        let (config, resolutions) = try scene.makeConfig(folder: folder)
-        // Reuse the monitoring captures if they are for this exact scene: recording starts with no device reopen.
-        let key = scene.fingerprint
-        let reused: TakeSession? = lock.withLock {
-            guard let m = monitor, m.scene == key, m.project == project.id else { return nil }
-            monitor = nil
-            return m.session
-        }
-        if reused == nil { await stopMonitoring() }
-        let s = reused ?? TakeSession(config: config)
-        lock.withLock { session = s; activeTake = (project, number, folder) }
         do {
-            if reused != nil { try await s.beginTake(folder: folder, lead: lead) } else { try await s.start(lead: lead) }
+            let (config, resolutions) = try scene.makeConfig(folder: folder)
+            guard !config.videos.isEmpty || !config.audios.isEmpty else { throw SnatchError.capture("none of the scene's devices are connected") }
+            lock.withLock { activeTake = (project, number, folder) }
+            // Reuse the monitoring captures if they are for this exact scene on these exact devices, and all still
+            // delivering: recording starts with no device reopen. Anything else is closed first. Queued behind any
+            // monitoring restart still opening devices, so that one's captures are the ones taken over or closed.
+            let key = Self.monitorKey(scene, config)
+            let reused: TakeSession? = try await serialized { [self] in
+                guard let m = lock.withLock({ () -> (session: TakeSession, key: Data, project: Int)? in let m = monitor; monitor = nil; return m }) else { return nil }
+                if m.key == key, m.project == project.id, m.session.staleSources().isEmpty { return m.session }
+                await m.session.stopCaptures()
+                return nil
+            }
+            let s = reused ?? TakeSession(config: config)
+            do {
+                if reused == nil { try await s.startCaptures() }
+                // Published only now: the ticker reads frames and meters from it, and they exist.
+                lock.withLock { session = s }
+                try await s.beginTake(folder: folder, lead: lead)
+            } catch {
+                // The take is off; the captures need not be. Healthy ones go back to monitoring (previews stay up),
+                // anything else is closed: never a camera left open with nothing holding it.
+                _ = try? await serialized { [self] in
+                    if s.capturing, s.staleSources().isEmpty, lock.withLock({ monitor == nil }) {
+                        lock.withLock { session = nil; monitor = (s, key, project.id) }
+                    } else {
+                        lock.withLock { session = nil }
+                        await s.stopCaptures()
+                    }
+                }
+                throw error
+            }
+            try? library.indexTake(folder: folder, project: project)
+            try? library.setCurrent(project.id)
+            return Started(project: project.name, take: number, folder: folder.path,
+                           startTimecode: try? TakeManifest.load(folder).startTimecode, sources: resolutions, startsAt: s.originWall)
         } catch {
-            lock.withLock { session = nil; activeTake = nil }
             // Leave nothing half-made behind: the folder only has a manifest if start got that far.
             if !FileManager.default.fileExists(atPath: folder.appendingPathComponent("take.json").path) {
                 try? FileManager.default.removeItem(at: folder)
             }
             throw error
         }
-        try? library.indexTake(folder: folder, project: project)
-        try? library.setCurrent(project.id)
-        return Started(project: project.name, take: number, folder: folder.path,
-                       startTimecode: try? TakeManifest.load(folder).startTimecode, sources: resolutions, startsAt: s.originWall)
     }
 
+    /// Stops the take and finishes every file. Calls that overlap share one stop and all get its result. Called
+    /// while a start is still opening devices, it waits for the start and stops that take. A take stopped before
+    /// frame zero leaves nothing behind and throws `SnatchError.cancelled`.
     public func stop() async throws -> Stopped {
-        guard let (s, take) = lock.withLock({ session.flatMap { s in activeTake.map { (s, $0) } } }) else {
-            throw SnatchError.capture("not recording")
+        while lock.withLock({ phase == .starting }) { try? await Task.sleep(for: .milliseconds(20)) }
+        let task: Task<Stopped, Error> = try lock.withLock {
+            if phase == .stopping, let t = stopTask { return t }
+            guard phase == .recording, let s = session, let take = activeTake else { throw SnatchError.capture("not recording") }
+            phase = .stopping
+            // Its own task: the stop runs to the end even if the caller that began it is cancelled.
+            let t = Task { try await self.finish(s, take) }
+            stopTask = t
+            return t
         }
-        defer { lock.withLock { session = nil; activeTake = nil } }
-        let report = try await s.stop()
+        return try await task.value
+    }
+
+    private func finish(_ s: TakeSession, _ take: (project: Project, number: Int, folder: URL)) async throws -> Stopped {
+        defer { lock.withLock { phase = .idle; session = nil; activeTake = nil; stopTask = nil } }
+        let report: TakeReport
+        do { report = try await s.stop() } catch SnatchError.cancelled(let why) {
+            if let t = try? library.take(folder: take.folder.path) { _ = try? library.trash(take: t) }
+            else { try? FileManager.default.removeItem(at: take.folder) }
+            throw SnatchError.cancelled(why)
+        }
         let rec = try? library.indexTake(folder: take.folder, project: take.project)
         return Stopped(project: take.project.name, take: take.number, folder: take.folder.path,
                        durationSeconds: rec?.durationSeconds, problems: report.problems, report: report)
@@ -119,28 +213,47 @@ public final class SnatchController: @unchecked Sendable {
 
     @discardableResult
     public func addMarker(_ label: String? = nil) throws -> TakeManifest.Marker {
-        guard let s = lock.withLock({ session }) else { throw SnatchError.capture("not recording") }
+        guard let s = lock.withLock({ phase == .recording ? session : nil }) else { throw SnatchError.capture("not recording") }
         return try s.addMarker(label)
     }
 
     // MARK: Monitoring
 
     /// Opens the current project's sources without recording, for previews and meters. Replaces any previous
-    /// monitor. Not needed for recording; it only makes Record instant and shows what will be recorded.
-    public func startMonitoring() async throws {
-        guard !isRecording else { return }
-        guard let project = try library.currentProject(), !project.scene.isEmpty else { await stopMonitoring(); return }
-        let key = project.scene.fingerprint
-        if let m = lock.withLock({ monitor }), m.scene == key, m.project == project.id { return }
-        await stopMonitoring()
-        let (config, _) = try project.scene.makeConfig(folder: project.takesFolder)
-        let s = TakeSession(config: config)
-        try await s.startCaptures()
-        lock.withLock { monitor = (s, key, project.id) }
+    /// monitor whose scene or devices differ; `force` reopens even when they match (after the Mac wakes).
+    /// Not needed for recording; it only makes Record instant and shows what will be recorded.
+    /// Calls may overlap freely: they run one at a time, and only the newest does the work.
+    public func startMonitoring(force: Bool = false) async throws {
+        let request = lock.withLock { () -> Int in
+            monitorRequest += 1
+            if force { monitorForce = true }
+            return monitorRequest
+        }
+        try await serialized { [self] in
+            // A newer request is queued behind this one and will read newer state: leave the work to it.
+            guard let force = lock.withLock({ () -> Bool? in
+                guard monitorRequest == request, phase == .idle else { return nil }
+                defer { monitorForce = false }
+                return monitorForce
+            }) else { return }
+            guard let project = try library.currentProject(), !project.scene.isEmpty else { await dropMonitor(); return }
+            let (config, _) = try project.scene.makeConfig(folder: project.takesFolder)
+            let key = Self.monitorKey(project.scene, config)
+            if !force, let m = lock.withLock({ monitor }), m.key == key, m.project == project.id, m.session.staleSources().isEmpty { return }
+            await dropMonitor()
+            let s = TakeSession(config: config)
+            try await s.startCaptures()
+            // A take that began meanwhile is queued behind this and takes these captures over (or closes them).
+            lock.withLock { monitor = (s, key, project.id) }
+        }
     }
 
     public func stopMonitoring() async {
-        guard let m = lock.withLock({ () -> (session: TakeSession, scene: Data, project: Int)? in let m = monitor; monitor = nil; return m }) else { return }
+        _ = try? await serialized { [self] in await dropMonitor() }
+    }
+
+    private func dropMonitor() async {
+        guard let m = lock.withLock({ () -> (session: TakeSession, key: Data, project: Int)? in let m = monitor; monitor = nil; return m }) else { return }
         await m.session.stopCaptures()
     }
 
@@ -148,9 +261,9 @@ public final class SnatchController: @unchecked Sendable {
     public var liveSession: TakeSession? { lock.withLock { session ?? monitor?.session } }
 
     public func status() -> Status {
-        let (s, take) = lock.withLock { (session, activeTake) }
-        return Status(recording: s != nil, project: take?.project.name ?? (try? library.currentProject())?.name,
-                      take: take?.number, folder: take?.folder.path, health: s?.health())
+        let (s, take, busy) = lock.withLock { (session, activeTake, phase != .idle) }
+        return Status(recording: busy, project: take?.project.name ?? (try? library.currentProject())?.name,
+                      take: take?.number, folder: take?.folder.path, health: busy ? s?.health() : nil)
     }
 
     /// A JPEG of a scene source: an output name ("SCREEN 2", "TALKING HEAD"), "screen"/"display" or "camera" for
@@ -166,8 +279,11 @@ public final class SnatchController: @unchecked Sendable {
         var source = output.flatMap { resolved[$0.key]?.source }
         if source == nil { source = DeviceMatcher.find(which, kind: .display, in: catalog) ?? DeviceMatcher.find(which, kind: .camera, in: catalog) }
         guard let source else { throw SnatchError.notFound("no display or camera matches \"\(which)\"") }
-        // The live capture's frame when this source is being monitored or recorded (no second camera open).
-        if let output, let pb = liveSession?.latestFrame(output.name) { return try Preview.jpeg(pixelBuffer: pb, maxSide: maxSide) }
+        // The live capture's frame when this source is being monitored or recorded (no second camera open), whether
+        // it was asked for by output name or by device name.
+        if let live = liveSession, let name = output?.name ?? live.outputName(forSourceID: source.id), let pb = live.latestFrame(name) {
+            return try Preview.jpeg(pixelBuffer: pb, maxSide: maxSide)
+        }
         switch source.kind {
         case .display:
             guard let id = CGDirectDisplayID(source.id) else { throw SnatchError.notFound("display id") }

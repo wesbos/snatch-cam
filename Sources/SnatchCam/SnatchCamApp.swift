@@ -109,14 +109,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !(model?.recording ?? false) }
 
     /// Never quit with a take half-written: stop it first (files are fine either way, but this keeps the report).
+    /// A stop already under way ("Saving…") is joined, not started again. If saving hangs, quit anyway after a
+    /// while: the files are fragmented and the take is recovered at the next launch.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model?.shutdown()
-        guard let model, model.recording else { return .terminateNow }
-        Task {
-            _ = try? await model.controller.stop()
-            await model.controller.stopMonitoring()
-            sender.reply(toApplicationShouldTerminate: true)
+        guard let model, model.controller.isRecording else { return .terminateNow }
+        let controller = model.controller
+        let replied = Locked(false)
+        let reply: @Sendable () -> Void = {
+            guard !replied.mutate({ was in defer { was = true }; return was }) else { return }
+            DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
         }
+        Task {
+            _ = try? await controller.stop()
+            await controller.stopMonitoring()
+            reply()
+        }
+        Task { try? await Task.sleep(for: .seconds(20)); reply() }
         return .terminateLater
     }
 

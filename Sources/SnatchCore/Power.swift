@@ -22,11 +22,13 @@ public final class PowerAssertion: @unchecked Sendable {
 
     deinit { release() }
 
+    private static let userActivity = Locked(IOPMAssertionID(0))
+
     /// Wakes sleeping displays (like touching the trackpad). Returns once they are back, or after `timeout`.
     @discardableResult
     public static func wakeDisplays(expecting count: Int = 1, timeout: Double = 3) async -> Bool {
-        var id = IOPMAssertionID(0)
-        IOPMAssertionDeclareUserActivity("Snatch Cam starting a take" as CFString, kIOPMUserActiveLocal, &id)
+        // One assertion for the life of the process: passing the previous id back renews it instead of making another.
+        userActivity.mutate { id in _ = IOPMAssertionDeclareUserActivity("Snatch Cam starting a take" as CFString, kIOPMUserActiveLocal, &id) }
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if SourceCatalog.displays().count >= count { return true }

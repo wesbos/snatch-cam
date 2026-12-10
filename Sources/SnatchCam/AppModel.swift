@@ -182,7 +182,7 @@ final class AppModel {
         try? library.markInterruptedPipelines()
         // Keys saved by an earlier build trust only that program: re-save them so the app and CLI share them (once).
         if !snapshotting { Credentials.shareExistingKeys() }
-        if !snapshotting { watchCards() }
+        if !snapshotting { watchCards(); watchSleep() }
         let recovered = await controller.recoverAll()
         if !recovered.isEmpty { message = "Recovered \(recovered.count) interrupted take\(recovered.count == 1 ? "" : "s")" }
         reload()
@@ -213,7 +213,26 @@ final class AppModel {
         }
     }
 
-    func restartMonitoring() async {
+    /// The Mac slept: the wall-clock timer must not count the time asleep (the files do not), and capture sessions
+    /// opened before the sleep cannot be trusted afterwards.
+    private func watchSleep() {
+        let nc = NSWorkspace.shared.notificationCenter
+        mountObservers.append(nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sleptAt = Date() }
+        })
+        mountObservers.append(nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let slept = self.sleptAt, let start = self.recordStart { self.recordStart = start.addingTimeInterval(Date().timeIntervalSince(slept)) }
+                self.sleptAt = nil
+                if self.recording { self.message = "The Mac slept during this take. Check the sources are still live, or stop and start again." }
+                Task { await self.restartMonitoring(force: true) }
+            }
+        })
+    }
+    private var sleptAt: Date?
+
+    func restartMonitoring(force: Bool = false) async {
         guard !recording else { return }
         catalog = SourceCatalog.all()
         // Opening a capture without its permission makes macOS show its prompt again on every retry. Only the
@@ -225,7 +244,7 @@ final class AppModel {
             monitorError = "\(blocked.map(\.title).joined(separator: ", ")) not allowed — open Permissions (shield icon or File › Permissions…)"
             return
         }
-        do { try await controller.startMonitoring(); monitorError = nil } catch is CancellationError {} catch { monitorError = "\(error)"; Telemetry.capture(error, "monitor") }
+        do { try await controller.startMonitoring(force: force); monitorError = nil } catch is CancellationError {} catch { monitorError = "\(error)"; Telemetry.capture(error, "monitor") }
     }
 
     func disarm(_ key: String) {
@@ -442,16 +461,7 @@ final class AppModel {
         busy = true
         Task {
             defer { busy = false }
-            if recording && !live {
-                // Pressed again during the countdown: cancel. Nothing was recorded, so the empty take goes away.
-                if let s = try? await controller.stop(), let t = try? library.take(folder: s.folder) {
-                    _ = try? library.trash(take: t)
-                }
-                recording = false; live = false; countdown = nil; recordStart = nil; takeNumber = nil; health = nil
-                message = "Cancelled"
-                reload()
-                await restartMonitoring()
-            } else if recording {
+            if recording {
                 stopping = true
                 defer { stopping = false }
                 do {
@@ -461,6 +471,10 @@ final class AppModel {
                                                  : "Take \(s.take) saved with \(s.problems.count) problem\(s.problems.count == 1 ? "" : "s")"
                     if !s.problems.isEmpty { Telemetry.capture(message: message ?? "", problems: s.problems, "take") }
                     controller.processInBackground(folder: s.folder)
+                } catch SnatchError.cancelled {
+                    // Stopped during the countdown. The engine decides this from the take's own clock (was frame zero
+                    // reached?), never from what the window happened to be showing, and it has already removed the take.
+                    message = "Cancelled"; lastProblems = []
                 } catch { fail(error) }
                 recording = false; live = false; countdown = nil; recordStart = nil; takeNumber = nil; health = nil
                 reload()
@@ -475,7 +489,12 @@ final class AppModel {
                     recordStart = s.startsAt ?? Date()
                     recording = true; live = false; takeNumber = s.take; message = nil; lastProblems = []
                     reload()
-                } catch { fail(error) }
+                } catch {
+                    fail(error)
+                    recording = false; live = false; countdown = nil; recordStart = nil; takeNumber = nil; health = nil
+                    // A failed start may have closed the captures: bring previews and meters back.
+                    await restartMonitoring()
+                }
             }
         }
     }
@@ -537,8 +556,10 @@ final class AppModel {
                         reload(); frames = [:]
                         Task { await restartMonitoring() }
                     }
-                    // A device came back (or a display woke): try monitoring again.
-                    if monitorError != nil && changed { Task { await restartMonitoring() } }
+                    // A device came or went (or a display woke): monitor what is connected now. Record reuses the
+                    // monitoring captures, so a device plugged in after launch is only recorded if they follow.
+                    // Nothing happens when the scene resolves to the same devices as before.
+                    if changed { Task { await restartMonitoring() } }
                 }
             }
         }

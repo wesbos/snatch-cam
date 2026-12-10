@@ -35,6 +35,9 @@ public final class DriftCorrector {
     public let sampleRate: Double
     public let channels: Int
     public private(set) var stats = DriftStats()
+    /// The input is in a format this cannot read (big-endian, an odd sample size). Nothing comes out; the owner
+    /// reports it instead of recording silence.
+    public private(set) var unsupportedFormat = false
     private let levels: Locked<(peaks: [Float], clipped: Int)>
     /// A second accumulator for fast UI meters, so reading meters never steals peaks from the health report.
     private let meter: Locked<[Float]>
@@ -108,7 +111,7 @@ public final class DriftCorrector {
 
     /// Feeds one input buffer (host-clock PTS) and returns the output that is now complete, as 24-bit interleaved PCM.
     public func process(_ sb: CMSampleBuffer) -> CMSampleBuffer? {
-        guard let samples = Self.floatInterleaved(sb, channels: channels) else { return nil }
+        guard let samples = Self.floatInterleaved(sb, channels: channels) else { unsupportedFormat = true; return nil }
         let frames = samples.count / channels
         guard frames > 0 else { return nil }
         let host = sb.presentationTimeStamp.seconds
@@ -313,10 +316,14 @@ public final class DriftCorrector {
         let alignedHigh = asbd.mFormatFlags & kAudioFormatFlagIsAlignedHigh != 0
         let bytesPerSample = nonInterleaved ? Int(asbd.mBytesPerFrame) : Int(asbd.mBytesPerFrame) / max(1, inCh)
         let bits = Int(asbd.mBitsPerChannel)
+        // Refuse what read() cannot decode, rather than turning it into silence.
+        let known: Set<Int> = isFloat ? [4, 8] : [2, 3, 4]
+        guard asbd.mFormatFlags & kAudioFormatFlagIsBigEndian == 0, known.contains(bytesPerSample), inCh > 0 else { return nil }
 
         func read(_ p: UnsafeRawPointer) -> Float {
             switch (isFloat, bytesPerSample) {
             case (true, 4): return p.loadUnaligned(as: Float.self)
+            case (true, 8): return Float(p.loadUnaligned(as: Double.self))
             case (false, 2): return Float(p.loadUnaligned(as: Int16.self)) / 32_768
             case (false, 3):
                 let b = p.assumingMemoryBound(to: UInt8.self)

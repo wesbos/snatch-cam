@@ -39,6 +39,12 @@ public final class HealthMonitor {
     /// Counts consecutive intervals a condition held, so one-off blips don't warn.
     private var streak: [String: Int] = [:]
 
+    /// Forgets every baseline: the next read starts fresh (a take beginning on captures that were already running).
+    func reset() { last = [:]; lastTime = nil; streak = [:] }
+
+    /// Sets a baseline without reading it, so the next delta counts from here.
+    func baseline(_ key: String, _ value: Int) { last[key] = value }
+
     func delta(_ key: String, _ value: Int) -> Int {
         defer { last[key] = value }
         return value - (last[key] ?? 0)

@@ -139,27 +139,32 @@ public enum Recovery {
     }
 
     /// Sets the RIFF and data sizes from the real file length (whole frames only). Returns the duration.
+    /// Never traps: this runs on every interrupted take at launch, whatever state its file is in.
     static func fixWav(_ url: URL) throws -> Double {
         let h = try FileHandle(forUpdating: url)
         defer { try? h.close() }
         let head = try h.read(upToCount: 4096) ?? Data()
-        guard head.count > 44, head.prefix(4) == Data("RIFF".utf8),
-              let fmt = head.range(of: Data("fmt ".utf8)), let data = head.range(of: Data("data".utf8)) else {
+        guard head.count > 44, head.prefix(4) == Data("RIFF".utf8) || head.prefix(4) == Data("RF64".utf8),
+              let fmt = head.range(of: Data("fmt ".utf8)), let data = head.range(of: Data("data".utf8)),
+              fmt.lowerBound + 24 <= head.count else {
             throw SnatchError.writer("not a WAV we wrote")
         }
         func u16(_ o: Int) -> Int { Int(head[o]) | Int(head[o + 1]) << 8 }
         func u32(_ o: Int) -> Int { u16(o) | u16(o + 2) << 16 }
         let sampleRate = u32(fmt.lowerBound + 12)
         let blockAlign = u16(fmt.lowerBound + 20)
-        let dataStart = data.lowerBound + 8
-        let fileSize = Int(try h.seekToEnd())
-        let dataBytes = (fileSize - dataStart) / blockAlign * blockAlign
-        try h.truncate(atOffset: UInt64(dataStart + dataBytes))
-        var riff = UInt32(dataStart + dataBytes - 8).littleEndian
-        var size = UInt32(dataBytes).littleEndian
-        try h.seek(toOffset: 4); h.write(Data(bytes: &riff, count: 4))
-        try h.seek(toOffset: UInt64(data.lowerBound + 4)); h.write(Data(bytes: &size, count: 4))
+        guard sampleRate > 0, blockAlign > 0 else { throw SnatchError.writer("corrupt WAV header") }
+        let dataStart = UInt64(data.lowerBound + 8)
+        let fileSize = try h.seekToEnd()
+        guard fileSize >= dataStart else { throw SnatchError.writer("WAV shorter than its header") }
+        let dataBytes = (fileSize - dataStart) / UInt64(blockAlign) * UInt64(blockAlign)
+        try h.truncate(atOffset: dataStart + dataBytes)
+        if dataBytes & 1 == 1 { try h.seekToEnd(); try h.write(contentsOf: Data(count: 1)) }
+        // Files written since RF64 support have a reserved chunk right after "WAVE"; older ones do not.
+        let tag = head.subdata(in: 12..<16)
+        let hasReserve = (tag == Data("JUNK".utf8) || tag == Data("ds64".utf8)) && u32(16) == WavWriter.ds64Bytes
+        try WavWriter.patchSizes(h, dataSizeOffset: dataStart - 4, dataBytes: dataBytes, blockAlign: blockAlign, hasReserve: hasReserve)
         try h.synchronize()
-        return Double(dataBytes / blockAlign) / Double(sampleRate)
+        return Double(dataBytes / UInt64(blockAlign)) / Double(sampleRate)
     }
 }
