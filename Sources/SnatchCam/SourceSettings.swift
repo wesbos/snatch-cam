@@ -250,6 +250,8 @@ struct Segmented<V: Equatable>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                // The lit segment is only a colour otherwise.
+                .accessibilityAddTraits(o.1 == value ? .isSelected : [])
             }
         }
         .padding(2)

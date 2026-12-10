@@ -57,6 +57,14 @@ final class AppModel {
         if list.map(\.name) != unheardMics.map(\.name) { unheardMics = list }
     }
 
+    /// Says it through VoiceOver: the countdown and the silent-mic banner are otherwise only drawn.
+    private func announce(_ text: String) {
+        guard NSWorkspace.shared.isVoiceOverEnabled else { return }
+        AccessibilityNotification.Announcement(text).post()
+    }
+    @ObservationIgnored private var announcedCount: Int?
+    @ObservationIgnored private var announcedSilentMic = false
+
     /// Between pressing Record and the engine having frame zero (opening devices, waiting for every source).
     var starting = false
     /// Between pressing Stop and the files being closed.
@@ -591,7 +599,20 @@ final class AppModel {
             let t = Date().timeIntervalSince(start)
             elapsed = max(0, t)
             let isLive = t >= 0
-            if isLive != live { live = isLive }
+            if isLive != live {
+                live = isLive
+                if isLive { announce("Recording"); announcedCount = nil; announcedSilentMic = false }
+            }
+            // The numbers the big countdown shows, as they change.
+            if !isLive, countdownSetting > 0, -t > 0.9, announcedCount != Int((-t).rounded(.up)) {
+                announcedCount = Int((-t).rounded(.up))
+                announce("\(announcedCount ?? 0)")
+            }
+            // The red banner over the previews.
+            if isLive, t >= 10, !announcedSilentMic, let m = unheardMics.first {
+                announcedSilentMic = true
+                announce("\(m.device), \(m.name), hasn't heard anything yet. Wrong mic, muted, or gain down?")
+            }
             countdown = isLive ? nil : -t
         } else { elapsed = 0; if live { live = false }; countdown = nil }
         if previewsOn, let s = controller.liveSession {

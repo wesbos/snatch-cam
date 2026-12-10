@@ -198,14 +198,19 @@ struct SourceRow: View {
                         .tooltip("Device moved; found again by \(tier == .vendorModel ? "model" : "name")")
                 }
                 Text(spec).font(Theme.mono(11)).foregroundStyle(Theme.muted)
-                if let o = output, (hover || showSettings) && !model.recording {
-                    Button { showSettings = true } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.muted)
-                            .frame(width: 22, height: 22).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .tooltip("\(source.name) settings")
-                    .popover(isPresented: $showSettings, arrowEdge: .trailing) { SourceSettings(model: model, key: o.key) }
+                // Always there (only brighter under the pointer): a control that exists only on hover cannot be reached
+                // from the keyboard or by VoiceOver.
+                if let o = output, !model.recording {
+                    Button { showSettings = true } label: { more }
+                        .buttonStyle(.plain)
+                        .tooltip("\(source.name) settings")
+                        .accessibilityLabel("\(shortName) settings")
+                        .popover(isPresented: $showSettings, arrowEdge: .trailing) { SourceSettings(model: model, key: o.key) }
+                } else if output == nil {
+                    Menu { Button("Hide \(shortName)") { model.setHidden(source, true) } } label: { more }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .tooltip("More for \(source.name)")
+                        .accessibilityLabel("More for \(shortName)")
                 }
             }
             .frame(minHeight: 32)
@@ -223,6 +228,11 @@ struct SourceRow: View {
         .background(RoundedRectangle(cornerRadius: 6).fill(hover ? Theme.rowHover : .clear))
         .padding(.horizontal, 6)
         .onHover { hover = $0 }
+    }
+
+    var more: some View {
+        Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).foregroundStyle(hover || showSettings ? Theme.muted : Theme.faint)
+            .frame(width: 22, height: 22).contentShape(Rectangle())
     }
 
     var shortName: String { Self.shortName(source) }
@@ -317,6 +327,7 @@ struct Previews: View {
                     .background(RoundedRectangle(cornerRadius: 10).fill(Theme.red))
                     .padding(.top, 12)
                     .allowsHitTesting(false)
+                    .accessibilityElement(children: .combine)
                 }
             }
             .overlay {
@@ -330,6 +341,8 @@ struct Previews: View {
                     .padding(40)
                     .background(RoundedRectangle(cornerRadius: 24).fill(Color.black.opacity(0.55)))
                     .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(c > 0.9 ? "Recording starts in \(Int(c.rounded(.up)))" : "Recording starts")
                 }
             }
     }
@@ -416,6 +429,7 @@ struct PreviewTile: View {
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .tooltip("Overlay: \(model.grid.title)")
+                    .accessibilityLabel("Preview overlay").accessibilityValue(model.grid.title)
                 }
                 IconButton(symbol: model.previewOff.contains(key) ? "eye.slash" : "eye", label: "Preview", tint: Theme.chipText) {
                     if model.previewOff.contains(key) { model.previewOff.remove(key) } else { model.previewOff.insert(key) }
@@ -715,6 +729,7 @@ struct ProjectTabs: View {
             }
             .buttonStyle(.plain)
             .tooltip("Open or create a project ⌘P")
+            .accessibilityLabel("Open or create a project")
             .popover(isPresented: $model.showProjects, arrowEdge: .bottom) { ProjectSwitcher(model: model) }
             // ⌘1…⌘9
             ForEach(0..<9, id: \.self) { i in
@@ -729,9 +744,18 @@ struct ProjectTabs: View {
         let current = p.id == model.project?.id
         let recordingHere = current && model.recording
         return HStack(spacing: 6) {
-            if recordingHere { Circle().fill(model.live ? Theme.red : Theme.amber).frame(width: 6, height: 6) }
-            Text(p.name.count > 28 ? p.name.prefix(27) + "…" : p.name).font(Theme.ui(12, current ? .medium : .regular)).lineLimit(1)
-                .foregroundStyle(current ? Theme.text : Theme.muted)
+            // A button, so the tab can take keyboard focus and VoiceOver knows which one is current.
+            Button { if !current { model.switchProject(p) } } label: {
+                HStack(spacing: 6) {
+                    if recordingHere { Circle().fill(model.live ? Theme.red : Theme.amber).frame(width: 6, height: 6) }
+                    Text(p.name.count > 28 ? p.name.prefix(27) + "…" : p.name).font(Theme.ui(12, current ? .medium : .regular)).lineLimit(1)
+                        .foregroundStyle(current ? Theme.text : Theme.muted)
+                }
+                .padding(.leading, 12).frame(height: 38).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Project \(p.name)").accessibilityValue(recordingHere ? "recording" : "")
+            .accessibilityAddTraits(current ? .isSelected : [])
             Button { model.closeTab(p.id) } label: {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.muted)
                     .frame(width: 16, height: 16)
@@ -741,8 +765,9 @@ struct ProjectTabs: View {
             .opacity(model.openProjectIDs.count > 1 && (hover == p.id || current) ? 1 : 0)
             .disabled(recordingHere || model.openProjectIDs.count < 2)
             .tooltip("Close tab (the project stays on disk)")
+            .accessibilityLabel("Close tab \(p.name)")
         }
-        .padding(.leading, 12).padding(.trailing, 6)
+        .padding(.trailing, 6)
         .frame(height: 38)
         .fixedSize()
         .background(current ? Theme.bg : (hover == p.id ? Theme.rowHover : Theme.panel))

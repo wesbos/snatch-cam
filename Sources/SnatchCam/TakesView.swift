@@ -14,6 +14,9 @@ struct TakesView: View {
     /// Take ids matching the submitted search (nil: not searching), and what went wrong if it couldn't run.
     @State private var hits: Set<Int>?
     @State private var searchError: String?
+    /// Typing in the search field: the single-key shortcuts (G, B, J, K, L, [, ], arrows) are off, so "jelly [b]"
+    /// goes into the field and nowhere else. Return runs the search and gives the keys back.
+    @FocusState private var searchFocused: Bool
 
     var filtered: [TakeRecord] {
         model.takes.reversed().filter { t in
@@ -37,7 +40,9 @@ struct TakesView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
                     TextField("Search what you said", text: $search).textFieldStyle(.plain).font(Theme.ui(12))
-                        .onSubmit(runSearch)
+                        .focused($searchFocused)
+                        .onSubmit { runSearch(); searchFocused = false }
+                        .onExitCommand { searchFocused = false }
                         .onChange(of: search) { if search.isEmpty { hits = nil; searchError = nil } }
                 }
                 .padding(.horizontal, 8).frame(width: 260, height: 28)
@@ -55,7 +60,7 @@ struct TakesView: View {
 
             HStack(spacing: 0) {
                 list
-                if let t = selected { TakeDetail(model: model, take: t).id(t.id) } else {
+                if let t = selected { TakeDetail(model: model, take: t, keys: !searchFocused).id(t.id) } else {
                     Text(searchError ?? (hits != nil ? "No take says “\(search)”" : model.takes.isEmpty ? "No takes yet" : "No takes here"))
                         .font(Theme.ui(12)).foregroundStyle(searchError != nil ? Theme.amber : Theme.muted)
                         .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -77,8 +82,8 @@ struct TakesView: View {
         .preferredColorScheme(.dark)
         // The hits belong to the project that was searched.
         .onChange(of: model.project?.id) { search = ""; hits = nil; searchError = nil; selectedID = nil }
-        .onKeyPress("g") { if let t = selected { model.rate(t, .good) }; return .handled }
-        .onKeyPress("b") { if let t = selected { model.rate(t, .bad) }; return .handled }
+        .onKeyPress("g") { if searchFocused { return .ignored }; if let t = selected { model.rate(t, .good) }; return .handled }
+        .onKeyPress("b") { if searchFocused { return .ignored }; if let t = selected { model.rate(t, .bad) }; return .handled }
     }
 
     var list: some View {
@@ -102,20 +107,36 @@ struct TakesView: View {
                     }
                     .buttonStyle(.plain)
                     .tooltip(f.rawValue.capitalized)
+                    // "All" is a bare number and the others an icon and a number.
+                    .accessibilityLabel(f == .all ? "All takes" : "\(f.rawValue.capitalized) takes").accessibilityValue("\(count(f))")
+                    .accessibilityAddTraits(filter == f ? .isSelected : [])
                 }
             }
             .padding(2).background(RoundedRectangle(cornerRadius: 7).fill(Theme.bg)).padding(10)
 
             transcribeActions
 
-            MaybeScroll {
-                VStack(spacing: 2) {
-                    ForEach(filtered, id: \.id) { t in
-                        TakeRow(model: model, take: t, selected: t.id == selected?.id).onTapGesture { selectedID = t.id }
+            ScrollViewReader { proxy in
+                MaybeScroll {
+                    VStack(spacing: 2) {
+                        ForEach(filtered, id: \.id) { t in
+                            // Buttons: they take keyboard focus, and VoiceOver hears which take is open.
+                            Button { selectedID = t.id; searchFocused = false } label: { TakeRow(model: model, take: t, selected: t.id == selected?.id) }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(t.id == selected?.id ? .isSelected : [])
+                                .contextMenu { TakeRowMenu(model: model, take: t) }
+                        }
                     }
+                    .padding(.horizontal, 6)
                 }
-                .padding(.horizontal, 6)
+                .onChange(of: selectedID) { if let id = selectedID { proxy.scrollTo(id) } }
             }
+            // ↑ / ↓ move through the list.
+            Group {
+                Button("") { move(-1) }.keyboardShortcut(.upArrow, modifiers: [])
+                Button("") { move(1) }.keyboardShortcut(.downArrow, modifiers: [])
+            }
+            .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true).disabled(searchFocused)
         }
         .frame(width: 280)
         .background(Theme.panel)
@@ -153,6 +174,13 @@ struct TakesView: View {
         case .bad: model.takes.filter { $0.rating == .bad }.count
         case .unrated: model.takes.filter { $0.rating == nil }.count
         }
+    }
+
+    func move(_ by: Int) {
+        let list = filtered
+        guard !list.isEmpty else { return }
+        let i = list.firstIndex { $0.id == selected?.id } ?? 0
+        selectedID = list[min(max(0, i + by), list.count - 1)].id
     }
 
     func runSearch() {
@@ -208,7 +236,17 @@ struct TakeRow: View {
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Theme.hover : .clear))
         .contentShape(Rectangle())
-        .contextMenu {
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Take \(take.number), \(title)")
+        .accessibilityValue([take.rating == .good ? "good" : take.rating == .bad ? "bad" : "not rated", take.problems > 0 ? "has problems" : nil].compactMap { $0 }.joined(separator: ", "))
+    }
+}
+
+/// A take row's right-click menu.
+struct TakeRowMenu: View {
+    @Bindable var model: AppModel
+    let take: TakeRecord
+    var body: some View {
             Button { model.setRating(take, .good) } label: { Label("Good Take", systemImage: take.rating == .good ? "checkmark.circle.fill" : "checkmark") }
             Button { model.setRating(take, .bad) } label: { Label("Bad Take", systemImage: take.rating == .bad ? "xmark.circle.fill" : "xmark") }
             if take.rating != nil { Button("Clear Rating") { model.setRating(take, nil) } }
@@ -219,7 +257,6 @@ struct TakeRow: View {
                 .disabled(PipelineStatus.running.contains(take.pipeline ?? "") || model.isRecording(take))
             Divider()
             Button("Move to Trash…", role: .destructive) { model.pendingTrash = take }.disabled(model.isRecording(take))
-        }
     }
 }
 
@@ -243,6 +280,8 @@ enum PipelineLabel {
 struct TakeDetail: View {
     @Bindable var model: AppModel
     let take: TakeRecord
+    /// False while the search field has the keyboard: the single-key shortcuts must not take its typing.
+    var keys = true
     @State private var angle = "camera"
     @State private var player = AVPlayer()
     @State private var transcript: Transcript?
@@ -305,12 +344,13 @@ struct TakeDetail: View {
                     if let segs = segments?.segments, segs.contains(where: { $0.kind != .silence }) {
                         Theme.line.frame(width: 1, height: 16)
                         Group {
+                            // Their keys are with the other editor keys, which can be switched off together.
                             Button { jump(-1) } label: { Image(systemName: "backward.end").frame(width: 24, height: 24) }
-                                .keyboardShortcut("[", modifiers: []).tooltip("Previous segment  [")
+                                .tooltip("Previous segment  [").accessibilityLabel("Previous segment")
                             Button { jump(1) } label: { Image(systemName: "forward.end").frame(width: 24, height: 24) }
-                                .keyboardShortcut("]", modifiers: []).tooltip("Next segment  ]")
+                                .tooltip("Next segment  ]").accessibilityLabel("Next segment")
                             Button { jump(1, goodOnly: true) } label: { Image(systemName: "forward.end.fill").foregroundStyle(Theme.green).frame(width: 24, height: 24) }
-                                .keyboardShortcut("]", modifiers: .shift).tooltip("Next good take  ⇧]")
+                                .tooltip("Next good take  ⇧]").accessibilityLabel("Next good take")
                         }
                         .buttonStyle(.plain).foregroundStyle(Theme.muted).font(.system(size: 12, weight: .medium)).contentShape(Rectangle())
                     }
@@ -473,6 +513,9 @@ struct TakeDetail: View {
                                 .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(isMain ? Theme.blue : .clear, lineWidth: 2))
                                 .frame(width: w - 2, height: h - 2)
                                 .onTapGesture { if !isMain { makeMain(v.name) } }
+                                .accessibilityElement(children: .ignore).accessibilityAddTraits(isMain ? [.isButton, .isSelected] : .isButton)
+                                .accessibilityLabel("Angle \(v.external ?? URL(fileURLWithPath: v.name).deletingPathExtension().lastPathComponent)")
+                                .accessibilityAction { if !isMain { makeMain(v.name) } }
                                 .tooltip(isMain ? "Plays the sound; the others follow it" : "Click to hear this angle")
                         }
                     }
@@ -577,8 +620,11 @@ struct TakeDetail: View {
             Button("") { player.rate = player.rate < 0 ? max(player.rate * 2, -8) : -1 }.keyboardShortcut("j", modifiers: [])
             Button("") { player.pause() }.keyboardShortcut("k", modifiers: [])
             Button("") { player.rate = player.rate > 0 ? min(player.rate * 2, 8) : 1 }.keyboardShortcut("l", modifiers: [])
+            Button("") { jump(-1) }.keyboardShortcut("[", modifiers: [])
+            Button("") { jump(1) }.keyboardShortcut("]", modifiers: [])
+            Button("") { jump(1, goodOnly: true) }.keyboardShortcut("]", modifiers: .shift)
         }
-        .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+        .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true).disabled(!keys)
     }
 
     /// Previous / next segment start from the playhead (skipping silence), or the next good one.

@@ -33,17 +33,16 @@ struct ProjectSwitcher: View {
             ScrollView {
                 VStack(spacing: 2) {
                     ForEach(Array(matches.enumerated()), id: \.element.id) { i, p in
-                        row(selected: i == selection) {
+                        row(selected: i == selection, action: { pick(p) }) {
                             Image(systemName: p.id == model.project?.id ? "checkmark" : "folder").frame(width: 16)
                                 .foregroundStyle(p.id == model.project?.id ? Theme.green : Theme.muted)
                             Text(p.name).font(Theme.ui(13, .medium))
                             Spacer()
                             Text(p.lastUsed.map { $0.formatted(.relative(presentation: .numeric)) } ?? "").font(Theme.ui(11)).foregroundStyle(Theme.muted)
                         }
-                        .onTapGesture { pick(p) }
                     }
                     if canCreate {
-                        row(selected: selection == matches.count) {
+                        row(selected: selection == matches.count, action: create) {
                             Image(systemName: "plus").frame(width: 16).foregroundStyle(Theme.blue)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("New project “\(query.trimmingCharacters(in: .whitespaces))”").font(Theme.ui(13, .medium))
@@ -52,13 +51,11 @@ struct ProjectSwitcher: View {
                             }
                             Spacer()
                         }
-                        .onTapGesture(perform: create)
-                        row(selected: selection == matches.count + 1) {
+                        row(selected: selection == matches.count + 1, action: createElsewhere) {
                             Image(systemName: "folder.badge.plus").frame(width: 16).foregroundStyle(Theme.blue)
                             Text("New project “\(query.trimmingCharacters(in: .whitespaces))” in…").font(Theme.ui(13, .medium))
                             Spacer()
                         }
-                        .onTapGesture(perform: createElsewhere)
                     }
                 }
                 .padding(6)
@@ -73,11 +70,16 @@ struct ProjectSwitcher: View {
 
     var rows: Int { matches.count + (canCreate ? 2 : 0) }
 
-    func row<C: View>(selected: Bool, @ViewBuilder _ content: () -> C) -> some View {
-        HStack(spacing: 10, content: content)
-            .padding(.horizontal, 10).frame(height: 32)
-            .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Theme.hover : .clear))
-            .contentShape(Rectangle())
+    /// A button: reachable by keyboard and VoiceOver, which also hears which row Return will take.
+    func row<C: View>(selected: Bool, action: @escaping () -> Void, @ViewBuilder _ content: () -> C) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10, content: content)
+                .padding(.horizontal, 10).frame(height: 32)
+                .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Theme.hover : .clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     func commit() {
