@@ -171,6 +171,9 @@ struct SourceRow: View {
                     if let why = source.unavailable {
                         Text(why).font(Theme.ui(10)).foregroundStyle(armed ? Theme.amber : Theme.faint).lineLimit(1)
                     }
+                    if let o = output, let silent = model.silentMics.first(where: { $0.name == o.name }) {
+                        Label("No signal for \(Int(silent.seconds)) s", systemImage: "mic.slash").font(Theme.ui(10)).foregroundStyle(Theme.amber).lineLimit(1)
+                    }
                     // The file it records to, once armed (several of a kind are told apart by this).
                     if let o = output {
                         Text(o.name + (o.isVideo ? ".mov" : ".wav")).font(Theme.mono(10)).foregroundStyle(Theme.faint).lineLimit(1)
@@ -287,6 +290,25 @@ struct Previews: View {
     @Bindable var model: AppModel
     var body: some View {
         grid
+            .overlay(alignment: .top) {
+                // A silent mic is the easiest way to lose a take: say so loudly, before and during recording.
+                if let m = model.silentMics.first {
+                    HStack(spacing: 10) {
+                        Image(systemName: "mic.slash.fill").font(.system(size: 16, weight: .semibold))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("No sound from \(m.device) (\(m.name)) for \(Int(m.seconds)) s").font(Theme.ui(13, .semibold))
+                            Text(model.silentMics.count > 1 ? "\(model.silentMics.count) mics are silent. Wrong mic, muted, or gain down?"
+                                                            : "Wrong mic, muted, or gain down? Talk and watch its meter.")
+                                .font(Theme.ui(11))
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(model.live ? Theme.red : Theme.amber.opacity(0.9)))
+                    .padding(.top, 12)
+                    .allowsHitTesting(false)
+                }
+            }
             .overlay {
                 // Big countdown: speak when it says "Recording".
                 if let c = model.countdown, model.countdownSetting > 0 {
@@ -480,7 +502,8 @@ struct Footer: View {
                         Circle().strokeBorder(Theme.text, lineWidth: 2)
                         if model.live { RoundedRectangle(cornerRadius: 3).fill(Theme.red).frame(width: 16, height: 16) }
                         else if model.recording { RoundedRectangle(cornerRadius: 3).fill(Theme.amber).frame(width: 16, height: 16) }
-                        else if model.busy { ProgressView().controlSize(.small).tint(Theme.amber) }
+                        else if model.starting { ProgressView().controlSize(.small).tint(Theme.amber) }
+                        else if model.stopping { ProgressView().controlSize(.small) }
                         else { Circle().fill(Theme.red).frame(width: 32, height: 32) }
                     }
                     .frame(width: 44, height: 44)
@@ -491,7 +514,9 @@ struct Footer: View {
                 .tooltip(model.live ? "Stop recording ⌥⌘R" : model.recording ? "Cancel before it starts ⌥⌘R" : "Start recording ⌥⌘R")
                 .accessibilityLabel(model.recording ? "Stop recording" : "Start recording")
                 Group {
-                    if model.preparing {
+                    if model.stopping {
+                        Text("Saving…").font(Theme.ui(18, .medium)).foregroundStyle(Theme.muted)
+                    } else if model.preparing {
                         Text(model.countdown.map { $0 > 1 ? "in \(Int($0.rounded(.up)))" : "Starting…" } ?? "Getting ready…")
                             .font(Theme.ui(18, .medium)).foregroundStyle(Theme.amber)
                     } else {
@@ -556,7 +581,7 @@ struct Footer: View {
     @ViewBuilder func meter(_ symbol: String, label: String, _ name: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Theme.muted).frame(width: 14)
-            Text(label).font(Theme.ui(11)).foregroundStyle(Theme.chipText)
+            Text(label).font(Theme.ui(11)).foregroundStyle(model.silentMics.contains { $0.name == name } ? Theme.amber : Theme.chipText)
                 .lineLimit(1).truncationMode(.tail).frame(width: 96, alignment: .leading)
             LevelBar(dbfs: model.meters[name])
         }

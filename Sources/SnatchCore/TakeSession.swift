@@ -431,8 +431,9 @@ public final class TakeSession: @unchecked Sendable {
             if let d = drift, m.delta("\(name).disc", d.discontinuities) > 0 {
                 h.warnings.append("\(name): audio dropped out (device glitch); the gap was filled with silence")
             }
-            if m.sustained("\(name).silent", (a.peakDBFS.max() ?? -120) < -90, 10) {
-                h.warnings.append("\(name): no signal for 10 s. Muted, or wrong input?")
+            // Below −60 dBFS peak is quieter than any live mic's room noise: muted, gain at zero, or the wrong input.
+            if m.sustained("\(name).silent", (a.peakDBFS.max() ?? -120) < -60, 8) {
+                h.warnings.append("\(name): no sound for 8 s. Wrong mic, muted, or gain down?")
             }
         }
         for a in config.audios {
