@@ -108,10 +108,10 @@ struct SourceSettings: View {
     @ViewBuilder func audioInFile(_ o: SceneOutput) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Audio in \(o.name).mov").font(Theme.ui(12)).foregroundStyle(Theme.muted)
-            if model.scene.audios.isEmpty {
+            if model.scene.audios.filter(model.isConnected).isEmpty {
                 Text("No audio sources armed").font(Theme.ui(12)).foregroundStyle(Theme.faint)
             }
-            ForEach(model.scene.audios) { a in
+            ForEach(model.scene.audios.filter(model.isConnected)) { a in
                 Toggle(isOn: Binding(get: { o.audio.contains(a.key) }, set: { on in model.setEmbedded(a, in: o, on) })) {
                     HStack(spacing: 6) {
                         Label(SourceRow.shortName(a.source), systemImage: a.kind == .systemAudio ? "desktopcomputer" : "mic").font(Theme.ui(12))
@@ -129,12 +129,16 @@ struct SourceSettings: View {
     @ViewBuilder func moviesWithThis(_ o: SceneOutput) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("\(o.name) is embedded in").font(Theme.ui(12)).foregroundStyle(Theme.muted)
-            if model.scene.videos.isEmpty {
+            if model.scene.videos.filter(model.isConnected).isEmpty {
                 Text("No displays or cameras armed").font(Theme.ui(12)).foregroundStyle(Theme.faint)
             }
-            ForEach(model.scene.videos) { v in
+            // Devices that are away (lid closed, unplugged) aren't listed: they're skipped until they're back.
+            ForEach(model.scene.videos.filter(model.isConnected)) { v in
                 Toggle(isOn: Binding(get: { v.audio.contains(o.key) }, set: { on in model.setEmbedded(o, in: v, on) })) {
-                    Label(v.name + ".mov", systemImage: v.kind == .camera ? "video" : "display").font(Theme.ui(12))
+                    HStack(spacing: 6) {
+                        Label(v.name + ".mov", systemImage: v.kind == .camera ? "video" : "display").font(Theme.ui(12))
+                        Text(SourceRow.shortName(model.resolved[v.key]?.source ?? v.source)).font(Theme.ui(11)).foregroundStyle(Theme.faint)
+                    }
                 }
                 .toggleStyle(.checkbox)
             }

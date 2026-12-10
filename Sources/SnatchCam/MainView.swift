@@ -257,7 +257,7 @@ struct AudioRoute: View {
                 .font(.system(size: 10)).foregroundStyle(video.audio.isEmpty ? Theme.faint : Theme.muted)
                 .frame(width: 14)
                 .tooltip(video.audio.isEmpty ? "\(video.name).mov has no audio" : "Audio embedded in \(video.name).mov")
-            ForEach(model.scene.audios) { a in
+            ForEach(model.scene.audios.filter(model.isConnected)) { a in
                 let on = video.audio.contains(a.key)
                 Button { model.setEmbedded(a, in: video, !on) } label: {
                     HStack(spacing: 3) {
