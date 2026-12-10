@@ -188,8 +188,27 @@ public struct TranscriptionSettings: Codable, Sendable, Equatable {
 
     func usable(_ id: String) -> Bool {
         guard let p = Providers.info(id) else { return false }
-        if p.needsBaseURL && (customBaseURL ?? "").isEmpty { return false }
-        return !p.needsKey || Credentials.hasKey(id) || (p.needsBaseURL && !(customBaseURL ?? "").isEmpty)
+        // A base URL that is missing or malformed (saved by an older build) is not a provider to pick automatically.
+        if p.needsBaseURL { return customBaseURL.flatMap({ try? Self.validBaseURL($0) }) != nil }
+        return !p.needsKey || Credentials.hasKey(id)
+    }
+
+    /// A custom base URL in the form it is used: trimmed, without a trailing slash, http(s) with a host.
+    /// Throws for anything a request could not be built from ("http://exa mple.com/v1", "http://[::1/v1", "localhost:8000").
+    public static func validBaseURL(_ raw: String) throws -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") { s.removeLast() }
+        func bad(_ why: String) -> SnatchError { .capture("custom base URL: \(why) (expected something like https://example.com/v1)") }
+        guard !s.isEmpty else { throw bad("empty") }
+        guard !s.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) else { throw bad("contains a space") }
+        guard let c = URLComponents(string: s), URL(string: s) != nil else { throw bad("not a URL") }
+        guard let scheme = c.scheme?.lowercased(), scheme == "http" || scheme == "https" else { throw bad("must start with http:// or https://") }
+        guard let host = c.host, !host.isEmpty else { throw bad("no host") }
+        // Requests append "/models", "/chat/completions"…: a query or fragment would swallow the path.
+        guard c.query == nil, c.fragment == nil else { throw bad("must not have a ?query or #fragment") }
+        // A password here would end up in the settings database and in error text: the key field is for that.
+        guard c.user == nil, c.password == nil else { throw bad("put the key in the API key field, not in the URL") }
+        return s
     }
 
     /// The provider that will transcribe the next take.
@@ -242,7 +261,10 @@ extension Library {
         }
     }
 
+    /// Throws (and saves nothing) when the custom base URL is malformed: the app, the CLI and MCP all save through here.
     public func saveTranscriptionSettings(_ s: TranscriptionSettings) throws {
+        var s = s
+        if let u = s.customBaseURL { s.customBaseURL = try TranscriptionSettings.validBaseURL(u) }
         let d = try JSONEncoder().encode(s)
         try setSetting("transcription", String(decoding: d, as: UTF8.self))
     }
@@ -259,6 +281,14 @@ extension ProviderInfo {
         case "custom": settings.customBaseURL.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
         default: nil
         }
+    }
+
+    /// `base` + `path` as a URL. Throws instead of trapping: the custom base URL is typed by a person (or an agent).
+    static func endpoint(_ base: String, _ path: String) throws -> URL {
+        guard let url = URL(string: try TranscriptionSettings.validBaseURL(base) + path) else {
+            throw SnatchError.capture("custom base URL: not a URL (expected something like https://example.com/v1)")
+        }
+        return url
     }
 }
 
@@ -308,10 +338,8 @@ public enum ProviderCheck {
         var req: URLRequest
         switch id {
         case "xai", "openai", "groq", "custom":
-            guard let base = p.baseURL(settings), let url = URL(string: base + "/models") else {
-                return .failure(SnatchError.capture("set the base URL first"))
-            }
-            req = URLRequest(url: url)
+            guard let base = p.baseURL(settings) else { return .failure(SnatchError.capture("set the base URL first")) }
+            do { req = URLRequest(url: try ProviderInfo.endpoint(base, "/models")) } catch { return .failure(error) }
             if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         case "deepgram":
             req = URLRequest(url: URL(string: "https://api.deepgram.com/v1/projects")!)
@@ -433,7 +461,7 @@ public struct OpenAICompatibleTranscriber: TranscriptionProvider {
                 form.field("timestamp_granularities[]", "segment")
             }
             form.file("file", filename: "audio.flac", type: "audio/flac", data: try Data(contentsOf: chunk))
-            var req = URLRequest(url: URL(string: baseURL + "/audio/transcriptions")!)
+            var req = URLRequest(url: try ProviderInfo.endpoint(baseURL, "/audio/transcriptions"))
             req.httpMethod = "POST"; req.timeoutInterval = 600
             if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
             req.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
@@ -461,7 +489,7 @@ public struct OpenAICompatibleSummarizer: Summarizer {
     let model: String
 
     public func complete(system: String, user: String) async throws -> String {
-        var req = URLRequest(url: URL(string: baseURL + "/chat/completions")!)
+        var req = URLRequest(url: try ProviderInfo.endpoint(baseURL, "/chat/completions"))
         req.httpMethod = "POST"; req.timeoutInterval = 180
         if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

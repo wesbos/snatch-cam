@@ -389,3 +389,30 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     for _ in 0..<50 { #expect(s.fingerprint == copy.fingerprint) }
     #expect(s.outputs == copy.outputs)
 }
+
+// MARK: - Providers, keys, telemetry
+
+@Test func customBaseURLIsValidatedNotForceUnwrapped() throws {
+    #expect(try TranscriptionSettings.validBaseURL(" http://localhost:8000/v1/ ") == "http://localhost:8000/v1")
+    #expect(try ProviderInfo.endpoint("https://example.com/v1/", "/models").absoluteString == "https://example.com/v1/models")
+    for bad in ["http://exa mple.com/v1", "http://[::1/v1", "localhost:8000/v1", "ftp://example.com", "https://", "",
+                "https://example.com/v1?x=1", "https://user:secret@example.com/v1"] {
+        #expect(throws: SnatchError.self) { try TranscriptionSettings.validBaseURL(bad) }
+        #expect(throws: SnatchError.self) { try ProviderInfo.endpoint(bad, "/chat/completions") }
+    }
+    // Saving refuses a malformed URL (so the CLI and MCP cannot store one) and keeps what was there.
+    let lib = try Library(home: tempDir(), root: tempDir())
+    var s = TranscriptionSettings(); s.customBaseURL = "http://localhost:8000/v1/"
+    try lib.saveTranscriptionSettings(s)
+    #expect(lib.transcriptionSettings.customBaseURL == "http://localhost:8000/v1")
+    s.customBaseURL = "http://exa mple.com/v1"
+    #expect(throws: SnatchError.self) { try lib.saveTranscriptionSettings(s) }
+    #expect(lib.transcriptionSettings.customBaseURL == "http://localhost:8000/v1")
+    // One stored by an older build makes the provider unusable, not a crash.
+    #expect(!s.usable("custom"))
+}
+
+@Test func malformedBaseURLThrowsFromTheProviders() async throws {
+    let t = OpenAICompatibleSummarizer(name: "custom", baseURL: "http://exa mple.com/v1", key: nil, model: "m")
+    await #expect(throws: SnatchError.self) { try await t.complete(system: "s", user: "u") }
+}

@@ -113,6 +113,8 @@ private struct ProviderRow: View {
     let onKeyChange: () -> Void
     @State private var key = ""
     @State private var stored = false
+    /// What is typed in the base URL field, valid or not (nil until edited).
+    @State private var baseURLDraft: String?
     @State private var check: Check = .idle
     enum Check: Equatable { case idle, checking, ok(String), failed(String) }
 
@@ -137,9 +139,16 @@ private struct ProviderRow: View {
             if open {
                 VStack(alignment: .leading, spacing: 8) {
                     if info.needsBaseURL {
-                        field("Base URL", text: Binding(get: { settings.customBaseURL ?? "" },
-                                                        set: { settings.customBaseURL = $0.isEmpty ? nil : $0 }),
-                              placeholder: "https://example.com/v1")
+                        // Settings save on every change: only a complete, valid URL goes into them (a half-typed one
+                        // would otherwise be what the next take uses).
+                        field("Base URL", text: Binding(get: { baseURLDraft ?? settings.customBaseURL ?? "" }, set: { new in
+                            baseURLDraft = new
+                            if new.trimmingCharacters(in: .whitespaces).isEmpty { settings.customBaseURL = nil }
+                            else if let valid = try? TranscriptionSettings.validBaseURL(new) { settings.customBaseURL = valid }
+                        }), placeholder: "https://example.com/v1")
+                        if let d = baseURLDraft, !d.trimmingCharacters(in: .whitespaces).isEmpty, (try? TranscriptionSettings.validBaseURL(d)) == nil {
+                            Text("Not saved yet: a base URL looks like https://example.com/v1").font(Theme.ui(11)).foregroundStyle(Theme.amber)
+                        }
                     }
                     HStack(spacing: 6) {
                         SecureField(stored ? "•••••••••••• saved — paste to replace" : (info.needsBaseURL ? "API key (optional)" : "API key"), text: $key)

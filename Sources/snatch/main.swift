@@ -351,7 +351,7 @@ case "config":
         print("\(id) \(summaryModel ? "summary" : "transcription") model: \(m ?? "default")")
     case "custom-url"?:
         guard args.count >= 2 else { fail("snatch config custom-url URL") }
-        settings.customBaseURL = args[1] == "none" ? nil : args[1]
+        do { settings.customBaseURL = args[1] == "none" ? nil : try TranscriptionSettings.validBaseURL(args[1]) } catch { fail("\(error)") }
         try lib.saveTranscriptionSettings(settings)
         print("custom URL: \(settings.customBaseURL ?? "none")")
     default: fail("snatch config [key|transcription|summary|model|custom-url] …")
