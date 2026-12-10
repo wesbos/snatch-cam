@@ -157,6 +157,8 @@ A recording often holds several attempts. After the title, the transcript is spl
 The title provider does this from the word timings. Without a model, a heuristic uses pauses, repeated openings and restart phrases. Nothing is cut: `segments.json` sits next to the files.
 
 In Takes:
+- A filmstrip of frames from the take sits under the player (24 thumbnails, about half a second to make); click to jump.
+- ⊞ plays all angles at once: the selected one has sound and controls, the others follow it (click one to hear it).
 - A colored strip under the player shows the segments: green, amber, grey, and faint for no dialogue. Hover for the label; click to jump.
 - `[` / `]` step between segments, and `⇧]` jumps to the next good one.
 - The side panel lists them.

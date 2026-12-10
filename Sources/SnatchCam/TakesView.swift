@@ -235,6 +235,10 @@ struct TakeDetail: View {
     @State private var segments: TakeSegments?
     @State private var now: Double = 0
     @State private var timeObserver: Any?
+    /// All angles at once: one muted follower player per other angle, kept in step with `player`.
+    @State private var multi = false
+    @State private var followers: [String: AVPlayer] = [:]
+    @State private var thumbs: [CGImage] = []
     @Environment(\.snapshotting) private var snapshotting
 
     var folder: URL { URL(fileURLWithPath: take.folder) }
@@ -246,6 +250,8 @@ struct TakeDetail: View {
                 ZStack(alignment: .topLeading) {
                     if snapshotting {
                         Color.black.overlay { if let poster { Image(decorative: poster, scale: 1).resizable().aspectRatio(contentMode: .fit) } }
+                    } else if multi && videos.count > 1 {
+                        angleGrid
                     } else {
                         PlayerView(player: player, file: currentVideo.isEmpty ? nil : folder.appendingPathComponent(currentVideo)).background(Color.black)
                             .frame(minHeight: 160)
@@ -255,6 +261,8 @@ struct TakeDetail: View {
                 .overlay(alignment: .topTrailing) {
                     if videos.count > 1 {
                         HStack(spacing: 2) {
+                            IconButton(symbol: multi ? "rectangle" : "square.grid.2x2", label: multi ? "One angle" : "All angles at once",
+                                       tint: multi ? Theme.text : Theme.chipText) { setMulti(!multi) }
                             ForEach(videos, id: \.name) { v in
                                 IconButton(symbol: v.external != nil ? "camera" : v.source?.kind == .camera ? "video" : "display",
                                            label: v.external.map { "\($0) · \(URL(fileURLWithPath: v.name).lastPathComponent)" } ?? v.name,
@@ -263,6 +271,9 @@ struct TakeDetail: View {
                         }
                         .padding(2).background(RoundedRectangle(cornerRadius: 7).fill(Color(hex: 0x0B0B0D, opacity: 0.72))).padding(10)
                     }
+                }
+                if !thumbs.isEmpty {
+                    Filmstrip(thumbs: thumbs, duration: take.durationSeconds ?? 1, now: now) { seek($0) }
                 }
                 if let segs = segments?.segments, !segs.isEmpty {
                     SegmentBar(segments: segs, duration: take.durationSeconds ?? segs.last?.end ?? 1, now: now) { seek($0) }
@@ -298,7 +309,10 @@ struct TakeDetail: View {
             loadAll()
             // `now` is take time (seconds from t0): the playing file's time plus its offset (external angles).
             timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { t in
-                MainActor.assumeIsolated { now = (t.seconds.isFinite ? t.seconds : 0) + currentOffset }
+                MainActor.assumeIsolated {
+                    now = (t.seconds.isFinite ? t.seconds : 0) + currentOffset
+                    syncFollowers()
+                }
             }
         }
         .onChange(of: take.pipeline) { old, new in
@@ -311,6 +325,7 @@ struct TakeDetail: View {
         }
         .onDisappear {
             player.pause()
+            for f in followers.values { f.pause() }
             if let timeObserver { player.removeTimeObserver(timeObserver) }
         }
     }
@@ -409,6 +424,94 @@ struct TakeDetail: View {
         }
     }
 
+    // MARK: All angles
+
+    var angleGrid: some View {
+        GeometryReader { g in
+            let n = videos.count
+            let cols = n <= 1 ? 1 : n <= 4 ? 2 : 3
+            let rows = Int((Double(n) / Double(cols)).rounded(.up))
+            let w = g.size.width / CGFloat(cols), h = g.size.height / CGFloat(rows)
+            VStack(spacing: 2) {
+                ForEach(0..<rows, id: \.self) { r in
+                    HStack(spacing: 2) {
+                        ForEach(videos.indices.filter { $0 / cols == r }, id: \.self) { i in
+                            let v = videos[i]
+                            let isMain = v.name == currentVideo
+                            PlayerView(player: isMain ? player : (followers[v.name] ?? player), file: folder.appendingPathComponent(v.name),
+                                       controls: isMain)
+                                .background(Color.black)
+                                .overlay(alignment: .topLeading) { Chip(text: v.external ?? URL(fileURLWithPath: v.name).deletingPathExtension().lastPathComponent).padding(6) }
+                                .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(isMain ? Theme.blue : .clear, lineWidth: 2))
+                                .frame(width: w - 2, height: h - 2)
+                                .onTapGesture { if !isMain { makeMain(v.name) } }
+                                .help(isMain ? "Plays the sound; the others follow it" : "Click to hear this angle")
+                        }
+                    }
+                }
+            }
+        }
+        .frame(minHeight: 200)
+    }
+
+    func setMulti(_ on: Bool) {
+        multi = on
+        for f in followers.values { f.pause() }
+        followers = [:]
+        guard on else { return }
+        for v in videos where v.name != currentVideo {
+            let p = AVPlayer(url: folder.appendingPathComponent(v.name))
+            p.isMuted = true
+            p.automaticallyWaitsToMinimizeStalling = false
+            followers[v.name] = p
+        }
+        syncFollowers(force: true)
+    }
+
+    /// The clicked angle becomes the one with sound and controls; the old one becomes a follower.
+    func makeMain(_ name: String) {
+        load(name)
+        setMulti(true)
+    }
+
+    /// Followers copy the main player's play/pause and stay within 0.15 s of its position (in take time).
+    func syncFollowers(force: Bool = false) {
+        guard multi else { return }
+        let takeTime = now
+        for v in videos where v.name != currentVideo {
+            guard let f = followers[v.name] else { continue }
+            let want = max(0, takeTime - (v.offset ?? 0))
+            let have = f.currentTime().seconds
+            if force || !have.isFinite || abs(have - want) > 0.15 {
+                f.seek(to: CMTime(seconds: want, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+            if f.rate != player.rate { f.rate = player.rate }
+        }
+    }
+
+    // MARK: Thumbnails
+
+    /// About two dozen frames across the take (nearest keyframes, small): cached per file.
+    func loadThumbs() {
+        guard !snapshotting, let v = videos.first(where: { $0.source?.kind == .camera }) ?? videos.first else { return }
+        let url = folder.appendingPathComponent(v.name)
+        let duration = take.durationSeconds ?? 0
+        Task {
+            if let cached = ThumbCache.get(url) { thumbs = cached; return }
+            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            gen.maximumSize = CGSize(width: 240, height: 240)
+            gen.appliesPreferredTrackTransform = true
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+            let count = 24
+            let times = (0..<count).map { CMTime(seconds: (Double($0) + 0.5) * duration / Double(count) - (v.offset ?? 0), preferredTimescale: 600) }
+            var out: [CGImage] = []
+            for await r in gen.images(for: times) { if let img = try? r.image { out.append(img) } }
+            ThumbCache.set(url, out)
+            thumbs = out
+        }
+    }
+
     /// Seconds from take t0 to the playing file's first frame (0 for files this app recorded).
     var currentOffset: Double { videos.first { $0.name == currentVideo }?.offset ?? 0 }
 
@@ -427,6 +530,7 @@ struct TakeDetail: View {
 
     func loadAll() {
         segments = TakeSegments.load(folder)
+        defer { loadThumbs() }
         manifest = try? TakeManifest.load(folder)
         transcript = try? Transcript.load(folder)
         summary = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8)
@@ -477,11 +581,12 @@ struct PlayerView: NSViewRepresentable {
     let player: AVPlayer
     /// The file playing, for "Show in Finder" in the right-click menu.
     var file: URL?
+    var controls = true
     func makeNSView(context: Context) -> RevealingPlayerView {
         let v = RevealingPlayerView()
         v.player = player
         // Inline, not floating: the floating controls' auxiliary bar loops on layout in a short drawer and crashes AppKit.
-        v.controlsStyle = .inline
+        v.controlsStyle = controls ? .inline : .none
         v.showsFullScreenToggleButton = true
         v.allowsMagnification = true
         v.file = file
@@ -489,6 +594,8 @@ struct PlayerView: NSViewRepresentable {
     }
     func updateNSView(_ v: RevealingPlayerView, context: Context) {
         if v.player !== player { v.player = player }
+        let style: AVPlayerViewControlsStyle = controls ? .inline : .none
+        if v.controlsStyle != style { v.controlsStyle = style }
         v.file = file
     }
 }
@@ -595,4 +702,40 @@ struct SegmentBar: View {
         .background(Theme.panel)
         .zIndex(1)
     }
+}
+
+/// Frames from the take under the player; click to jump there.
+struct Filmstrip: View {
+    let thumbs: [CGImage]
+    let duration: Double
+    let now: Double
+    let seek: (Double) -> Void
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                HStack(spacing: 0) {
+                    ForEach(thumbs.indices, id: \.self) { i in
+                        Image(decorative: thumbs[i], scale: 1).resizable().aspectRatio(contentMode: .fill)
+                            .frame(width: g.size.width / CGFloat(thumbs.count), height: g.size.height).clipped()
+                    }
+                }
+                .opacity(0.85)
+                Rectangle().fill(Theme.text).frame(width: 2)
+                    .offset(x: min(max(0, CGFloat(now / max(duration, 0.001)) * g.size.width - 1), g.size.width - 2))
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { p in seek(Double(p.x / max(g.size.width, 1)) * duration) }
+        }
+        .frame(height: 40)
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .padding(.horizontal, 12).padding(.top, 6)
+        .background(Theme.panel)
+    }
+}
+
+/// In-memory thumbnails per file for this run.
+enum ThumbCache {
+    nonisolated(unsafe) private static var store: [URL: [CGImage]] = [:]
+    static func get(_ u: URL) -> [CGImage]? { store[u] }
+    static func set(_ u: URL, _ v: [CGImage]) { store[u] = v }
 }
