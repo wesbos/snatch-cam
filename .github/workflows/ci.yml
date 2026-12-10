@@ -20,6 +20,10 @@ jobs:
         run: swift --version
       - name: Build
         run: swift build
-      # The tests open no camera, microphone or screen capture.
+      # The tests open no camera, microphone or screen capture. The suite takes seconds: a test that hangs fails the
+      # step after TEST_TIMEOUT seconds and is named in the log (scripts/ci-test.sh).
       - name: Test
-        run: swift test
+        timeout-minutes: 8
+        env:
+          TEST_TIMEOUT: "300"
+        run: scripts/ci-test.sh
