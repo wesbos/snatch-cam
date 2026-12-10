@@ -22,6 +22,20 @@ public struct DriftStats: Codable, Sendable {
     public var droppedFrames = 0
     /// Frames of long gaps skipped over (output timestamps jump; writers fill them with silence).
     public var skippedFrames = 0
+
+    /// These stats with the counters of `earlier` added: a stream that had to start a new corrector part way
+    /// (system audio after the output device changed) keeps counting from where the old one stopped, so the take's
+    /// report, which subtracts the counters at frame zero, never goes negative. The clock fit is the newest one.
+    public func continuing(_ earlier: DriftStats) -> DriftStats {
+        var s = self
+        s.correctionFrames += earlier.correctionFrames
+        s.maxJitterMs = max(maxJitterMs, earlier.maxJitterMs)
+        s.discontinuities += earlier.discontinuities
+        s.insertedFrames += earlier.insertedFrames
+        s.droppedFrames += earlier.droppedFrames
+        s.skippedFrames += earlier.skippedFrames
+        return s
+    }
 }
 
 /// Resamples an audio stream onto the host clock, so sample k of the output is exactly at outStart + k/48000.

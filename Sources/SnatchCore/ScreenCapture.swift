@@ -13,6 +13,9 @@ public struct ScreenCaptureStats: Codable, Sendable {
     public var slotsEmitted = 0
     /// Our copy pool was full, so a frame was written straight from ScreenCaptureKit's buffer (risks starving it).
     public var copyPoolExhausted = 0
+    /// 10, or 8 when 10 was asked for and ScreenCaptureKit would not start with it (it refuses 10-bit on some Macs
+    /// and displays, such as an Intel MacBook Pro driving an SDR monitor). nil in reports from before this was kept.
+    public var bitDepth: Int?
 }
 
 /// Captures one display with ScreenCaptureKit and turns its change-driven frames into a constant frame rate.
@@ -50,7 +53,8 @@ public final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @u
     /// Set while we stop the stream ourselves, so that is not mistaken for a failure.
     private let stopping = Locked(false)
 
-    let tenBit: Bool
+    /// Whether frames are 10-bit. Asked for at init; false after `start` if the stream would only start in 8-bit.
+    public private(set) var tenBit: Bool
     public init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int32 = 60, ntsc: Bool = false, tenBit: Bool = true) {
         self.displayID = displayID; self.width = width; self.height = height; self.fps = fps; self.tenBit = tenBit
         frameDuration = ntsc ? CMTime(value: 1001, timescale: fps * 1000) : CMTime(value: 1, timescale: fps)
@@ -62,6 +66,17 @@ public final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @u
             throw SnatchError.notFound("the display is asleep or disconnected (id \(displayID))")
         }
         let filter = SCContentFilter(display: display, excludingWindows: [])
+        do {
+            try await start(filter, tenBit: tenBit)
+        } catch where tenBit {
+            // "Start stream failed / The stream is nil": the 10-bit format isn't available here. 8-bit is.
+            try await start(filter, tenBit: false)
+            tenBit = false
+        }
+        _stats.mutate { $0.bitDepth = tenBit ? 10 : 8 }
+    }
+
+    private func start(_ filter: SCContentFilter, tenBit: Bool) async throws {
         let cfg = SCStreamConfiguration()
         cfg.width = width
         cfg.height = height

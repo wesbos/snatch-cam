@@ -91,6 +91,16 @@ func int24Samples(_ sb: CMSampleBuffer) -> [Float] {
     #expect(worst < 50e-6, "click timing error \(worst * 1e6) µs")
 }
 
+@Test func driftCountersCarryOverWhenTheCorrectorIsReplaced() {
+    // System audio starts a new corrector when the output device changes. Before, the report subtracted the old
+    // corrector's counters (at frame zero) from the new one's and showed -3 discontinuities, -13324 frames inserted.
+    var before = DriftStats(); before.discontinuities = 3; before.insertedFrames = 13_324; before.maxJitterMs = 2; before.devicePPM = 25
+    var after = DriftStats(); after.discontinuities = 1; after.insertedFrames = 100; after.maxJitterMs = 0.5; after.devicePPM = 28
+    let total = after.continuing(before)
+    #expect(total.discontinuities == 4 && total.insertedFrames == 13_424 && total.maxJitterMs == 2 && total.devicePPM == 28)
+    #expect(total.discontinuities - before.discontinuities == 1 && total.insertedFrames - before.insertedFrames == 100)
+}
+
 @Test func driftCorrectorFillsHolesWithSilence() throws {
     let dc = try DriftCorrector(sampleRate: 48_000, channels: 1)
     var produced = 0

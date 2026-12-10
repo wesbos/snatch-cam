@@ -17,7 +17,8 @@ for f in "$dir"/*.mov "$dir"/*.wav; do
   dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f")
   tc=$(ffprobe -v error -show_entries stream_tags=timecode -of csv=p=0 "$f" | head -1)
   if [[ "$f" == *.mov ]]; then
-    rate=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$f")
+    # head -1: newer ffprobe prints the stream a second time under its stream group.
+    rate=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$f" | head -1)
     read -r frames gaps < <(ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 "$f" | sort -n |
       awk -v r="$rate" 'BEGIN{split(r,a,"/"); fd=(a[1]>0 ? a[2]/a[1] : 0)} NR>1{d=$1-p; if (fd>0 && d>fd*1.5) g++} {p=$1} END{print NR, g+0}')
     audio=$(ffprobe -v error -select_streams a -show_entries stream=duration -of csv=p=0 "$f" | tr '\n' ' ')
