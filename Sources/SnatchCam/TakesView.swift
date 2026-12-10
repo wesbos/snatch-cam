@@ -605,11 +605,13 @@ struct TakeDetail: View {
         gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
         let count = 24
         let times = (0..<count).map { CMTime(seconds: (Double($0) + 0.5) * duration / Double(count) - (v.offset ?? 0), preferredTimescale: 600) }
+        // cancelAllCGImageGeneration may be called from any thread; the generator is otherwise used only here.
+        nonisolated(unsafe) let generator = gen
         let out = await withTaskCancellationHandler {
             var out: [CGImage] = []
-            for await r in gen.images(for: times) { if let img = try? r.image { out.append(img) } }
+            for await r in generator.images(for: times) { if let img = try? r.image { out.append(img) } }
             return out
-        } onCancel: { gen.cancelAllCGImageGeneration() }
+        } onCancel: { generator.cancelAllCGImageGeneration() }
         // A strip cut short by a cancel is not kept.
         guard !Task.isCancelled else { return }
         ThumbCache.set(url, out)
@@ -681,7 +683,14 @@ struct TakeDetail: View {
                 let gen = AVAssetImageGenerator(asset: AVURLAsset(url: folder.appendingPathComponent(v.name)))
                 gen.maximumSize = CGSize(width: 1280, height: 1280)
                 gen.appliesPreferredTrackTransform = true
-                poster = try? gen.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600), actualTime: nil)
+                // Synchronous on purpose (a snapshot is rendered right after): the callback comes on another queue.
+                let done = DispatchSemaphore(value: 0), image = Locked<CGImage?>(nil)
+                gen.generateCGImageAsynchronously(for: CMTime(seconds: 1, preferredTimescale: 600)) { img, _, _ in
+                    image.mutate { $0 = img }
+                    done.signal()
+                }
+                done.wait()
+                poster = image.value
             }
         }
     }

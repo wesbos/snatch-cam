@@ -1387,8 +1387,8 @@ func shortWav(_ dir: URL = tempDir(), seconds: Double = 1) throws -> URL {
             : path.contains("/transcript/") ? #"{"state":"processing"}"# : #"{"name":"123"}"#
         return (Data(json.utf8), response(req, 200))
     }
-    try await Poll.$sleep.withValue(noSleep) {
-        try await HTTP.$transport.withValue(stuck) {
+    await Poll.$sleep.withValue(noSleep) {
+        await HTTP.$transport.withValue(stuck) {
             do { _ = try await GoogleSpeechTranscriber(key: fakeKey, model: "latest_long").transcribe(wav, language: "en"); Issue.record("should throw") }
             catch { #expect("\(error)".contains("still not finished"), "\(error)") }
             do { _ = try await AssemblyAITranscriber(key: fakeKey, model: "universal").transcribe(wav, language: "en"); Issue.record("should throw") }
@@ -1402,7 +1402,7 @@ func shortWav(_ dir: URL = tempDir(), seconds: Double = 1) throws -> URL {
     do { _ = try await Deadline.run(seconds: 0.1, "job") { try await Task.sleep(for: .seconds(60)); return 1 }; Issue.record("should throw") }
     catch { #expect("\(error)".contains("took longer")) }
     // Work that ignores cancellation is abandoned, not awaited.
-    await #expect(throws: SnatchError.self) { _ = try await Deadline.run(seconds: 0.1, "job") { Thread.sleep(forTimeInterval: 3); return 1 } }
+    await #expect(throws: SnatchError.self) { _ = try await Deadline.run(seconds: 0.1, "job") { usleep(3_000_000); return 1 } }
     #expect(Date().timeIntervalSince(started) < 2)
     #expect(try await Deadline.run(seconds: 5, "job") { 42 } == 42)
     // Cancelling the caller cancels the work and returns at once.
@@ -1621,7 +1621,7 @@ final class FakeStore: SecretStore, @unchecked Sendable {
 @Test func legacyKeyIsOnlyRemovedOnceMoved() throws {
     let store = FakeStore(), vault = Credentials.Vault(store: store, env: [:])
     try store.save("legacy-key-555555", service: Credentials.legacyService)
-    try Credentials.$vault.withValue(vault) {
+    Credentials.$vault.withValue(vault) {
         store.failSaves.mutate { $0 = true }
         #expect(Credentials.key("xai") == "legacy-key-555555")
         #expect(store.items.value[Credentials.legacyService] != nil)  // the move failed: the only copy stays
@@ -1635,7 +1635,7 @@ final class FakeStore: SecretStore, @unchecked Sendable {
 @Test func throwawayLibrariesCannotChangeSavedKeys() throws {
     let store = FakeStore()
     try store.save("real-key-666666", service: Credentials.service("groq"))
-    try Credentials.$vault.withValue(Credentials.Vault(store: store, env: ["SNATCH_HOME": "/tmp/x"])) {
+    Credentials.$vault.withValue(Credentials.Vault(store: store, env: ["SNATCH_HOME": "/tmp/x"])) {
         #expect(Credentials.key("groq") == "real-key-666666")
         #expect(throws: SnatchError.self) { try Credentials.setKey("other-key-777777", for: "groq") }
         #expect(throws: SnatchError.self) { try Credentials.setKey(nil, for: "groq") }

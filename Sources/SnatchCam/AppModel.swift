@@ -424,15 +424,15 @@ final class AppModel {
                     continue
                 }
                 do {
-                    let dest = try await ExternalMedia.importClip(s, card: card, project: project, library: lib) { p in
-                        Task { @MainActor in self?.importProgress?[s.clip.path] = p }
+                    let dest = try await ExternalMedia.importClip(s, card: card, project: project, library: lib) { [weak self] p in
+                        Task { @MainActor [weak self] in self?.importProgress?[s.clip.path] = p }
                     }
-                    await MainActor.run { self?.importDone.append(s.clip.path) }
+                    await MainActor.run { [weak self] in self?.importDone.append(s.clip.path) }
                     // Clips outside a take get their own transcript (a take already has its mic's).
                     if s.take == nil { standalone.append(dest) }
                 } catch { failed.append("\(s.clip.name): \(error)") }
             }
-            await MainActor.run {
+            await MainActor.run { [weak self, failed, standalone] in
                 guard let self else { return }
                 self.importProgress = nil
                 self.refreshTakes()
@@ -727,7 +727,7 @@ final class AppModel {
             let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
             let takesData = takes.flatMap { try? enc.encode($0) }
             let current = try? library.currentProject()
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.polling = false
                 let changed = devices.map(\.id) != self.catalog.map(\.id)
