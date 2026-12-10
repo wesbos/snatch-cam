@@ -27,7 +27,9 @@ public final class SystemAudioTap: @unchecked Sendable {
     /// (silence, trimming, the sink) uses its 24-bit output format.
     private var corrector: DriftCorrector?
     private var outASBD = AudioStreamBasicDescription()
-    public var drift: DriftStats? { queue.sync { corrector?.stats } }
+    /// Counters of the correctors replaced at output-device changes. `queue` only.
+    private var retiredDrift = DriftStats()
+    public var drift: DriftStats? { queue.sync { corrector.map { $0.stats.continuing(retiredDrift) } } }
     public func takeLevels() -> AudioLevels? { lock.withLock { corrector }?.takeLevels() }
     public func takeMeter() -> [Double]? { lock.withLock { corrector }?.takeMeterPeaks() }
     private let queue = DispatchQueue(label: "system.audio", qos: .userInteractive)
@@ -129,6 +131,7 @@ public final class SystemAudioTap: @unchecked Sendable {
         // The IO block reads these on its queue; it is not running now (first start, or the old device was stopped).
         queue.sync {
             asbd = newASBD; format = newFormat; channels = newChannels
+            if let old = lock.withLock({ corrector }) { retiredDrift = old.stats.continuing(retiredDrift) }
             lock.withLock { corrector = dc }
             outASBD = CMAudioFormatDescriptionGetStreamBasicDescription(dc.outputFormat)!.pointee
             outputLatency = latency
