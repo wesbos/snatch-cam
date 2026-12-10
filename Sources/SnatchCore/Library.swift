@@ -48,7 +48,7 @@ public final class Library: @unchecked Sendable {
         var movedRoot: (from: String, to: String)?
         if home == defaultHome, self.root == defaultRoot { movedRoot = Self.moveLegacyFolders(home: home, root: self.root) }
         db = try Database(path: home.appendingPathComponent("snatch.sqlite").path)
-        try migrate()
+        try Self.migrate(db)
         if let m = movedRoot {
             for table in ["projects", "takes"] {
                 _ = try db.run("UPDATE \(table) SET folder = ? || substr(folder, ?) WHERE folder LIKE ? || '/%'", [m.to, m.from.count + 1, m.from])
@@ -74,8 +74,9 @@ public final class Library: @unchecked Sendable {
         return nil
     }
 
-    private func migrate() throws {
-        if db.userVersion < 1 {
+    /// Schema steps, in order. Each runs once, in its own transaction together with its version bump.
+    static let migrations: [(version: Int, apply: @Sendable (Database) throws -> Void)] = [
+        (1, { db in
             try db.exec("""
             CREATE TABLE IF NOT EXISTS projects (
               id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, folder TEXT NOT NULL UNIQUE,
@@ -86,18 +87,39 @@ public final class Library: @unchecked Sendable {
               rating TEXT, note TEXT, problems INTEGER NOT NULL DEFAULT 0, files TEXT NOT NULL DEFAULT '[]',
               UNIQUE(project_id, number));
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
-            PRAGMA user_version = 1;
             """)
-        }
-        if db.userVersion < 2 {
+        }),
+        (2, { db in
+            // Builds before migrations were transactional could die after the ALTER with the version still 1.
+            if try !db.query("PRAGMA table_info(takes)").contains(where: { $0["name"]?.text == "pipeline" }) {
+                try db.exec("ALTER TABLE takes ADD COLUMN pipeline TEXT")
+            }
             try db.exec("""
-            ALTER TABLE takes ADD COLUMN pipeline TEXT;
             CREATE TABLE IF NOT EXISTS transcripts (
               take_id INTEGER PRIMARY KEY REFERENCES takes(id) ON DELETE CASCADE,
               provider TEXT, language TEXT, text TEXT NOT NULL, summary TEXT, updated REAL);
             CREATE VIRTUAL TABLE IF NOT EXISTS transcripts_fts USING fts5(text, summary, take_id UNINDEXED, tokenize = 'porter unicode61');
-            PRAGMA user_version = 2;
             """)
+        }),
+        (3, { db in
+            // Clips copied from camera cards. IF NOT EXISTS: earlier builds made this table on first use, outside versioning.
+            try db.exec("""
+            CREATE TABLE IF NOT EXISTS imports (
+              volume TEXT NOT NULL, clip TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT, imported REAL,
+              PRIMARY KEY (volume, clip));
+            """)
+        }),
+    ]
+
+    /// Brings the schema up to date. A step that fails (or a process that dies part-way) leaves the database exactly
+    /// as it was; when the app and the CLI start together, the second waits and then sees the step is already done.
+    static func migrate(_ db: Database, steps: [(version: Int, apply: @Sendable (Database) throws -> Void)] = migrations) throws {
+        for step in steps where try db.userVersion() < step.version {
+            try db.transaction {
+                guard try db.userVersion() < step.version else { return }
+                try step.apply(db)
+                try db.exec("PRAGMA user_version = \(step.version)")
+            }
         }
     }
 
@@ -111,9 +133,13 @@ public final class Library: @unchecked Sendable {
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("takes"), withIntermediateDirectories: true)
         // A new project starts from the current project's scene, so devices carry over.
         let scene = (try? currentProject())?.scene ?? Scene()
-        let id = try db.run("INSERT INTO projects (name, folder, scene, created, last_used) VALUES (?, ?, ?, ?, ?)",
-                            [clean, dir.path, try encode(scene), Date(), Date()])
-        try setCurrent(Int(id))
+        // The row and "current" together: a failure between them would leave a project that was never switched to.
+        let id = try db.transaction {
+            let id = try db.run("INSERT INTO projects (name, folder, scene, created, last_used) VALUES (?, ?, ?, ?, ?)",
+                                [clean, dir.path, try encode(scene), Date(), Date()])
+            try setCurrent(Int(id))
+            return id
+        }
         let p = try project(id: Int(id))!
         try writeProjectFile(p)
         return p
@@ -148,8 +174,10 @@ public final class Library: @unchecked Sendable {
     }
 
     public func setCurrent(_ id: Int) throws {
-        try db.run("INSERT INTO settings (key, value) VALUES ('current_project', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [String(id)])
-        try db.run("UPDATE projects SET last_used = ? WHERE id = ?", [Date(), id])
+        try db.transaction {
+            try db.run("INSERT INTO settings (key, value) VALUES ('current_project', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [String(id)])
+            try db.run("UPDATE projects SET last_used = ? WHERE id = ?", [Date(), id])
+        }
     }
 
     public func updateScene(_ scene: Scene, project id: Int) throws {
@@ -260,8 +288,10 @@ public final class Library: @unchecked Sendable {
     }
 
     private func deleteTakeRow(_ id: Int) throws {
-        try db.run("DELETE FROM transcripts_fts WHERE take_id = ?", [id])
-        try db.run("DELETE FROM takes WHERE id = ?", [id])
+        try db.transaction {
+            try db.run("DELETE FROM transcripts_fts WHERE take_id = ?", [id])
+            try db.run("DELETE FROM takes WHERE id = ?", [id])
+        }
     }
 
     // MARK: Transcripts and search

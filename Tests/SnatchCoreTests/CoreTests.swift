@@ -389,3 +389,28 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     for _ in 0..<50 { #expect(s.fingerprint == copy.fingerprint) }
     #expect(s.outputs == copy.outputs)
 }
+
+// MARK: - Migrations
+
+@Test func migrationsAreAtomicAndResumeFromHalfDoneDatabases() throws {
+    // A step that fails part-way leaves neither its tables nor its version behind.
+    let db = try Database(path: tempDir().appendingPathComponent("a.sqlite").path)
+    struct Boom: Error {}
+    #expect(throws: Boom.self) {
+        try Library.migrate(db, steps: [(1, { try $0.exec("CREATE TABLE one (x)") }), (2, { try $0.exec("CREATE TABLE two (x)"); throw Boom() })])
+    }
+    #expect(try db.userVersion() == 1)
+    #expect(try db.query("SELECT name FROM sqlite_master WHERE name = 'two'").isEmpty)
+
+    // An older build died after "ALTER TABLE takes ADD COLUMN pipeline" with the version still 1: it must open again.
+    let home = tempDir()
+    let old = try Database(path: home.appendingPathComponent("snatch.sqlite").path)
+    try Library.migrate(old, steps: Array(Library.migrations.prefix(1)))
+    try old.exec("ALTER TABLE takes ADD COLUMN pipeline TEXT")
+    #expect(try old.userVersion() == 1)
+    let lib = try Library(home: home, root: home.appendingPathComponent("Projects"))
+    #expect(try lib.db.userVersion() == Library.migrations.last!.version)
+    #expect(try lib.importedClips(volume: "none").isEmpty)   // the imports table is part of the schema now
+    // Opening again (as a second process would) is a no-op.
+    #expect(try Library(home: home, root: home.appendingPathComponent("Projects")).projects().isEmpty)
+}

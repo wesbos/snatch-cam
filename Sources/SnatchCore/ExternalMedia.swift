@@ -213,24 +213,14 @@ public enum ExternalMedia {
 }
 
 extension Library {
-    func ensureImportsTable() throws {
-        try db.exec("""
-            CREATE TABLE IF NOT EXISTS imports (
-              volume TEXT NOT NULL, clip TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT, imported REAL,
-              PRIMARY KEY (volume, clip));
-            """)
-    }
-
     /// Keys ("name|size") of clips already copied from this card.
     public func importedClips(volume: String) throws -> Set<String> {
-        try ensureImportsTable()
         let rows = try db.query("SELECT clip, destination FROM imports WHERE volume = ?", [volume])
         // A copy that was deleted since counts as not imported.
         return Set(rows.filter { FileManager.default.fileExists(atPath: $0["destination"]?.text ?? "") }.compactMap { $0["clip"]?.text })
     }
 
     func recordImport(volume: String, key: String, destination: String, sha256: String) throws {
-        try ensureImportsTable()
         try db.run("""
             INSERT INTO imports (volume, clip, destination, sha256, imported) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(volume, clip) DO UPDATE SET destination = excluded.destination, sha256 = excluded.sha256, imported = excluded.imported
