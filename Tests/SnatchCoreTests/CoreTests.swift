@@ -578,3 +578,53 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     #expect(try lib.rescan(project: p).indexed == 1)
     #expect(try lib.take(number: 7, project: p.id)?.pipeline == PipelineStatus.done)
 }
+
+// MARK: - Import
+
+@Test func importNeverReplacesADifferentClipWithTheSameName() throws {
+    let fm = FileManager.default
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    // Three cards (or one card, formatted in between): each has its own C0001.MP4.
+    func clip(_ content: String, card uuid: String) throws -> (ExternalMedia.Suggestion, ExternalMedia.Card) {
+        let volume = tempDir()
+        let file = volume.appendingPathComponent("DCIM/100MEDIA/C0001.MP4")
+        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(content.utf8).write(to: file)
+        let c = ExternalMedia.Clip(path: file.path, name: "C0001.MP4", size: Int64(content.utf8.count))
+        return (ExternalMedia.Suggestion(clip: c, imported: false), ExternalMedia.Card(volume: volume, volumeName: "Untitled", volumeUUID: uuid, camera: "Camera", clips: [c]))
+    }
+    func bring(_ c: (ExternalMedia.Suggestion, ExternalMedia.Card), _ shot: ExternalSync.ShotType = .broll) throws -> URL {
+        try ExternalMedia.importClip(c.0, shot: shot, card: c.1, project: p, library: lib, progress: nil)
+    }
+    func text(_ u: URL) -> String? { try? String(contentsOf: u, encoding: .utf8) }
+    let lastWeek = try clip("last week", card: "A"), today = try clip("today, longer", card: "B"), sameSize = try clip("LAST WEEK", card: "C")
+    let dir = URL(fileURLWithPath: p.folder).appendingPathComponent("external/Camera/b-roll")
+
+    let first = try bring(lastWeek), second = try bring(today), third = try bring(sameSize)
+    #expect(Set([first, second, third].map(\.lastPathComponent)) == ["C0001.MP4", "C0001 2.MP4", "C0001 3.MP4"])
+    #expect(text(first) == "last week" && text(second) == "today, longer" && text(third) == "LAST WEEK")
+    // The same clip again is the copy that is already there, not a fourth file.
+    #expect(try bring(lastWeek) == first && bring(sameSize) == third)
+    #expect(try fm.contentsOfDirectory(atPath: dir.path).sorted() == ["C0001 2.MP4", "C0001 3.MP4", "C0001.MP4"])   // and no temp files
+    #expect(try lib.importedClips(volume: "A") == ["C0001.MP4|9"])
+
+    // Filed under another shot type: the copy moves there instead of leaving the old one behind; other clips stay.
+    let moved = try bring(today, .angle)
+    #expect(moved.path.hasSuffix("external/Camera/angle/C0001.MP4") && text(moved) == "today, longer")
+    #expect(try fm.contentsOfDirectory(atPath: dir.path).sorted() == ["C0001 3.MP4", "C0001.MP4"])
+
+    // A copy that fails (card pulled) leaves nothing behind.
+    try fm.removeItem(atPath: today.0.clip.path)
+    #expect(throws: (any Error).self) { try bring(today, .talkingHead) }
+    #expect(try fm.contentsOfDirectory(atPath: URL(fileURLWithPath: p.folder).appendingPathComponent("external/Camera/talking-head").path).isEmpty)
+
+    // In a take, both clips become angles; the second doesn't push the first out of take.json.
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, durationSeconds: 60, files: []).save(to: folder)
+    var a = lastWeek, b = sameSize
+    a.0.take = try lib.indexTake(folder: folder, project: p); b.0.take = a.0.take
+    _ = try bring(a, .angle); _ = try bring(b, .angle); _ = try bring(a, .angle)
+    #expect(try TakeManifest.load(folder).files.map(\.name) == ["external/Camera/angle/C0001 2.MP4", "external/Camera/angle/C0001.MP4"])
+}
