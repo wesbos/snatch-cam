@@ -622,9 +622,13 @@ final class AppModel {
 
     private func startTicker() {
         ticker?.invalidate()
-        ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 12, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 1.0 / 12, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.onTick() }
         }
+        // Common modes: a default-mode timer stops while a menu is open or a control is being dragged, which froze the
+        // countdown and the take's clock (and anything that reads them) until the menu closed.
+        RunLoop.main.add(t, forMode: .common)
+        ticker = t
     }
 
     /// Twelve times a second. Everything it publishes is assigned only when it changed: an assignment redraws every
