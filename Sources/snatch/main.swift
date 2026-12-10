@@ -291,7 +291,8 @@ case "import":
             print("\(card.camera) on \(card.volumeName): \(card.clips.count) clips, \(sugg.filter(\.imported).count) imported")
             for s in sugg.suffix(12) {
                 let when = s.clip.start?.formatted(date: .abbreviated, time: .shortened) ?? "?"
-                let take = s.take.map { String(format: "→ take %03d (%+.0f s)", $0.number, s.offset ?? 0) } ?? ""
+                let take = (s.take.map { String(format: "→ take %03d (%+.0f s)", $0.number, s.offset ?? 0) } ?? "")
+                    + (s.alsoIn.isEmpty ? "" : "  also during take \(s.alsoIn.map { String($0.number) }.joined(separator: ", "))")
                 print("  \(s.imported ? "✓" : " ") \(s.clip.name)  \(when)  \(Int(s.clip.duration ?? 0))s  \(take)")
             }
             continue

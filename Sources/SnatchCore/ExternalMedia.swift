@@ -36,8 +36,12 @@ public enum ExternalMedia {
     public struct Suggestion: Sendable, Identifiable {
         public var id: String { clip.id }
         public var clip: Clip
-        /// The take it overlaps (same project), if any.
+        /// The take it overlaps most (same project), if any.
         public var take: TakeRecord?
+        /// Other takes it also runs through (a camera left rolling). It is filed with `take` only.
+        public var alsoIn: [TakeRecord] = []
+        /// The card it is on (Card.volumeUUID).
+        public var volumeUUID: String?
         /// Seconds from the take's t0 to the clip's first frame (negative: the clip started first).
         public var offset: Double?
         public var imported: Bool
@@ -99,23 +103,51 @@ public enum ExternalMedia {
 
     // MARK: Matching
 
-    /// Pairs each clip with the take it overlaps (clocks can disagree by a minute or two), and marks imported ones.
+    /// How far a camera's clock may be from this Mac's. The sound is searched this far either side of the clocks' guess.
+    public static let clockTolerance: TimeInterval = 120
+
+    /// Pairs each clip with the take it was recorded during, and marks imported ones.
+    ///
+    /// A clip belongs to a take when the two really overlap in time; being near one is not enough (b-roll shot a
+    /// few minutes earlier is not an angle of the take). A camera's clock can be off, but then every clip on the
+    /// card is off by the same amount: one shift within the tolerance is allowed for the whole card, and only when
+    /// it makes more clips land in takes than the clocks as they are.
     public static func suggest(_ card: Card, takes: [TakeRecord], library: Library) -> [Suggestion] {
         let done = (try? library.importedClips(volume: card.volumeUUID)) ?? []
+        let spans = takes.compactMap { t -> (take: TakeRecord, start: Date, end: Date)? in
+            guard let ts = t.startedAt, let td = t.durationSeconds, td > 0 else { return nil }
+            return (t, ts, ts.addingTimeInterval(td))
+        }
+        /// Takes the clip overlaps with its clock moved by `shift`, most overlap first.
+        func matches(_ c: Clip, _ shift: Double) -> [(take: TakeRecord, start: Date, seconds: Double)] {
+            guard let cs = c.start?.addingTimeInterval(shift), let dur = c.duration, dur > 0 else { return [] }
+            let ce = cs.addingTimeInterval(dur)
+            return spans.compactMap { t in
+                let overlap = min(ce, t.end).timeIntervalSince(max(cs, t.start))
+                return overlap >= min(1, dur / 2) ? (t.take, t.start, overlap) : nil
+            }.sorted { $0.seconds > $1.seconds }
+        }
+        // Shifts worth trying: the ones that put a clip's start on a take's start, or its end on a take's end.
+        var shifts: [Double] = [0]
+        for c in card.clips {
+            guard let cs = c.start, let dur = c.duration else { continue }
+            for t in spans { shifts += [t.start.timeIntervalSince(cs), t.end.timeIntervalSince(cs.addingTimeInterval(dur))].filter { abs($0) <= clockTolerance } }
+        }
+        func matched(_ shift: Double) -> Int { card.clips.filter { !matches($0, shift).isEmpty }.count }
+        // Most clips in takes wins; the clocks as they are win a tie, then the smallest correction.
+        var shift = 0.0, most = matched(0)
+        for candidate in shifts.dropFirst().sorted(by: { abs($0) < abs($1) }) {
+            let count: Int = matched(candidate)
+            if count > most { most = count; shift = candidate }
+        }
         return card.clips.map { c in
             var s = Suggestion(clip: c, imported: done.contains(key(c)))
-            if let start = c.start, let dur = c.duration {
-                let end = start.addingTimeInterval(dur)
-                let tolerance: TimeInterval = 120
-                let best = takes.compactMap { t -> (TakeRecord, Double)? in
-                    guard let ts = t.startedAt, let td = t.durationSeconds else { return nil }
-                    let overlap = min(end, ts.addingTimeInterval(td + tolerance)).timeIntervalSince(max(start, ts.addingTimeInterval(-tolerance)))
-                    return overlap > 0 ? (t, overlap) : nil
-                }.max { $0.1 < $1.1 }
-                if let (t, _) = best, let ts = t.startedAt {
-                    s.take = t
-                    s.offset = start.timeIntervalSince(ts)
-                }
+            s.volumeUUID = card.volumeUUID
+            let found = matches(c, shift)
+            if let best = found.first, let start = c.start {
+                s.take = best.take
+                s.offset = start.addingTimeInterval(shift).timeIntervalSince(best.start)
+                s.alsoIn = found.dropFirst().map(\.take).sorted { $0.number < $1.number }
             }
             return s
         }
@@ -168,7 +200,7 @@ public enum ExternalMedia {
             // The cameras' clocks get within a second or two; the take's mic pins it to the sample.
             let mic = m.files.first { $0.kind == "audio" && $0.source?.kind == .microphone }?.name ?? m.files.first { $0.kind == "audio" }?.name
             if let mic, let clock = s.offset {
-                let r = ExternalSync.align(clip: placed.url, takeAudio: folder.appendingPathComponent(mic), clockOffset: clock)
+                let r = ExternalSync.align(clip: placed.url, takeAudio: folder.appendingPathComponent(mic), clockOffset: clock, window: clockTolerance)
                 f.offset = r.offset; f.syncMethod = r.method
             } else {
                 f.offset = s.offset; f.syncMethod = "clock"

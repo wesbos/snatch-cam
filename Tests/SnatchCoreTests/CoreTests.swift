@@ -628,3 +628,68 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     _ = try bring(a, .angle); _ = try bring(b, .angle); _ = try bring(a, .angle)
     #expect(try TakeManifest.load(folder).files.map(\.name) == ["external/Camera/angle/C0001 2.MP4", "external/Camera/angle/C0001.MP4"])
 }
+
+// MARK: - External clips
+
+@Test func clipsMatchTakesOnlyWhenTheyReallyOverlap() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    func at(_ s: Double) -> Date { Date(timeIntervalSince1970: 1_800_000_000 + s) }
+    func take(_ n: Int, _ start: Double, _ dur: Double) -> TakeRecord {
+        TakeRecord(id: n, projectID: 1, number: n, folder: "/takes/\(n)", startedAt: at(start), durationSeconds: dur, status: "complete", problems: 0, files: [])
+    }
+    func clip(_ name: String, _ start: Double, _ dur: Double) -> ExternalMedia.Clip {
+        var c = ExternalMedia.Clip(path: "/Volumes/X/DCIM/\(name)", name: name, size: 1); c.start = at(start); c.duration = dur; return c
+    }
+    func suggest(_ clips: [ExternalMedia.Clip]) -> [String: ExternalMedia.Suggestion] {
+        let card = ExternalMedia.Card(volume: URL(fileURLWithPath: "/Volumes/X"), volumeName: "X", volumeUUID: "X", camera: "Camera", clips: clips)
+        return Dictionary(uniqueKeysWithValues: ExternalMedia.suggest(card, takes: takes, library: lib).map { ($0.clip.name, $0) })
+    }
+    let takes = [take(3, 10_000, 600), take(4, 11_000, 300), take(5, 12_000, 300)]
+
+    // Five minutes of b-roll that ended 100 s before take 3 is not an angle of take 3.
+    var s = suggest([clip("broll", 9_600, 300), clip("inside", 10_100, 60), clip("rolling", 10_900, 1_500)])
+    #expect(s["broll"]?.take == nil && s["broll"]?.offset == nil)
+    #expect(s["inside"]?.take?.number == 3 && s["inside"]?.offset == 100 && s["inside"]?.volumeUUID == "X")
+    // A camera left rolling through two takes says so.
+    #expect(s["rolling"]?.take?.number == 4 && s["rolling"]?.alsoIn.map(\.number) == [5])
+
+    // A camera whose clock is a minute slow: started with take 3, but the clocks say it ended before the take began.
+    // One shift for the whole card puts it in the take; it does not pull the b-roll in with it.
+    s = suggest([clip("slow clock", 9_940, 30), clip("broll", 9_540, 300)])
+    #expect(s["slow clock"]?.take?.number == 3 && s["slow clock"]?.offset == 0)
+    #expect(s["broll"]?.take == nil)
+    // Further out than the tolerance is not the same moment.
+    #expect(suggest([clip("yesterday", 10_000 - 86_400, 30)])["yesterday"]?.take == nil)
+}
+
+@Test func externalClipSyncsWhenTheClockIsFarOffAndItStartsSilent() throws {
+    var rng = SystemRandomNumberGenerator()
+    let rate = 48_000, total = 60 * rate
+    var signal = [Float](repeating: 0, count: total)
+    var i = 0
+    while i < total {
+        let len = Int.random(in: rate / 10...rate / 2, using: &rng), gap = Int.random(in: rate / 20...rate / 3, using: &rng)
+        let amp = Float.random(in: 0.1...0.6, using: &rng)
+        for j in i..<min(total, i + len) { signal[j] = amp * Float.random(in: -1...1, using: &rng) }
+        i += len + gap
+    }
+    func write(_ x: [Float], _ url: URL) throws {
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
+        let f = try AVAudioFile(forWriting: url, settings: fmt.settings)
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(x.count))!
+        b.frameLength = b.frameCapacity
+        x.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: x.count) }
+        try f.write(from: b)
+    }
+    let dir = tempDir()
+    let mic = dir.appendingPathComponent("MIC.wav"), clip = dir.appendingPathComponent("clip.wav")
+    try write(signal.map { $0 + Float.random(in: -0.01...0.01, using: &rng) }, mic)
+    // The clip starts 4.0 s into the take and hears nothing but hiss for its first 12 s (the camera was across the room).
+    var heard = signal[(4 * rate)...].map { $0 * 0.5 + Float.random(in: -0.02...0.02, using: &rng) }
+    for j in 0..<(12 * rate) { heard[j] = Float.random(in: -0.02...0.02, using: &rng) }
+    try write(heard, clip)
+    // The camera's clock is 100 s out: inside the matching tolerance, far outside the old ±15 s search.
+    let r = ExternalSync.align(clip: clip, takeAudio: mic, clockOffset: 104, window: ExternalMedia.clockTolerance)
+    #expect(r.method == "audio")
+    #expect(abs(r.offset - 4.0) < 0.005, "offset \(r.offset)")
+}

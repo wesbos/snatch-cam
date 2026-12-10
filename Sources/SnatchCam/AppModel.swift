@@ -304,7 +304,11 @@ final class AppModel {
             var failed: [String] = []
             var standalone: [URL] = []
             for s in chosen {
-                guard let card = cards.first(where: { s.clip.path.hasPrefix($0.volume.path) }) else { continue }
+                // By the card's id: the path of /Volumes/Untitled is also the start of /Volumes/Untitled 1's.
+                guard let card = cards.first(where: { $0.volumeUUID == s.volumeUUID }) ?? cards.first(where: { s.clip.path.hasPrefix($0.volume.path + "/") }) else {
+                    failed.append("\(s.clip.name): its card is no longer connected")
+                    continue
+                }
                 do {
                     let dest = try await ExternalMedia.importClip(s, card: card, project: project, library: lib) { p in
                         Task { @MainActor in self?.importProgress?[s.clip.path] = p }
