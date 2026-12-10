@@ -6,17 +6,35 @@ import SwiftUI
 /// Shown while a camera card is mounted: what's on it for this project.
 struct CardBanner: View {
     @Bindable var model: AppModel
-    var body: some View {
-        let all = model.importSuggestions
+    /// Clips not imported yet, and how many of those match a take. Working it out queries the database and checks
+    /// a file per clip: done when the cards, the takes or the finished imports change, off the main thread, and
+    /// not on each redraw (every progress callback of an import is one).
+    @State private var counts: (fresh: Int, matched: Int)?
+    @Environment(\.snapshotting) private var snapshotting
+
+    nonisolated static func count(_ all: [ExternalMedia.Suggestion]) -> (fresh: Int, matched: Int) {
         let fresh = all.filter { !$0.imported }
-        let matched = fresh.filter { $0.take != nil }
+        return (fresh.count, fresh.filter { $0.take != nil }.count)
+    }
+
+    /// Changes when the counts can have changed.
+    var countsKey: [String] {
+        model.cards.map { "\($0.volumeUUID):\($0.clips.count)" } + model.takes.map { "\($0.id):\($0.startedAt?.timeIntervalSince1970 ?? 0):\($0.durationSeconds ?? 0)" }
+            + ["\(model.project?.id ?? 0)", "\(model.importDone.count)", "\(model.importProgress == nil)"]
+    }
+
+    var body: some View {
+        // A snapshot is drawn once, before any task has run.
+        let c = snapshotting ? Self.count(model.importSuggestions) : counts
         let cameras = Set(model.cards.map(\.camera)).sorted().joined(separator: ", ")
         HStack(spacing: 8) {
             Image(systemName: "sdcard").foregroundStyle(Theme.blue)
             Text(cameras).font(Theme.ui(12, .medium))
-            Text(matched.isEmpty ? "\(fresh.count) clips not imported · none match a take in this project"
-                                 : "\(matched.count) clip\(matched.count == 1 ? "" : "s") match takes · \(fresh.count) not imported")
-                .font(Theme.ui(12)).foregroundStyle(Theme.muted)
+            if let c {
+                Text(c.matched == 0 ? "\(c.fresh) clips not imported · none match a take in this project"
+                                    : "\(c.matched) clip\(c.matched == 1 ? "" : "s") match takes · \(c.fresh) not imported")
+                    .font(Theme.ui(12)).foregroundStyle(Theme.muted)
+            }
             Spacer()
             if let p = model.importProgress {
                 ProgressView(value: p.values.reduce(0, +) / Double(max(p.count, 1))).frame(width: 120)
@@ -28,6 +46,11 @@ struct CardBanner: View {
         .padding(.horizontal, 12).padding(.vertical, 6)
         .background(Theme.panel)
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+        .task(id: countsKey) {
+            let cards = model.cards, takes = model.takes, library = model.library
+            let c = await Task.detached { Self.count(cards.flatMap { ExternalMedia.suggest($0, takes: takes, library: library) }) }.value
+            if !Task.isCancelled { counts = c }
+        }
     }
 }
 
@@ -158,7 +181,8 @@ struct ImportView: View {
 struct ClipThumb: View {
     let clip: ExternalMedia.Clip
     @State private var image: CGImage?
-    nonisolated(unsafe) private static var cache: [String: CGImage] = [:]
+    /// Bounded: a card can hold thousands of clips, and each thumbnail is a decoded image.
+    nonisolated(unsafe) private static let cache: NSCache<NSString, CGImage> = { let c = NSCache<NSString, CGImage>(); c.countLimit = 400; return c }()
 
     var body: some View {
         ZStack {
@@ -168,7 +192,7 @@ struct ClipThumb: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 4))
         .task(id: clip.path) {
-            if let c = Self.cache[clip.path] { image = c; return }
+            if let c = Self.cache.object(forKey: clip.path as NSString) { image = c; return }
             // .lrv is an MP4 under another name: AVFoundation reads it through a copy-free symlink with an .mp4 name.
             var url = URL(fileURLWithPath: clip.path)
             if let proxy = clip.proxy {
@@ -187,7 +211,7 @@ struct ClipThumb: View {
             gen.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
             let at = min(2, (clip.duration ?? 2) / 2)
             if let img = try? await gen.image(at: CMTime(seconds: at, preferredTimescale: 600)).image {
-                Self.cache[clip.path] = img
+                Self.cache.setObject(img, forKey: clip.path as NSString)
                 image = img
             }
         }

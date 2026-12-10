@@ -240,3 +240,10 @@ final class Tooltip {
         p.orderFront(nil)
     }
 }
+
+/// Carries a value the compiler cannot check to another thread, for values that are safe there (pixel buffers and
+/// images handed over, not shared).
+struct Unchecked<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
+}

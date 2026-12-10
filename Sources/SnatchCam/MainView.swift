@@ -189,7 +189,7 @@ struct SourceRow: View {
                     // The file it records to, once armed (several of a kind are told apart by this).
                     if let o = output {
                         Text(o.name + (o.isVideo ? ".mov" : ".wav")).font(Theme.mono(10)).foregroundStyle(Theme.faint).lineLimit(1)
-                        if o.isAudio { LevelBar(dbfs: model.meters[o.name], height: 2).padding(.top, 3).padding(.bottom, 2) }
+                        if o.isAudio { MeterBar(model: model, name: o.name, height: 2).padding(.top, 3).padding(.bottom, 2) }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -399,13 +399,8 @@ struct PreviewTile: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 10).fill(Theme.tile)
-            if visible, let img = model.frames[key] {
-                Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit)
-                    .overlay { if isCamera { GridOverlay(mode: model.grid) } }
-            } else if !visible {
+            if visible { TilePicture(model: model, key: key, isCamera: isCamera) } else {
                 Image(systemName: "eye.slash").font(.system(size: 26, weight: .light)).foregroundStyle(Theme.faint).accessibilityLabel("Preview off")
-            } else {
-                ProgressView().controlSize(.small)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -468,6 +463,31 @@ struct PreviewTile: View {
         let n = detail.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
         return n.count >= 2 ? max(n[0], n[1]) : 0
     }
+}
+
+/// The live picture in a tile. Its own view: a new frame (12 a second) redraws this and not the tile's chips, menu
+/// and border.
+struct TilePicture: View {
+    let model: AppModel
+    let key: String
+    let isCamera: Bool
+    var body: some View {
+        if let img = model.frames[key] {
+            Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit)
+                .overlay { if isCamera { GridOverlay(mode: model.grid) } }
+        } else {
+            ProgressView().controlSize(.small)
+        }
+    }
+}
+
+/// A live level bar. Its own view for the same reason: the meters change 12 times a second, the row or footer
+/// around the bar does not.
+struct MeterBar: View {
+    let model: AppModel
+    let name: String
+    var height: CGFloat = 4
+    var body: some View { LevelBar(dbfs: model.meters[name], height: height) }
 }
 
 struct GridOverlay: View {
@@ -608,7 +628,7 @@ struct Footer: View {
             Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Theme.muted).frame(width: 14)
             Text(label).font(Theme.ui(11)).foregroundStyle(model.unheardMics.contains { $0.name == name } ? Theme.amber : Theme.chipText)
                 .lineLimit(1).truncationMode(.tail).frame(width: 96, alignment: .leading)
-            LevelBar(dbfs: model.meters[name])
+            MeterBar(model: model, name: name)
         }
     }
 

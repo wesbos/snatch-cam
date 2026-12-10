@@ -17,6 +17,11 @@ struct TakesView: View {
     /// Typing in the search field: the single-key shortcuts (G, B, J, K, L, [, ], arrows) are off, so "jelly [b]"
     /// goes into the field and nowhere else. Return runs the search and gives the keys back.
     @FocusState private var searchFocused: Bool
+    /// Takes transcribed by another provider than the one chosen now, and that provider's name. Both are read from
+    /// the database: when the takes or the settings change, not on each redraw (a keystroke in the search field is one).
+    @State private var otherProviderIDs: Set<Int> = []
+    @State private var providerName = ""
+    @Environment(\.snapshotting) private var snapshotting
 
     var filtered: [TakeRecord] {
         model.takes.reversed().filter { t in
@@ -118,7 +123,8 @@ struct TakesView: View {
 
             ScrollViewReader { proxy in
                 MaybeScroll {
-                    VStack(spacing: 2) {
+                    // Lazy: a row reads its title from disk when it first shows, and a project can hold hundreds.
+                    LazyVStack(spacing: 2) {
                         ForEach(filtered, id: \.id) { t in
                             // Buttons: they take keyboard focus, and VoiceOver hears which take is open.
                             Button { selectedID = t.id; searchFocused = false } label: { TakeRow(model: model, take: t, selected: t.id == selected?.id) }
@@ -146,8 +152,9 @@ struct TakesView: View {
     /// Above the list: transcribe takes that have none, or redo ones made with another provider (e.g. after adding a key).
     @ViewBuilder var transcribeActions: some View {
         let missing = model.untranscribed
-        let other = model.transcribedByOtherProvider
-        let name = Providers.info(model.transcriptionProvider)?.name ?? model.transcriptionProvider
+        // A snapshot is drawn once, before any task has run.
+        let other = snapshotting ? model.transcribedByOtherProvider : model.takes.filter { otherProviderIDs.contains($0.id) }
+        let name = snapshotting ? Providers.info(model.transcriptionProvider)?.name ?? model.transcriptionProvider : providerName
         VStack(alignment: .leading, spacing: 6) {
             if !missing.isEmpty {
                 action("Transcribe \(missing.count) take\(missing.count == 1 ? "" : "s") without a transcript", "text.bubble") { model.transcribe(missing) }
@@ -157,6 +164,10 @@ struct TakesView: View {
             }
         }
         .padding(.horizontal, 14).padding(.bottom, missing.isEmpty && other.isEmpty ? 0 : 8)
+        .task(id: ["\(model.settingsChanged)", "\(model.project?.id ?? 0)"] + model.takes.map { "\($0.id):\($0.pipeline ?? "")" }) {
+            otherProviderIDs = Set(model.transcribedByOtherProvider.map(\.id))
+            providerName = Providers.info(model.transcriptionProvider)?.name ?? model.transcriptionProvider
+        }
     }
 
     func action(_ title: String, _ icon: String, _ run: @escaping () -> Void) -> some View {
@@ -200,9 +211,17 @@ struct TakeRow: View {
     let take: TakeRecord
     let selected: Bool
 
+    /// The title read from disk for this row (`.some(nil)`: read, and there is none).
+    @State private var loaded: String??
+    @Environment(\.snapshotting) private var snapshotting
+
+    /// Reading a title stats summary.md and may read the summary or the transcript. Done when the row first shows
+    /// and when its transcription status changes, off the main thread; a redraw uses what was read last.
     var title: String {
-        TakeTitle.title(folder: URL(fileURLWithPath: take.folder), pipeline: take.pipeline)
-            ?? take.startedAt?.formatted(date: .abbreviated, time: .shortened) ?? ""
+        let folder = URL(fileURLWithPath: take.folder)
+        // A snapshot is drawn once, before any task has run.
+        let t = snapshotting ? TakeTitle.title(folder: folder, pipeline: take.pipeline) : loaded ?? TakeTitle.remembered(folder: folder)
+        return t ?? take.startedAt?.formatted(date: .abbreviated, time: .shortened) ?? ""
     }
 
     var body: some View {
@@ -236,6 +255,11 @@ struct TakeRow: View {
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Theme.hover : .clear))
         .contentShape(Rectangle())
+        .task(id: take.pipeline) {
+            let folder = URL(fileURLWithPath: take.folder), pipeline = take.pipeline
+            let t = await Task.detached { TakeTitle.title(folder: folder, pipeline: pipeline) }.value
+            if !Task.isCancelled, loaded != .some(t) { loaded = .some(t) }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Take \(take.number), \(title)")
         .accessibilityValue([take.rating == .good ? "good" : take.rating == .bad ? "bad" : "not rated", take.problems > 0 ? "has problems" : nil].compactMap { $0 }.joined(separator: ", "))
@@ -283,13 +307,21 @@ struct TakeDetail: View {
     /// False while the search field has the keyboard: the single-key shortcuts must not take its typing.
     var keys = true
     @State private var angle = "camera"
-    @State private var player = AVPlayer()
+    /// The player and the playhead. `Playback()` is cheap; SwiftUI builds this initial value every time the parent
+    /// redraws and keeps only the first, so an AVPlayer here was made and thrown away on each of those redraws.
+    @State private var playback = Playback()
+    var player: AVPlayer { playback.player }
     @State private var transcript: Transcript?
     @State private var summary: String?
     @State private var manifest: TakeManifest?
     @State private var poster: CGImage?
     @State private var segments: TakeSegments?
-    @State private var now: Double = 0
+    /// Take time (seconds from t0). Not read while drawing this view: the playhead views read it themselves, so
+    /// playback (10 updates a second) redraws them and not the transcript, filmstrip and player around them.
+    var now: Double {
+        get { playback.now }
+        nonmutating set { if newValue != playback.now { playback.now = newValue } }
+    }
     @State private var timeObserver: Any?
     /// All angles at once: one muted follower player per other angle, kept in step with `player`.
     @State private var multi = false
@@ -333,10 +365,10 @@ struct TakeDetail: View {
                     }
                 }
                 if !thumbs.isEmpty {
-                    Filmstrip(thumbs: thumbs, duration: take.durationSeconds ?? 1, now: now, scrub: scrub)
+                    Filmstrip(thumbs: thumbs, duration: take.durationSeconds ?? 1, playback: playback, scrub: scrub)
                 }
                 if let segs = segments?.segments, !segs.isEmpty {
-                    SegmentBar(segments: segs, duration: take.durationSeconds ?? segs.last?.end ?? 1, now: now, scrub: scrub)
+                    SegmentBar(segments: segs, duration: take.durationSeconds ?? segs.last?.end ?? 1, playback: playback, scrub: scrub)
                 }
                 HStack(spacing: 8) {
                     Text(String(format: "%03d", take.number)).font(Theme.mono(13, .medium))
@@ -378,6 +410,8 @@ struct TakeDetail: View {
                 }
             }
         }
+        // Cancelled when another take is opened or the file changes: no frames are decoded for a view that is gone.
+        .task(id: thumbSource) { await loadThumbs() }
         // Saved (it was being recorded when it was opened): now there is something to play.
         .onChange(of: take.status) { loadAll() }
         .onChange(of: take.pipeline) { old, new in
@@ -413,24 +447,7 @@ struct TakeDetail: View {
                 }
                 if let segs = segments?.segments.filter({ $0.kind != .silence }), !segs.isEmpty {
                     Theme.line.frame(height: 1)
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(segs.enumerated()), id: \.offset) { _, seg in
-                            let current = now >= seg.start && now < seg.end
-                            Button { seek(seg.start); player.play() } label: {
-                                HStack(spacing: 8) {
-                                    RoundedRectangle(cornerRadius: 2).fill(SegmentBar.color(seg.kind)).frame(width: 4, height: 14)
-                                    Text(String(format: "%d:%02d", Int(seg.start) / 60, Int(seg.start) % 60)).font(Theme.mono(10)).foregroundStyle(Theme.muted)
-                                    Text(seg.label).font(Theme.ui(11)).lineLimit(1)
-                                        .foregroundStyle(seg.kind == .good ? Theme.text : Theme.muted)
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 6).padding(.vertical, 3)
-                                .background(RoundedRectangle(cornerRadius: 4).fill(current ? Theme.hover : .clear))
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                    SegmentList(segments: segs, playback: playback) { t in seek(t); player.play() }
                 }
                 if let words = transcript?.words, !words.isEmpty {
                     Theme.line.frame(height: 1)
@@ -562,25 +579,33 @@ struct TakeDetail: View {
 
     // MARK: Thumbnails
 
+    /// The movie the filmstrip is cut from: nil until the take's files are known, and while they can't be opened.
+    var thumbVideo: TakeManifest.File? {
+        snapshotting || active ? nil : videos.first(where: { $0.source?.kind == .camera }) ?? videos.first
+    }
+    var thumbSource: URL? { thumbVideo.map { folder.appendingPathComponent($0.name) } }
+
     /// About two dozen frames across the take (nearest keyframes, small): cached per file.
-    func loadThumbs() {
-        guard !snapshotting, let v = videos.first(where: { $0.source?.kind == .camera }) ?? videos.first else { return }
-        let url = folder.appendingPathComponent(v.name)
+    func loadThumbs() async {
+        guard let v = thumbVideo, let url = thumbSource else { return }
         let duration = take.durationSeconds ?? 0
-        Task {
-            if let cached = ThumbCache.get(url) { thumbs = cached; return }
-            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-            gen.maximumSize = CGSize(width: 240, height: 240)
-            gen.appliesPreferredTrackTransform = true
-            gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
-            gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
-            let count = 24
-            let times = (0..<count).map { CMTime(seconds: (Double($0) + 0.5) * duration / Double(count) - (v.offset ?? 0), preferredTimescale: 600) }
+        if let cached = ThumbCache.get(url) { thumbs = cached; return }
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        gen.maximumSize = CGSize(width: 240, height: 240)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+        let count = 24
+        let times = (0..<count).map { CMTime(seconds: (Double($0) + 0.5) * duration / Double(count) - (v.offset ?? 0), preferredTimescale: 600) }
+        let out = await withTaskCancellationHandler {
             var out: [CGImage] = []
             for await r in gen.images(for: times) { if let img = try? r.image { out.append(img) } }
-            ThumbCache.set(url, out)
-            thumbs = out
-        }
+            return out
+        } onCancel: { gen.cancelAllCGImageGeneration() }
+        // A strip cut short by a cancel is not kept.
+        guard !Task.isCancelled else { return }
+        ThumbCache.set(url, out)
+        thumbs = out
     }
 
     /// Seconds from take t0 to the playing file's first frame (0 for files this app recorded).
@@ -641,7 +666,6 @@ struct TakeDetail: View {
         summary = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8)
         // Half-written movies are not opened: no player, no frame grabs. It loads when the take is saved.
         guard !active else { return }
-        defer { loadThumbs() }
         if let v = videos.first(where: { $0.source?.kind == .camera }) ?? videos.first {
             load(v.name)
             // Only snapshots show the poster, and grabbing it blocks the main thread.
@@ -731,13 +755,18 @@ final class RevealingPlayerView: AVPlayerView {
 
 /// The short title shown for a take: the summary's "## Title", else its first sentence, else the first words said.
 enum TakeTitle {
-    nonisolated(unsafe) private static var cache: [String: (key: String, title: String?)] = [:]
+    private final class Entry { let key: String; let title: String?; init(_ key: String, _ title: String?) { self.key = key; self.title = title } }
+    /// Bounded, and safe from any thread (titles are read off the main thread).
+    nonisolated(unsafe) private static let cache: NSCache<NSString, Entry> = { let c = NSCache<NSString, Entry>(); c.countLimit = 2000; return c }()
+
+    /// The title read last for this take, without touching the disk.
+    static func remembered(folder: URL) -> String? { cache.object(forKey: folder.path as NSString)?.title }
 
     static func title(folder: URL, pipeline: String?) -> String? {
         let summaryURL = folder.appendingPathComponent("summary.md")
         let stamp = ((try? summaryURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970).map { "\($0)" } ?? "none"
         let key = stamp + (pipeline ?? "")
-        if let c = cache[folder.path], c.key == key { return c.title }
+        if let c = cache.object(forKey: folder.path as NSString), c.key == key { return c.title }
         var title: String?
         if let s = try? String(contentsOf: summaryURL, encoding: .utf8) {
             title = SummaryText.title(s) ?? SummaryText.firstSentence(s).map { short($0, 60) }
@@ -745,7 +774,7 @@ enum TakeTitle {
         if title == nil, let t = try? Transcript.load(folder), !t.text.isEmpty {
             title = "“" + short(t.text, 48) + "”"
         }
-        cache[folder.path] = (key, title)
+        cache.setObject(Entry(key, title), forKey: folder.path as NSString)
         return title
     }
 
@@ -762,7 +791,7 @@ enum TakeTitle {
 struct SegmentBar: View {
     let segments: [TakeSegments.Segment]
     let duration: Double
-    let now: Double
+    let playback: Playback
     let scrub: (Double?) -> Void
     @State private var hover: Int?
 
@@ -787,7 +816,7 @@ struct SegmentBar: View {
                         .frame(width: max(2, x(s.end) - x(s.start) - 1), height: hover == i ? 12 : 8)
                         .offset(x: x(s.start), y: hover == i ? 3 : 5)
                 }
-                Rectangle().fill(Theme.text).frame(width: 2, height: 18).offset(x: min(max(0, x(now) - 1), w - 2))
+                PlayheadLine(playback: playback, duration: duration, width: w, height: 18)
                 if let i = hover, segments.indices.contains(i) {
                     let s = segments[i]
                     Text("\(String(format: "%d:%02d", Int(s.start) / 60, Int(s.start) % 60))  \(s.label)")
@@ -820,7 +849,7 @@ struct SegmentBar: View {
 struct Filmstrip: View {
     let thumbs: [CGImage]
     let duration: Double
-    let now: Double
+    let playback: Playback
     let scrub: (Double?) -> Void
     @State private var dragging = false
     var body: some View {
@@ -833,15 +862,8 @@ struct Filmstrip: View {
                     }
                 }
                 .opacity(0.85)
-                let x = min(max(0, CGFloat(now / max(duration, 0.001)) * g.size.width - 1), g.size.width - 2)
-                Rectangle().fill(Theme.text).frame(width: 2).offset(x: x)
-                if dragging {
-                    Text(String(format: "%d:%02d.%02d", Int(now) / 60, Int(now) % 60, Int((now * 100).truncatingRemainder(dividingBy: 100))))
-                        .font(Theme.mono(10, .medium)).padding(.horizontal, 4).padding(.vertical, 1)
-                        .background(RoundedRectangle(cornerRadius: 3).fill(Color.black.opacity(0.75)))
-                        .fixedSize()
-                        .offset(x: min(max(0, x - 24), g.size.width - 60), y: -12)
-                }
+                PlayheadLine(playback: playback, duration: duration, width: g.size.width)
+                if dragging { ScrubTime(playback: playback, duration: duration, width: g.size.width) }
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
@@ -856,9 +878,75 @@ struct Filmstrip: View {
     }
 }
 
-/// In-memory thumbnails per file for this run.
+/// A take's player and where it is. The player is made when first used.
+@MainActor @Observable
+final class Playback {
+    @ObservationIgnored lazy var player = AVPlayer()
+    /// Take time (seconds from t0).
+    var now: Double = 0
+}
+
+/// The playhead over the filmstrip and the segment bar. It reads the time itself, so it is all that redraws as the
+/// take plays.
+struct PlayheadLine: View {
+    let playback: Playback
+    let duration: Double
+    let width: CGFloat
+    var height: CGFloat? = nil
+    var body: some View {
+        Rectangle().fill(Theme.text).frame(width: 2, height: height)
+            .offset(x: min(max(0, CGFloat(playback.now / max(duration, 0.001)) * width - 1), width - 2))
+    }
+}
+
+/// The time under the pointer while dragging on the filmstrip.
+struct ScrubTime: View {
+    let playback: Playback
+    let duration: Double
+    let width: CGFloat
+    var body: some View {
+        let now = playback.now
+        let x = min(max(0, CGFloat(now / max(duration, 0.001)) * width - 1), width - 2)
+        Text(String(format: "%d:%02d.%02d", Int(now) / 60, Int(now) % 60, Int((now * 100).truncatingRemainder(dividingBy: 100))))
+            .font(Theme.mono(10, .medium)).padding(.horizontal, 4).padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 3).fill(Color.black.opacity(0.75)))
+            .fixedSize()
+            .offset(x: min(max(0, x - 24), width - 60), y: -12)
+    }
+}
+
+/// The take's segments as a list beside the transcript; the one playing is lit. Click to play from there.
+struct SegmentList: View {
+    let segments: [TakeSegments.Segment]
+    let playback: Playback
+    let play: (Double) -> Void
+    var body: some View {
+        let now = playback.now
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
+                let current = now >= seg.start && now < seg.end
+                Button { play(seg.start) } label: {
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 2).fill(SegmentBar.color(seg.kind)).frame(width: 4, height: 14)
+                        Text(String(format: "%d:%02d", Int(seg.start) / 60, Int(seg.start) % 60)).font(Theme.mono(10)).foregroundStyle(Theme.muted)
+                        Text(seg.label).font(Theme.ui(11)).lineLimit(1)
+                            .foregroundStyle(seg.kind == .good ? Theme.text : Theme.muted)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(current ? Theme.hover : .clear))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+/// In-memory thumbnails per file for this run: the strips of the takes looked at last (about 3 MB each).
 enum ThumbCache {
-    nonisolated(unsafe) private static var store: [URL: [CGImage]] = [:]
-    static func get(_ u: URL) -> [CGImage]? { store[u] }
-    static func set(_ u: URL, _ v: [CGImage]) { store[u] = v }
+    private final class Strip { let images: [CGImage]; init(_ images: [CGImage]) { self.images = images } }
+    nonisolated(unsafe) private static let store: NSCache<NSURL, Strip> = { let c = NSCache<NSURL, Strip>(); c.countLimit = 12; return c }()
+    static func get(_ u: URL) -> [CGImage]? { store.object(forKey: u as NSURL)?.images }
+    static func set(_ u: URL, _ v: [CGImage]) { store.setObject(Strip(v), forKey: u as NSURL) }
 }
