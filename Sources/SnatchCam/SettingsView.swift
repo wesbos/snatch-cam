@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var expanded: String?
     @State private var keyed: Set<String> = []
     @State private var projectsFolder = URL(fileURLWithPath: NSHomeDirectory())
+    @State private var reporting = Telemetry.enabled
 
     var body: some View {
         ScrollView {
@@ -65,6 +66,17 @@ struct SettingsView: View {
                 Theme.line.frame(height: 1)
                 section("Titles", icon: "textformat") {
                     picker(Providers.summary, selection: $settings.summary, effective: settings.effectiveSummary)
+                }
+                Theme.line.frame(height: 1)
+                section("Privacy", icon: "hand.raised") {
+                    Toggle(isOn: Binding(get: { reporting }, set: { reporting = $0; Telemetry.setEnabled($0) })) {
+                        Text("Send crash and error reports").font(Theme.ui(12))
+                    }
+                    .toggleStyle(.switch).controlSize(.small)
+                    Text((Telemetry.config ?? TelemetryConfig.resolve(env: [:], builtInDSN: Bundle.main.infoDictionary?["SentryDSN"] as? String, disabled: false))?.hosted == true
+                         ? "Reports go to this build's Sentry project. File paths, device names and API keys are removed first; recordings and transcripts are never sent."
+                         : "This build has no Sentry project: reports only go to Sentry Local on this Mac (localhost:8969), if it is running.")
+                        .font(Theme.ui(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 Theme.line.frame(height: 1)
                 section("Providers", icon: "key") {

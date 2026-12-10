@@ -943,3 +943,46 @@ struct LanguageSpy: TranscriptionProvider {
     _ = try await pipeline.process(take)
     #expect(seen.value == [mac, nil, "de", nil])
 }
+
+@Test func telemetryTextIsScrubbed() {
+    let names = [(name: "Jane’s AirPods Pro", placeholder: "[microphone]"), (name: "Insta360 Link", placeholder: "[camera]"),
+                 (name: "Insta360 Link Microphone", placeholder: "[microphone]"), (name: "Janes-MacBook-Pro", placeholder: "[computer]")]
+    func scrub(_ s: String) -> String { Redact.personal(s, names: names, home: "/Users/jane", user: "jane", fullName: "Jane Appleseed", secrets: [fakeKey]) }
+    #expect(scrub("capture: Jane’s AirPods Pro is in use by Zoom") == "capture: [microphone] is in use by Zoom")
+    #expect(scrub("Insta360 Link Microphone went silent; insta360 link dropped 12 frames") == "[microphone] went silent; [camera] dropped 12 frames")
+    #expect(scrub("can't write /Users/jane/Movies/Snatch Cam/P/001/MIC.wav") == "can't write ~/Movies/Snatch Cam/P/001/MIC.wav")
+    #expect(scrub("moved to /Users/sam/Desktop/x and /Volumes/Jane SSD/DCIM/1.mov") == "moved to /Users/[user]/Desktop/x and /Volumes/[volume]/DCIM/1.mov")
+    // A device that is not (or no longer) in the list, named after its owner.
+    #expect(scrub("mic \"Sam's iPhone Microphone\" disconnected") == "mic \"[device]\" disconnected")
+    #expect(scrub("recorded by Jane Appleseed (jane) on Janes-MacBook-Pro") == "recorded by [user] ([user]) on [computer]")
+    #expect(scrub("janet's lowest setting") == "janet's lowest setting")  // whole words only
+    #expect(!scrub("HTTP 401 for key \(fakeKey) at https://x.example/v1?key=abc").contains(fakeKey))
+    #expect(!scrub("https://x.example/v1?key=abc123456").contains("abc123456"))
+    #expect(scrub("writer: Deepgram HTTP 500: upstream error") == "writer: Deepgram HTTP 500: upstream error")
+}
+
+@Test func telemetryOptOutAndDSNResolution() {
+    let built = "https://abc@o1.ingest.sentry.io/42"
+    // An empty or blank SENTRY_DSN is "not set": the built-in DSN, or the local receiver, still applies.
+    for blank in ["", "  ", "\n"] {
+        #expect(TelemetryConfig.resolve(env: ["SENTRY_DSN": blank], builtInDSN: built, disabled: false)?.dsn == built)
+        let local = TelemetryConfig.resolve(env: ["SENTRY_DSN": blank], builtInDSN: blank, disabled: false)
+        #expect(local?.dsn == TelemetryConfig.localDSN && local?.hosted == false && local?.spotlight == true)
+    }
+    let env = TelemetryConfig.resolve(env: ["SENTRY_DSN": " https://x@o2.ingest.sentry.io/7 "], builtInDSN: built, disabled: false)
+    #expect(env?.dsn == "https://x@o2.ingest.sentry.io/7" && env?.hosted == true && env?.spotlight == false)
+    // The opt-out wins over everything.
+    #expect(TelemetryConfig.resolve(env: ["SENTRY_DSN": built], builtInDSN: built, disabled: true) == nil)
+    // The unscrubbed local copy can only go to this Mac.
+    let away = TelemetryConfig.resolve(env: ["SENTRY_SPOTLIGHT": "https://collector.example.com/stream"], builtInDSN: nil, disabled: false)
+    #expect(away?.spotlightURL == TelemetryConfig.localSpotlight)
+    let here = TelemetryConfig.resolve(env: ["SENTRY_SPOTLIGHT": "http://127.0.0.1:9000/stream"], builtInDSN: built, disabled: false)
+    #expect(here?.spotlightURL == "http://127.0.0.1:9000/stream" && here?.spotlight == true)
+    // Errors that are the app working as intended are not reported.
+    #expect(TelemetryConfig.isExpected(SnatchError.capture("project \"P\" already exists")))
+    #expect(TelemetryConfig.isExpected(SnatchError.permission("no Deepgram API key")))
+    #expect(TelemetryConfig.isExpected(CancellationError()))
+    #expect(!TelemetryConfig.isExpected(SnatchError.writer("Deepgram HTTP 500")))
+    #expect(!TelemetryConfig.isExpected(SnatchError.capture("the encoder stopped")))
+    #expect(!TelemetryConfig.isExpected(URLError(.badServerResponse)))
+}

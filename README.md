@@ -236,4 +236,6 @@ The app reports crashes, app hangs, and every error shown in the bottom message 
 open "dist/Snatch Cam.app" --args --sentry-test   # send a test error
 ```
 
-`SENTRY_DSN` in the environment overrides the built-in DSN; `SENTRY_DEBUG=1` shows SDK logs. The message bar's copy button copies the error with the app and macOS versions.
+Before anything is sent, home-folder paths, volume and device names, the user and computer name and anything key-shaped are removed from the text; errors that are the app working as intended (a project name already taken, a missing key or permission) are not reported; network breadcrumbs are off. **Settings › Privacy › Send crash and error reports** switches all reporting off.
+
+`SENTRY_DSN` in the environment overrides the built-in DSN (an empty value counts as not set); `SENTRY_SPOTLIGHT` is honoured only for a localhost URL; `SENTRY_DEBUG=1` shows SDK logs. The message bar's copy button copies the error with the app and macOS versions.
