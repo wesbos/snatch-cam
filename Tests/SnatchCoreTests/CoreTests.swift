@@ -1830,3 +1830,76 @@ struct LanguageSpy: TranscriptionProvider {
     #expect(!TelemetryConfig.isExpected(SnatchError.capture("the encoder stopped")))
     #expect(!TelemetryConfig.isExpected(URLError(.badServerResponse)))
 }
+
+// MARK: - Coverage for small pure pieces (#83)
+
+@Test func titleRepliesBecomeOneCleanTitleLine() {
+    #expect(SummaryPrompt.markdown(fromReply: "Setting Up The Camera Rig") == "## Title\nSetting Up The Camera Rig\n")
+    // Models wrap titles in quotes, Markdown and trailing periods, or put a heading first.
+    #expect(SummaryPrompt.markdown(fromReply: "\"Fixing the audio sync.\"") == "## Title\nFixing the audio sync\n")
+    #expect(SummaryPrompt.markdown(fromReply: "# Title\n\n**Intro to the course**\nMore text") == "## Title\nIntro to the course\n")
+    #expect(SummaryPrompt.markdown(fromReply: "  \n  Title: Wrap up  ") == "## Title\nTitle: Wrap up\n")
+}
+
+@Test func displaysAreEncodedAtTheirSizeOrScaledToTheLongEdge() {
+    var o = SceneOutput(source: fakeCatalog()[0], name: "SCREEN")
+    o.maxLongEdge = nil
+    #expect(Scene.encodedSize(o, native: (5120, 2880)) == (5120, 2880))           // native
+    o.maxLongEdge = 3840
+    #expect(Scene.encodedSize(o, native: (5120, 2880)) == (3840, 2160))           // scaled, aspect kept
+    #expect(Scene.encodedSize(o, native: (1920, 1080)) == (1920, 1080))           // never scaled up
+    #expect(Scene.encodedSize(o, native: (1440, 2560)) == (1440, 2560))           // portrait under the edge
+    o.size = [1280, 720]
+    #expect(Scene.encodedSize(o, native: (5120, 2880)) == (1280, 720))            // an explicit size wins
+}
+
+@Test func projectQueriesMatchOnlyWhenThereIsOneCandidate() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let course = try lib.createProject(name: "Course Intro"), outro = try lib.createProject(name: "Course Outro")
+    let podcast = try lib.createProject(name: "Podcast")
+    #expect(try lib.findProject("course intro")?.id == course.id)   // exact, any case
+    #expect(try lib.findProject("Course") == nil)                    // a prefix of two: ambiguous, not the first
+    #expect(try lib.findProject("outro")?.id == outro.id)            // a unique substring
+    #expect(try lib.findProject("pod")?.id == podcast.id)
+    #expect(try lib.findProject("o") == nil)                         // in all three
+    #expect(try lib.findProject("nothing") == nil)
+}
+
+@Test func movieTimecodeSampleCarriesTheFrameNumber() throws {
+    let origin = TakeOrigin(host: CMTime(seconds: 100, preferredTimescale: 1_000_000_000), wall: Date())
+    let frame = CMTime(value: 1001, timescale: 30000)
+    let (input, sample) = try VideoFileWriter.makeTimecode(origin: origin, fps: 30, frameDuration: frame, frameNumber: 1_234_567)
+    #expect(input.mediaType == .timecode)
+    #expect(sample.presentationTimeStamp == origin.host && sample.duration == frame)
+    var raw = Int32(0)
+    let block = try #require(sample.dataBuffer)
+    #expect(CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: 4, destination: &raw) == noErr)
+    #expect(Int32(bigEndian: raw) == 1_234_567)   // stored big-endian, as QuickTime wants
+    let desc = try #require(sample.formatDescription)
+    #expect(CMTimeCodeFormatDescriptionGetFrameQuanta(desc) == 30)
+    #expect(CMTimeCodeFormatDescriptionGetFrameDuration(desc) == frame)
+}
+
+@Test func syncFallsBackToTheClockWhenTheSoundDoesNotMatch() async throws {
+    var rng = SeededRNG(seed: 11)
+    let rate = 8_000
+    func write(_ x: [Float], _ url: URL) throws {
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
+        let f = try AVAudioFile(forWriting: url, settings: fmt.settings)
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(x.count))!
+        b.frameLength = b.frameCapacity
+        x.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: x.count) }
+        try f.write(from: b)
+    }
+    let dir = tempDir()
+    let mic = dir.appendingPathComponent("MIC.wav"), clip = dir.appendingPathComponent("clip.wav")
+    // Two unrelated recordings: steady hiss on one, a tone on the other. Nothing to line up.
+    try write((0..<(30 * rate)).map { _ in Float.random(in: -0.05...0.05, using: &rng) }, mic)
+    try write((0..<(20 * rate)).map { Float(sin(Double($0) * 0.2)) * 0.3 }, clip)
+    let r = await ExternalSync.align(clip: clip, takeAudio: mic, clockOffset: 3.25)
+    #expect(r.method == "clock" && r.offset == 3.25)
+    // A clip with no sound at all is the same.
+    let silent = dir.appendingPathComponent("silent.mov")
+    try Data().write(to: silent)
+    #expect(await ExternalSync.align(clip: silent, takeAudio: mic, clockOffset: -2).method == "clock")
+}
