@@ -43,6 +43,9 @@ extension TakeManifest {
 /// The movies are fragmented, so they already play up to the last fragment (≤ 2 s lost). Recovery rewrites each one
 /// as a normal finished movie (a passthrough copy: no re-encoding, timecode kept) and fixes the WAV headers, which
 /// are only patched once a second while recording.
+///
+/// A take only becomes "recovered" when every file that has media was finished. If one can't be (disk full, the
+/// copy failed), the take stays "recording" with the reason in its problems, and the next launch tries again.
 public enum Recovery {
     public struct Result: Codable, Sendable {
         public var folder: String
@@ -51,14 +54,15 @@ public enum Recovery {
         public var notes: [String] = []
     }
 
-    /// Take folders under `root` (searched a few levels deep) whose manifest says "recording".
-    public static func findInterrupted(under root: URL, depth: Int = 4) -> [URL] {
+    /// Take folders under `root` (searched a few levels deep) whose manifest says "recording" and whose recorder is
+    /// gone. `includingLive` also returns the ones that look like they are still being recorded (for --force).
+    public static func findInterrupted(under root: URL, depth: Int = 4, includingLive: Bool = false) -> [URL] {
         let fm = FileManager.default
         var found: [URL] = []
         func walk(_ dir: URL, _ level: Int) {
             let manifest = dir.appendingPathComponent("take.json")
             if fm.fileExists(atPath: manifest.path) {
-                if let m = try? TakeManifest.load(dir), m.status == "recording", !isAlive(m.pid) { found.append(dir) }
+                if let m = try? TakeManifest.load(dir), m.status == "recording", includingLive || !isAlive(m.pid, since: m.startedAt) { found.append(dir) }
                 return
             }
             guard level < depth, let kids = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles) else { return }
@@ -68,73 +72,156 @@ public enum Recovery {
         return found.sorted { $0.path < $1.path }
     }
 
-    /// True if `pid` is a live recorder process (this one included). A crashed recorder's pid may be reused by an
-    /// unrelated program later, so the process must also be ours: same executable name as this one.
-    static func isAlive(_ pid: Int32?) -> Bool {
+    /// True if `pid` is the live recorder (this process included) of a take that started at `since`. A crashed
+    /// recorder's pid gets reused, and after a power cut pids start low again, so existing is not enough: the
+    /// process must be this user's, have been running when the take started, and be one of our programs.
+    static func isAlive(_ pid: Int32?, since: Date? = nil) -> Bool {
         guard let pid, pid > 0 else { return false }
+        // Signal 0 only asks. EPERM: the pid belongs to another user's process now (a system daemon), not a recorder.
+        guard kill(pid, 0) == 0 else { return false }
+        // Started after the take did: the pid was reused, even if it is this very process. (A few seconds of slack:
+        // the take's start is frame zero by the wall clock.)
+        if let since, let born = processStart(pid), born > since.addingTimeInterval(5) { return false }
         if pid == getpid() { return true }
-        guard kill(pid, 0) == 0 || errno == EPERM else { return false }
         var buf = [CChar](repeating: 0, count: 1024)
         guard proc_name(pid, &buf, UInt32(buf.count)) > 0 else { return true }  // can't tell: be safe, leave it alone
         let name = String(cString: buf)
         return name == ProcessInfo.processInfo.processName || name == "snatch" || name == "SnatchCam"
     }
 
-    public static func recover(_ folder: URL) async throws -> Result {
+    static func processStart(_ pid: Int32) -> Date? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Date(timeIntervalSince1970: Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1e6)
+    }
+
+    /// `force`: recover even though the take's process looks alive (only when you know nothing is recording it).
+    public static func recover(_ folder: URL, force: Bool = false) async throws -> Result {
+        try await recover(folder, force: force, finalize: finalizeMovie)
+    }
+
+    /// A file with no media in it: there is nothing to recover, now or later.
+    struct NothingRecorded: Error {}
+    static let failedPrefix = "Recovery failed: "
+
+    static func recover(_ folder: URL, force: Bool, finalize: (URL) async throws -> Double) async throws -> Result {
+        let fm = FileManager.default
+        // One process per take (the app, `snatch mcp` and `snatch recover` can all start at once after a crash).
+        let claim = try Claim(folder)
+        defer { claim.release() }
+        // Read after claiming: another process may have just finished this take.
         var manifest = try TakeManifest.load(folder)
         guard manifest.status == "recording" else { throw SnatchError.capture("\(folder.lastPathComponent) is not interrupted (status \(manifest.status))") }
-        guard !isAlive(manifest.pid) else { throw SnatchError.capture("\(folder.lastPathComponent) is still being recorded by process \(manifest.pid!)") }
+        guard force || !isAlive(manifest.pid, since: manifest.startedAt) else {
+            throw SnatchError.capture("\(folder.lastPathComponent) is still being recorded by process \(manifest.pid!) (`snatch recover --force` if it is not)")
+        }
+        // The take is ours now, so temporary copies in it are from a recovery that died.
+        for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(".recovering-") {
+            try? fm.removeItem(at: folder.appendingPathComponent(name))
+        }
         var result = Result(folder: folder.path, durationSeconds: 0)
+        // Files an earlier attempt finished before it failed on another one: not copied again.
+        let progressFile = folder.appendingPathComponent(".recovery.json")
+        var done = (try? JSONDecoder().decode([String: Double].self, from: Data(contentsOf: progressFile))) ?? [:]
+        var failed: [String] = []
 
         for f in manifest.files {
             let url = folder.appendingPathComponent(f.name)
-            guard FileManager.default.fileExists(atPath: url.path) else {
+            guard fm.fileExists(atPath: url.path) else {
                 result.notes.append("\(f.name): missing (the take stopped before it was written)")
                 continue
             }
+            if let seconds = done[f.name] { result.files[f.name] = seconds; continue }
             do {
                 let seconds: Double
                 switch url.pathExtension.lowercased() {
-                case "mov", "mp4": seconds = try await finalizeMovie(url)
-                case "wav": seconds = try fixWav(url)
+                case "mov", "mp4": seconds = try await finalize(url)
+                case "wav":
+                    // At most a header: the take stopped before any sound reached the file.
+                    if (ExternalMedia.fileSize(url) ?? 0) <= 44 { throw NothingRecorded() }
+                    seconds = try fixWav(url)
                 default: continue
                 }
                 result.files[f.name] = seconds
+                done[f.name] = seconds
+                try? JSONEncoder().encode(done).write(to: progressFile, options: .atomic)
+            } catch is NothingRecorded {
+                result.notes.append("\(f.name): nothing was recorded in it (the take stopped too soon)")
             } catch {
-                result.notes.append("\(f.name): could not recover (\(error))")
+                failed.append("\(f.name): \(error)")
             }
+        }
+
+        var report = manifest.report ?? TakeReport()
+        report.problems.removeAll { $0.hasPrefix(failedPrefix) }
+        guard failed.isEmpty else {
+            // Not "recovered": that would be final, with the movies still unfinished. The reason goes on the take,
+            // where the list shows it; the next launch or `snatch recover` tries again.
+            report.problems.append(failedPrefix + failed.joined(separator: "; ") + ". It will be tried again at the next launch.")
+            manifest.report = report
+            try? manifest.save(to: folder)
+            throw SnatchError.writer("\(folder.lastPathComponent) is not recovered yet: \(failed.joined(separator: "; "))")
         }
 
         // The take ends where the shortest surviving file ends, so every file covers the whole take.
         result.durationSeconds = result.files.values.min() ?? 0
-        var report = manifest.report ?? TakeReport()
         report.problems.append(String(format: "Recovered after an interruption: %.1f s kept; up to the last 2 s before the interruption may be missing.", result.durationSeconds))
         report.problems += result.notes
         manifest.report = report
         manifest.status = "recovered"
         manifest.durationSeconds = result.durationSeconds
         try manifest.save(to: folder)
+        try? fm.removeItem(at: progressFile)
+        claim.finish()
         return result
+    }
+
+    /// An exclusive lock on a file in the take folder: held while recovering, and dropped by the system if this
+    /// process dies, so a claim never outlives its owner.
+    struct Claim {
+        let file: URL
+        let fd: Int32
+
+        init(_ folder: URL) throws {
+            file = folder.appendingPathComponent(".recovery.lock")
+            fd = open(file.path, O_CREAT | O_RDWR, 0o644)
+            guard fd >= 0 else { throw SnatchError.writer("can't claim \(folder.lastPathComponent) for recovery: \(String(cString: strerror(errno)))") }
+            // Only "someone else holds it" refuses. A volume that can't lock at all is recovered without one.
+            if flock(fd, LOCK_EX | LOCK_NB) != 0, errno == EWOULDBLOCK {
+                close(fd)
+                throw SnatchError.capture("\(folder.lastPathComponent) is being recovered by another process")
+            }
+        }
+
+        /// Recovered: the lock file has no further use.
+        func finish() { try? FileManager.default.removeItem(at: file) }
+        func release() { flock(fd, LOCK_UN); close(fd) }
     }
 
     /// Rewrites a fragmented movie as a finished one (passthrough). Returns its duration.
     static func finalizeMovie(_ url: URL) async throws -> Double {
+        let fm = FileManager.default
         let asset = AVURLAsset(url: url)
-        let duration = try await asset.load(.duration).seconds
-        guard duration > 0 else { throw SnatchError.writer("no playable media") }
+        guard let duration = try? await asset.load(.duration).seconds, duration > 0 else { throw NothingRecorded() }
         guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
             throw SnatchError.writer("cannot create passthrough export")
         }
-        let tmp = url.deletingLastPathComponent().appendingPathComponent(".recovering-\(url.lastPathComponent)")
-        try? FileManager.default.removeItem(at: tmp)
+        // The copy needs as much room again. Takes are often interrupted because the disk filled: say so up front.
+        let dir = url.deletingLastPathComponent()
+        if let size = ExternalMedia.fileSize(url), let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity, Int64(free) < size + (64 << 20) {
+            throw SnatchError.writer("not enough free space to finish it (needs \(Scene.formatBytes(Double(size))), \(Scene.formatBytes(Double(free))) free)")
+        }
+        // A name of its own: nothing else can be writing to (or deleting) this copy.
+        let tmp = dir.appendingPathComponent(".recovering-\(getpid())-\(UUID().uuidString.prefix(8))-\(url.lastPathComponent)")
+        defer { try? fm.removeItem(at: tmp) }   // gone already when it replaced the original
         try await export.export(to: tmp, as: .mov)
         let out = try await AVURLAsset(url: tmp).load(.duration).seconds
         // Only replace the original if the copy really holds the media.
         guard out >= duration - 0.1 else {
-            try? FileManager.default.removeItem(at: tmp)
             throw SnatchError.writer(String(format: "finalized copy too short (%.2f of %.2f s); original kept", out, duration))
         }
-        _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+        _ = try fm.replaceItemAt(url, withItemAt: tmp)
         return out
     }
 

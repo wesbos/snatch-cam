@@ -25,8 +25,9 @@ public final class MCPServer: @unchecked Sendable {
     // MARK: Transport
 
     public func run() async {
-        // Finish anything a crash left behind before taking requests.
-        _ = await controller.recoverAll()
+        // Finish anything a crash left behind, without making the client wait for its `initialize` reply while
+        // gigabytes are copied.
+        let recovery = Task { [controller] in _ = await controller.recoverAll() }
         do {
             for try await line in FileHandle.standardInput.bytes.lines {
                 guard let data = line.data(using: .utf8), !data.isEmpty,
@@ -38,6 +39,7 @@ public final class MCPServer: @unchecked Sendable {
         }
         // stdin closed: never leave a take running without anyone to stop it.
         if controller.isRecording, let s = try? await controller.stop() { controller.processInBackground(folder: s.folder) }
+        await recovery.value
         await controller.waitForBackgroundWork()
     }
 
@@ -380,7 +382,7 @@ public final class MCPServer: @unchecked Sendable {
             MCPImage(data: try await controller.previewFrame(a["source"] as? String ?? "screen", maxSide: (a["max_side"] as? Int) ?? 1280))
         },
 
-        Tool(name: "recover_takes", description: "Finishes takes interrupted by a crash or power loss (runs automatically at startup).",
+        Tool(name: "recover_takes", description: "Finishes takes interrupted by a crash or power loss (runs automatically at startup). Returns the takes that were recovered; one that could not be finished stays interrupted, with the reason in its problems (get_take), and is retried next time.",
              properties: [:]) { [unowned self] _ in await controller.recoverAll() },
     ]
 }

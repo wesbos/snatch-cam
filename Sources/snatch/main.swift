@@ -25,7 +25,8 @@ snatch — multi-source recorder
   snatch takes [--project NAME] [--json]
   snatch take show N | rate N good|bad|clear [--note TEXT] | trash N [--yes]
   snatch rescan [--project NAME]               rebuild the index from take.json files
-  snatch recover [DIR]                         finish interrupted takes (all projects, or under DIR)
+  snatch recover [DIR] [--force]               finish interrupted takes (all projects, or under DIR)
+                                              (--force: even a take that looks like it is still being recorded)
   snatch transcribe N|--missing|--all [--provider ID]
                                               (re)run transcript + summary: take N, takes without a transcript,
                                               or every take in the project
@@ -388,16 +389,17 @@ case "rescan":
 
 case "recover":
     var takes: [URL] = []
+    let force = flag("--force")
     let lib = args.first == nil ? openLibrary() : nil
     if let dir = args.first {
-        takes = Recovery.findInterrupted(under: URL(fileURLWithPath: dir))
+        takes = Recovery.findInterrupted(under: URL(fileURLWithPath: dir), includingLive: force)
     } else {
-        for p in (try? lib!.projects()) ?? [] { takes += Recovery.findInterrupted(under: p.takesFolder, depth: 1) }
+        for p in (try? lib!.projects()) ?? [] { takes += Recovery.findInterrupted(under: p.takesFolder, depth: 1, includingLive: force) }
     }
     if takes.isEmpty { print("no interrupted takes") }
     for t in takes {
         do {
-            let r = try await Recovery.recover(t)
+            let r = try await Recovery.recover(t, force: force)
             print(String(format: "✓ %@  %.1f s", t.lastPathComponent, r.durationSeconds))
             for (f, d) in r.files.sorted(by: { $0.key < $1.key }) { print(String(format: "    %@  %.3f s", f, d)) }
             for n in r.notes { print("    ! \(n)") }

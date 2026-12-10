@@ -693,3 +693,66 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     #expect(r.method == "audio")
     #expect(abs(r.offset - 4.0) < 0.005, "offset \(r.offset)")
 }
+
+// MARK: - Recovery outcomes
+
+@Test func recoveryOnlyMarksATakeRecoveredWhenItWas() async throws {
+    let fm = FileManager.default
+    let dir = tempDir()
+    // A WAV whose header was never patched (1000 frames on disk), and a movie.
+    var h = Data()
+    func u16(_ v: UInt16) { var x = v.littleEndian; h.append(Data(bytes: &x, count: 2)) }
+    func u32(_ v: UInt32) { var x = v.littleEndian; h.append(Data(bytes: &x, count: 4)) }
+    h.append(Data("RIFF".utf8)); u32(0); h.append(Data("WAVE".utf8))
+    h.append(Data("fmt ".utf8)); u32(16); u16(1); u16(2); u32(48_000); u32(48_000 * 6); u16(6); u16(24)
+    h.append(Data("data".utf8)); u32(0)
+    h.append(Data(count: 1000 * 6))
+    try h.write(to: dir.appendingPathComponent("MIC.wav"))
+    try Data("fragments".utf8).write(to: dir.appendingPathComponent("SCREEN.mov"))
+    try Data().write(to: dir.appendingPathComponent("SYSTEM.wav"))   // opened, never written to
+    var m = TakeManifest(status: "recording", startedAt: Date(), startTimecode: "", originHostSeconds: 0,
+                         files: [.init(name: "SCREEN.mov", kind: "video"), .init(name: "MIC.wav", kind: "audio"), .init(name: "SYSTEM.wav", kind: "audio")])
+    m.pid = 999_999
+    try m.save(to: dir)
+
+    // The disk is full: the movie can't be finished. The take must stay retryable, however often that happens.
+    struct DiskFull: Error {}
+    for _ in 0..<2 {
+        await #expect(throws: (any Error).self) { try await Recovery.recover(dir, force: false) { _ in throw DiskFull() } }
+    }
+    m = try TakeManifest.load(dir)
+    #expect(m.status == "recording")
+    #expect(m.report?.problems.filter { $0.hasPrefix(Recovery.failedPrefix) }.count == 1)   // the reason, once
+    #expect(Recovery.findInterrupted(under: dir) == [dir])
+
+    // Another process is recovering it right now: hands off.
+    let fd = open(dir.appendingPathComponent(".recovery.lock").path, O_CREAT | O_RDWR, 0o644)
+    #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+    await #expect(throws: (any Error).self) { try await Recovery.recover(dir, force: false) { _ in 12 } }
+    #expect(try TakeManifest.load(dir).status == "recording")
+    flock(fd, LOCK_UN); close(fd)
+
+    // Space was made. The WAV was already fixed by the first attempt and keeps its length; the empty one is a note.
+    let r = try await Recovery.recover(dir, force: false) { _ in 12 }
+    #expect(r.files["SCREEN.mov"] == 12 && abs((r.files["MIC.wav"] ?? 0) - 1000.0 / 48_000) < 1e-9 && r.files["SYSTEM.wav"] == nil)
+    m = try TakeManifest.load(dir)
+    #expect(m.status == "recovered" && m.durationSeconds == r.durationSeconds)
+    #expect(m.report?.problems.contains { $0.hasPrefix(Recovery.failedPrefix) } == false)
+    #expect(m.report?.problems.contains { $0.hasPrefix("SYSTEM.wav") } == true)
+    #expect(try fm.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix(".") }.isEmpty)   // no lock, progress or temp files
+    await #expect(throws: (any Error).self) { try await Recovery.recover(dir) }   // not interrupted any more
+}
+
+@Test func reusedPidsDoNotBlockRecovery() throws {
+    #expect(Recovery.isAlive(getpid(), since: Date()))
+    // A take from last year can't be being recorded by a process that started today, whatever its pid.
+    #expect(!Recovery.isAlive(getpid(), since: Date(timeIntervalSinceNow: -365 * 86_400)))
+    // launchd is alive, but it is not this user's recorder.
+    #expect(!Recovery.isAlive(1))
+    // --force lists takes whose recorder looks alive too.
+    let dir = tempDir()
+    var m = TakeManifest(status: "recording", startedAt: Date(), startTimecode: "", originHostSeconds: 0, files: [])
+    m.pid = getpid()
+    try m.save(to: dir)
+    #expect(Recovery.findInterrupted(under: dir).isEmpty && Recovery.findInterrupted(under: dir, includingLive: true) == [dir])
+}
