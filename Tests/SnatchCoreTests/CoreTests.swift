@@ -1087,7 +1087,7 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
 
 // MARK: - The take being recorded
 
-@Test func takeBeingRecordedKeepsItsRatingAndCannotBeTrashed() throws {
+@Test func takeBeingRecordedKeepsItsRatingAndCannotBeTrashed() async throws {
     let lib = try Library(home: tempDir(), root: tempDir())
     let p = try lib.createProject(name: "P")
     let (_, folder) = try lib.newTakeFolder(in: p)
@@ -1105,6 +1105,12 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     #expect(throws: (any Error).self) { try lib.trash(take: t) }
     #expect(FileManager.default.fileExists(atPath: folder.path))
     #expect(try lib.take(id: t.id) != nil)
+    // Nor is it sent for transcription while its files are still growing (queued from the app, or transcribe_take).
+    let pipeline = PostTakePipeline(library: lib)
+    pipeline.providers = (FakeTranscriber(), nil)
+    #expect(pipeline.enqueue(folder: t.folder) == false)
+    await #expect(throws: (any Error).self) { try await pipeline.process(t) }
+    #expect(try lib.take(id: t.id)?.pipeline == nil)
 
     // A marker rewrites take.json from the session's copy; a re-index in between keeps the rating.
     session.markers = [.init(seconds: 3, label: nil)]

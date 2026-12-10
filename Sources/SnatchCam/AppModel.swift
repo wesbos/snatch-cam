@@ -872,7 +872,12 @@ final class AppModel {
 
     /// The take in the list that is being recorded now: its files are open, so it can't be played, transcribed or
     /// trashed yet. (It can be rated: the rating is kept until the take is saved.)
-    func isRecording(_ t: TakeRecord) -> Bool { recording && t.status == "recording" }
+    /// Being recorded right now, by this app or by `snatch record` (whose take shows up in the list as it records).
+    /// Only takes indexed as "recording" read their take.json, so this stays cheap in view bodies.
+    func isRecording(_ t: TakeRecord) -> Bool {
+        guard t.status == "recording" else { return false }
+        return recording || library.isBeingRecorded(URL(fileURLWithPath: t.folder))
+    }
 
     func trash(_ t: TakeRecord) {
         guard !isRecording(t) else { message = String(format: "Take %03d is being recorded — stop first", t.number); lastProblems = []; return }

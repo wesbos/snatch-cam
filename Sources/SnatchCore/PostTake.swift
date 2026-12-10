@@ -86,6 +86,10 @@ public final class PostTakePipeline: @unchecked Sendable {
     /// process (the app and a `snatch` CLI share the library). Never touches the take's status.
     private func claim(_ take: TakeRecord) throws {
         let label = String(format: "take %03d", take.number)
+        // Its files are still open and growing (this app, or `snatch record` in a terminal): there is no audio to send yet.
+        if library.isBeingRecorded(URL(fileURLWithPath: take.folder)) {
+            throw SnatchError.capture("\(label) is still being recorded; transcribe it once it has stopped")
+        }
         if let pid = library.pipelineOwner(take: take.id), pid != getpid(), Library.isAlive(pid),
            PipelineStatus.running.contains((try? library.take(id: take.id))?.pipeline ?? "") {
             throw SnatchError.capture("\(label) is being transcribed by another Snatch Cam process (pid \(pid))")
