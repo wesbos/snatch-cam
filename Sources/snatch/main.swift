@@ -210,7 +210,7 @@ case "take":
             print("  timecode \(m.startTimecode)")
             for pr in m.report?.problems ?? [] { print("  ⚠ \(pr)") }
         }
-        print("  post-take: \(t.pipeline ?? "not run")")
+        print("  post-take: \(t.pipeline ?? "not run")" + (t.titleError.map { " (title failed: \($0))" } ?? ""))
         if let s = try? String(contentsOf: URL(fileURLWithPath: t.folder).appendingPathComponent("summary.md"), encoding: .utf8) { print(s) }
     case "rate":
         guard args.count >= 3 else { fail("snatch take rate N good|bad|clear") }

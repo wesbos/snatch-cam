@@ -25,6 +25,8 @@ public struct TakeRecord: Codable, Sendable {
     /// Post-take processing (PipelineStatus): nil (not started), "queued", "transcribing", "summarizing", "done",
     /// "no speech", "interrupted", or "failed: …".
     public var pipeline: String?
+    /// Why the last transcription run left the take without a title (the transcript itself is fine); nil if it didn't.
+    public var titleError: String?
     public var files: [String]
 }
 
@@ -121,6 +123,7 @@ public final class Library: @unchecked Sendable {
               PRIMARY KEY (volume, clip));
             """)
         }),
+        (4, { db in try db.exec("ALTER TABLE takes ADD COLUMN title_error TEXT") }),
     ]
 
     /// Brings the schema up to date. A step that fails (or a process that dies part-way) leaves the database exactly
@@ -309,6 +312,16 @@ public final class Library: @unchecked Sendable {
         return try take(folder: folder.path)!
     }
 
+    /// Indexes a take folder that is on disk but not in the index, in the project whose takes folder holds it.
+    @discardableResult
+    public func indexTake(at folder: String) throws -> TakeRecord {
+        let url = URL(fileURLWithPath: folder)
+        guard let p = try projects().first(where: { $0.takesFolder.path == url.deletingLastPathComponent().path }) else {
+            throw SnatchError.notFound("no project has \(folder) in its takes folder")
+        }
+        return try indexTake(folder: url, project: p)
+    }
+
     public func takes(project id: Int) throws -> [TakeRecord] {
         try db.query("SELECT * FROM takes WHERE project_id = ? ORDER BY number", [id]).map(takeFrom)
     }
@@ -450,6 +463,10 @@ public final class Library: @unchecked Sendable {
         try db.run("UPDATE takes SET pipeline = ? WHERE id = ?", [status, id])
     }
 
+    public func setTitleError(_ error: String?, take id: Int) throws {
+        try db.run("UPDATE takes SET title_error = ? WHERE id = ?", [error, id])
+    }
+
     public func saveTranscript(_ t: Transcript, summary: String?, take id: Int) throws {
         try db.transaction {
             try db.run("""
@@ -525,7 +542,7 @@ public final class Library: @unchecked Sendable {
         TakeRecord(id: r["id"]!.int!, projectID: r["project_id"]!.int!, number: r["number"]!.int!, folder: r["folder"]!.text!,
                    startedAt: r["started"]?.double.map { Date(timeIntervalSince1970: $0) }, durationSeconds: r["duration"]?.double,
                    status: r["status"]!.text!, rating: r["rating"]?.text.flatMap(TakeRating.init), note: r["note"]?.text,
-                   problems: r["problems"]?.int ?? 0, pipeline: r["pipeline"]?.text,
+                   problems: r["problems"]?.int ?? 0, pipeline: r["pipeline"]?.text, titleError: r["title_error"]?.text,
                    files: (try? JSONDecoder().decode([String].self, from: Data((r["files"]?.text ?? "[]").utf8))) ?? [])
     }
 

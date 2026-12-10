@@ -422,7 +422,7 @@ struct TakeDetail: View {
     /// What happened with this take's transcript and summary, and a way to (re)run it.
     @ViewBuilder var transcriptStatus: some View {
         let p = take.pipeline
-        let failed = p == PipelineStatus.interrupted || (p?.hasPrefix(PipelineStatus.failedPrefix) ?? false)
+        let failed = p == PipelineStatus.interrupted || (p?.hasPrefix(PipelineStatus.failedPrefix) ?? false) || (p == PipelineStatus.done && take.titleError != nil)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if running { ProgressView().controlSize(.mini) }
@@ -443,6 +443,7 @@ struct TakeDetail: View {
         switch take.pipeline {
         case PipelineStatus.done?:
             let by = transcript.map { "Transcribed by \(Providers.info($0.provider)?.name ?? $0.provider)" } ?? "Transcribed"
+            if let e = take.titleError { return by + ". The title failed: \(e)" }
             return summary == nil ? by + ". No title: no title provider was available, or the take was too short." : by + "."
         case PipelineStatus.noSpeech?:
             return "No speech detected" + (transcript.map { " (\(Providers.info($0.provider)?.name ?? $0.provider))" } ?? "") + "."

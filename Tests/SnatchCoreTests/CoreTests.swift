@@ -795,3 +795,23 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     #expect(try lib.rate(take: done, nil).rating == nil)
     #expect(try lib.indexTake(folder: folder, project: p).rating == nil)
 }
+
+// MARK: - Errors that used to vanish
+
+@Test func titleErrorsAndUnindexedTakesAreNotLost() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, durationSeconds: 3, files: []).save(to: folder)
+    // Indexing failed when the take stopped: the transcription queue can still find the take by its folder.
+    #expect(try lib.take(folder: folder.path) == nil)
+    let t = try lib.indexTake(at: folder.path)
+    #expect(t.projectID == p.id && t.number == 1)
+    #expect(throws: (any Error).self) { try lib.indexTake(at: "/nowhere/001 x") }
+    // A title that failed stays on the take, through a re-index, until the next run clears it.
+    try lib.setTitleError("xAI: 401 unauthorized", take: t.id)
+    #expect(try lib.indexTake(folder: folder, project: p).titleError == "xAI: 401 unauthorized")
+    try lib.setTitleError(nil, take: t.id)
+    #expect(try lib.take(id: t.id)?.titleError == nil)
+}

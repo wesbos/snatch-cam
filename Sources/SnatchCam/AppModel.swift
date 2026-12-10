@@ -408,7 +408,7 @@ final class AppModel {
 
     func addMarker() {
         guard recording else { return }
-        if let m = try? controller.addMarker() { message = "Marker at \(duration(m.seconds))"; lastProblems = [] }
+        do { let m = try controller.addMarker(); message = "Marker at \(duration(m.seconds))"; lastProblems = [] } catch { fail(error, "marker") }
     }
 
     /// Stop and mark the take bad in one go (⌥⌘B).
@@ -424,14 +424,14 @@ final class AppModel {
 
     func switchProject(_ p: Project) {
         guard !recording else { message = "Stop recording first"; return }
-        try? library.setCurrent(p.id)
+        do { try library.setCurrent(p.id) } catch { fail(error, "project") }
         reload()
         frames = [:]
         Task { await restartMonitoring() }
     }
 
     func createProject(_ name: String, in parent: URL? = nil) {
-        guard !recording else { return }
+        guard !recording else { message = "Stop recording first"; lastProblems = []; return }
         do {
             _ = try library.createProject(name: name, folder: parent?.appendingPathComponent(name))
             reload()
@@ -569,13 +569,12 @@ final class AppModel {
 
     /// Sets the rating exactly (the G / B keys toggle instead).
     func setRating(_ t: TakeRecord, _ r: TakeRating?) {
-        _ = try? library.rate(take: t, r)
+        do { _ = try library.rate(take: t, r) } catch { fail(error, "rate") }
         refreshTakes()
     }
 
     func rate(_ t: TakeRecord, _ r: TakeRating?) {
-        _ = try? library.rate(take: t, t.rating == r ? nil : r)
-        takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
+        setRating(t, t.rating == r ? nil : r)
     }
 
     // MARK: Transcription
@@ -628,7 +627,8 @@ final class AppModel {
 
     func trash(_ t: TakeRecord) {
         guard !isRecording(t) else { message = String(format: "Take %03d is being recorded — stop first", t.number); lastProblems = []; return }
-        _ = try? library.trash(take: t)
-        takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
+        // Fails on a volume that is gone or has no Trash: say so, the take is still there.
+        do { _ = try library.trash(take: t) } catch { fail(error, "trash") }
+        refreshTakes()
     }
 }

@@ -31,7 +31,7 @@ struct SettingsView: View {
                             Spacer()
                             Button("Change…") {
                                 if let u = AppModel.chooseFolder(prompt: "Use for New Projects", from: projectsFolder) {
-                                    try? model.library.setProjectsFolder(u); projectsFolder = u
+                                    do { try model.library.setProjectsFolder(u); projectsFolder = u } catch { model.fail(error, "settings") }
                                 }
                             }
                             .controlSize(.small)
