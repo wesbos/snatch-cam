@@ -260,10 +260,30 @@ final class AppModel {
         if permissionsMissing != !blocked.isEmpty { permissionsMissing = !blocked.isEmpty }
         if !blocked.isEmpty {
             await controller.stopMonitoring()
-            monitorError = "\(blocked.map(\.title).joined(separator: ", ")) not allowed — open Permissions (shield icon or File › Permissions…)"
+            // Not retried on a timer: the once-a-second permission check restarts monitoring when it is granted.
+            setMonitorError("\(blocked.map(\.title).joined(separator: ", ")) not allowed — open Permissions (shield icon or File › Permissions…)", retry: false)
             return
         }
-        do { try await controller.startMonitoring(force: force); monitorError = nil } catch is CancellationError {} catch { monitorError = "\(error)"; Telemetry.capture(error, "monitor") }
+        do { try await controller.startMonitoring(force: force); setMonitorError(nil, retry: false) } catch is CancellationError {} catch {
+            // Reported once per failure, not once per retry.
+            if monitorError != "\(error)" { Telemetry.capture(error, "monitor") }
+            setMonitorError("\(error)", retry: true)
+        }
+    }
+
+    /// Records why monitoring isn't running and when to try again: soon at first, then every minute at most (each
+    /// try opens the devices, and one that another app holds takes seconds to give up).
+    private func setMonitorError(_ text: String?, retry: Bool) {
+        if monitorError != text { monitorError = text }
+        if text == nil, monitorErrorDismissed != nil { monitorErrorDismissed = nil }
+        monitorRetryDelay = retry ? min(60, max(4, monitorRetryDelay * 2)) : 0
+        monitorRetryAt = retry ? Date().addingTimeInterval(monitorRetryDelay) : nil
+    }
+
+    /// The Retry button: now, and the wait between tries starts over.
+    func retryMonitoring() {
+        monitorErrorDismissed = nil; monitorRetryDelay = 0; monitorRetryAt = nil
+        Task { await restartMonitoring() }
     }
 
     func disarm(_ key: String) {
@@ -288,8 +308,17 @@ final class AppModel {
     /// The ones of those that are not granted: nothing is opened (monitoring or a take) until they are.
     var missingPermissions: [Permission] { neededPermissions.filter { $0.status != .granted } }
 
-    /// Why monitoring isn't running (e.g. a scene device is unplugged). Retried as devices come and go.
+    /// Why monitoring isn't running (a device another app holds, a missing permission). It stays set until monitoring
+    /// runs again: closing the message bar only hides the text. Retried as devices come and go, and on a timer.
     var monitorError: String?
+    /// The error whose bar the user closed. A different error shows again.
+    var monitorErrorDismissed: String?
+    var monitorErrorShown: String? { monitorError == monitorErrorDismissed ? nil : monitorError }
+    @ObservationIgnored private var monitorRetryAt: Date?
+    @ObservationIgnored private var monitorRetryDelay = 0.0
+
+    /// Armed outputs whose device is not here now: they are skipped until it returns.
+    var awayOutputs: [SceneOutput] { scene.outputs.filter { !isConnected($0) } }
 
     // MARK: Sources
 
@@ -577,6 +606,11 @@ final class AppModel {
                 permissionsMissing = missing
                 // Allowed in System Settings with the sheet closed: the previews start without another click.
                 if !missing, !recording { Task { await restartMonitoring() } }
+            }
+            // Whatever held the device may have let go (the catalog does not change when another app quits).
+            if let at = monitorRetryAt, monitorError != nil, !recording, !busy, Date() >= at {
+                monitorRetryAt = nil
+                Task { await restartMonitoring() }
             }
             health = controller.liveSession?.health()
             // Skip the first second: a read just before t0 measures 0 fps and would drag the average down.

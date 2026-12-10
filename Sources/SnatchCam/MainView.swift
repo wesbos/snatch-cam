@@ -16,8 +16,12 @@ struct MainView: View {
                 VStack(spacing: 0) {
                     Previews(model: model)
                     if !model.cards.isEmpty { CardBanner(model: model) }
+                    // Its own bar: "Take 003 saved" must not cover it. Closing it hides the text, not the problem.
+                    if let err = model.monitorErrorShown, !model.recording {
+                        MessageBar(text: "Previews and meters are off: \(err)", problems: [], warning: true,
+                                   retry: model.permissionsMissing ? nil : { model.retryMonitoring() }) { model.monitorErrorDismissed = err }
+                    }
                     if let msg = model.message { MessageBar(text: msg, problems: model.lastProblems) { model.message = nil } }
-                    else if let err = model.monitorError, !model.recording { MessageBar(text: err, problems: []) { model.monitorError = nil } }
                 }
             }
             if model.takesPlacement == .drawer {
@@ -596,7 +600,19 @@ struct Footer: View {
             stat("exclamationmark.triangle", "\(warnings.count)", tip: warnings.joined(separator: "\n"), color: Theme.amber)
         } else if model.recording {
             let dropped = model.health?.video.map(\.dropped).reduce(0, +) ?? 0
-            stat("checkmark.circle", "\(dropped) drop", tip: "No dropped frames, encoders keeping up", color: dropped == 0 ? Theme.green : Theme.red)
+            stat(dropped == 0 ? "checkmark.circle" : "exclamationmark.circle", "\(dropped) drop",
+                 tip: dropped == 0 ? "No dropped frames, encoders keeping up" : "\(dropped) frame\(dropped == 1 ? "" : "s") dropped in this take so far (each file's count is on its preview tile)",
+                 color: dropped == 0 ? Theme.green : Theme.red)
+        } else if model.permissionsMissing {
+            stat("lock.shield", "Not allowed", tip: "\(model.missingPermissions.map(\.title).joined(separator: ", ")) not allowed: open Permissions (shield icon or File › Permissions…)", color: Theme.amber)
+        } else if let err = model.monitorError {
+            stat("exclamationmark.triangle", "Not monitoring", tip: "Previews and meters are off; Record will try to open the devices itself.\n\(err)", color: Theme.amber)
+        } else if model.scene.isEmpty {
+            stat("circle.dashed", "No sources", tip: "Arm a display, camera or microphone on the left")
+        } else if !model.awayOutputs.isEmpty {
+            let away = model.awayOutputs
+            stat("exclamationmark.triangle", "\(away.count) away",
+                 tip: "Not connected, so not recorded until \(away.count == 1 ? "it is" : "they are") back:\n" + away.map { "  \($0.name) (\($0.source.name))" }.joined(separator: "\n"), color: Theme.amber)
         } else {
             stat("checkmark.circle", "Ready", tip: "All sources matched", color: Theme.green)
         }
@@ -606,12 +622,14 @@ struct Footer: View {
 struct MessageBar: View {
     let text: String
     let problems: [String]
+    var warning = false
+    var retry: (() -> Void)? = nil
     let dismiss: () -> Void
     @State private var copied = false
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: problems.isEmpty ? "info.circle" : "exclamationmark.triangle")
-                .foregroundStyle(problems.isEmpty ? Theme.muted : Theme.amber)
+            Image(systemName: problems.isEmpty && !warning ? "info.circle" : "exclamationmark.triangle")
+                .foregroundStyle(problems.isEmpty && !warning ? Theme.muted : Theme.amber)
             VStack(alignment: .leading, spacing: 3) {
                 Text(text).font(Theme.ui(12))
                 ForEach(problems.prefix(4), id: \.self) { Text($0).font(Theme.ui(11)).foregroundStyle(Theme.muted) }
@@ -621,6 +639,7 @@ struct MessageBar: View {
             }
             .textSelection(.enabled)
             Spacer()
+            if let retry { Button("Retry", action: retry).controlSize(.small) }
             IconButton(symbol: copied ? "checkmark" : "doc.on.doc", label: copied ? "Copied" : "Copy to clipboard", action: copy)
             IconButton(symbol: "xmark", label: "Dismiss", action: dismiss)
         }
