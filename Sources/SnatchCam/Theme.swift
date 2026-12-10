@@ -122,8 +122,40 @@ extension View {
     /// A tooltip shown after a short hover, in its own little window by the pointer. `.help` loses its tooltip
     /// whenever SwiftUI re-renders the view (hover highlights, live meters), so the app draws its own.
     func tooltip(_ text: String) -> some View {
-        onHover { inside in Tooltip.shared.hover(inside, text) }
-            .accessibilityHint(text)
+        overlay(TooltipArea(text: text)).accessibilityHint(text)
+    }
+}
+
+/// An invisible AppKit view over the control: its tracking area reports enter/exit straight from the window server,
+/// independent of SwiftUI's hover handling (several `.onHover`s on one view, or views in the title bar, miss events).
+/// It never takes clicks.
+private struct TooltipArea: NSViewRepresentable {
+    let text: String
+    func makeNSView(context: Context) -> TrackingView { let v = TrackingView(); v.text = text; return v }
+    func updateNSView(_ v: TrackingView, context: Context) { v.text = text }
+
+    final class TrackingView: NSView {
+        var text = ""
+        private var area: NSTrackingArea?
+        private var inside = false
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let area { removeTrackingArea(area) }
+            let a = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+            addTrackingArea(a)
+            area = a
+        }
+
+        override func mouseEntered(with event: NSEvent) { inside = true; Tooltip.shared.hover(true, text) }
+        override func mouseExited(with event: NSEvent) { inside = false; Tooltip.shared.hover(false, text) }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil, inside { Tooltip.shared.hover(false, text) }
+            super.viewWillMove(toWindow: newWindow)
+        }
     }
 }
 
@@ -135,6 +167,7 @@ final class Tooltip {
     private var current: String?
 
     func hover(_ inside: Bool, _ text: String) {
+        if ProcessInfo.processInfo.environment["SNATCH_TOOLTIP_DEBUG"] != nil { NSLog("tooltip hover %@ %@", inside ? "in" : "out", text) }
         pending?.cancel()
         guard inside, !text.isEmpty else {
             if current == text || !inside { hide() }
