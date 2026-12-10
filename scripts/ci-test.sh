@@ -12,12 +12,22 @@ trap 'rm -f "$events"' EXIT
 
 swift build --build-tests "$@" || exit $?
 
-# The tests run in their own process group, so the watchdog can stop swift test and the runner it starts together.
+# The tests run in their own process group. On a timeout the watchdog samples swift test and every process under it
+# (the test runner is not always in that group), then stops them all.
 perl -e '
   my $limit = shift;
   my $pid = fork() // die "fork: $!";
   if ($pid == 0) { setpgrp(0, 0); exec @ARGV or die "exec: $!"; }
-  $SIG{ALRM} = sub { kill "TERM", -$pid; sleep 5; kill "KILL", -$pid; waitpid($pid, 0); exit 124 };
+  $SIG{ALRM} = sub {
+    # Where every thread of the stuck processes is waiting, before they are stopped.
+    my @all = ($pid); for (my $i = 0; $i < @all; $i++) { push @all, split /\s+/, `pgrep -P $all[$i]` }
+    for my $p (grep { $_ } @all) {
+      next unless $p;
+      my $name = `ps -o comm= -p $p`; chomp $name;
+      print "::group::threads of $p $name\n"; system("sample", $p, "2", "-mayDie"); print "::endgroup::\n";
+    }
+    kill "TERM", -$pid, @all; sleep 5; kill "KILL", -$pid, @all; waitpid($pid, 0); exit 124;
+  };
   alarm $limit;
   waitpid($pid, 0);
   exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);
