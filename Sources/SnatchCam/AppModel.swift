@@ -105,8 +105,9 @@ final class AppModel {
     var showPermissions = false
     /// Headless snapshot runs never show sheets.
     var snapshotting = CommandLine.arguments.contains("--snapshot")
-    /// Re-read each tick so the header shield reflects changes made in System Settings.
-    var permissionsMissing = !Permission.requiredGranted
+    /// An armed source's permission is not granted (the header shield). Re-read every second, so it follows changes
+    /// made in System Settings and to what is armed.
+    var permissionsMissing = false
 
     /// MCP for agents, served by the app so agents and the window share one engine.
     private var mcpHTTP: MCPHTTPServer?
@@ -127,6 +128,7 @@ final class AppModel {
         library = try Library()
         controller = SnatchController(library: library)
         reload()
+        permissionsMissing = !missingPermissions.isEmpty
     }
 
     // MARK: Data
@@ -194,8 +196,10 @@ final class AppModel {
         // Ask for permissions in one place first; starting the captures would fire the prompts in random order.
         let firstRun = !UserDefaults.standard.bool(forKey: "onboarded")
         if !snapshotting { UserDefaults.standard.set(true, forKey: "onboarded") }
-        if !Permission.requiredGranted || (firstRun && !snapshotting) { showPermissions = true }
-        if Permission.requiredGranted { await restartMonitoring() }
+        // Only what the armed sources need: a screen-and-mic setup is never asked for the camera.
+        let missing = !missingPermissions.isEmpty
+        if missing || (firstRun && !snapshotting) { showPermissions = true }
+        if !missing { await restartMonitoring() }
         startTicker()
         applyMCPSetting()
     }
@@ -252,10 +256,10 @@ final class AppModel {
         catalog = SourceCatalog.all()
         // Opening a capture without its permission makes macOS show its prompt again on every retry. Only the
         // permissions screen asks.
-        let blocked = neededPermissions.filter { $0.status != .granted }
+        let blocked = missingPermissions
+        if permissionsMissing != !blocked.isEmpty { permissionsMissing = !blocked.isEmpty }
         if !blocked.isEmpty {
             await controller.stopMonitoring()
-            permissionsMissing = true
             monitorError = "\(blocked.map(\.title).joined(separator: ", ")) not allowed — open Permissions (shield icon or File › Permissions…)"
             return
         }
@@ -280,6 +284,9 @@ final class AppModel {
         if !scene.outputs(.microphone).isEmpty { p.append(.microphone) }
         return p
     }
+
+    /// The ones of those that are not granted: nothing is opened (monitoring or a take) until they are.
+    var missingPermissions: [Permission] { neededPermissions.filter { $0.status != .granted } }
 
     /// Why monitoring isn't running (e.g. a scene device is unplugged). Retried as devices come and go.
     var monitorError: String?
@@ -477,6 +484,19 @@ final class AppModel {
 
     func toggleRecording() {
         guard !busy else { return }
+        // Starting would open the captures and put the system prompt up mid-start, and the start then fails after
+        // 5 s as "no samples". Only the permissions screen asks.
+        if !recording {
+            let blocked = missingPermissions
+            if !blocked.isEmpty {
+                permissionsMissing = true
+                message = "\(blocked.map(\.title).joined(separator: ", ")) not allowed: nothing was recorded. Allow \(blocked.count == 1 ? "it" : "them") in Permissions, then press Record again."
+                lastProblems = []
+                // The hot key works from any app: bring the sheet to the front.
+                if !snapshotting { showPermissions = true; NSApp.activate() }
+                return
+            }
+        }
         busy = true
         Task {
             defer { busy = false }
@@ -552,8 +572,12 @@ final class AppModel {
         if tick % 6 == 0 { updateUnheardMics() }
         // Health is cumulative-delta based: read it once a second.
         if tick % 12 == 0 {
-            let missing = !Permission.requiredGranted
-            if missing != permissionsMissing { permissionsMissing = missing }
+            let missing = !missingPermissions.isEmpty
+            if missing != permissionsMissing {
+                permissionsMissing = missing
+                // Allowed in System Settings with the sheet closed: the previews start without another click.
+                if !missing, !recording { Task { await restartMonitoring() } }
+            }
             health = controller.liveSession?.health()
             // Skip the first second: a read just before t0 measures 0 fps and would drag the average down.
             if let h = health, h.elapsedSeconds > 1 {

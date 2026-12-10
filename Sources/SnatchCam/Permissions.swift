@@ -39,9 +39,6 @@ enum Permission: String, CaseIterable, Identifiable {
         case .speech: "Transcribe takes on this Mac (optional)"
         }
     }
-    /// Recording can't start without these.
-    var required: Bool { self != .speech && self != .systemAudio }
-
     private var settingsAnchor: String {
         switch self {
         case .screen: "Privacy_ScreenCapture"
@@ -108,9 +105,6 @@ enum Permission: String, CaseIterable, Identifiable {
             NSWorkspace.shared.open(url)
         }
     }
-
-    /// Everything recording needs is granted.
-    static var requiredGranted: Bool { allCases.filter(\.required).allSatisfy { $0.status == .granted } }
 }
 
 /// Onboarding: one row per permission with its live status and one button that asks or opens Settings.
@@ -150,7 +144,7 @@ struct PermissionsView: View {
                     Button("Reopen") { model.showPermissions = false; Self.relaunch(model) }.controlSize(.small).disabled(taking)
                 }
                 Spacer()
-                Button(Permission.requiredGranted ? "Done" : "Later") { close() }
+                Button(model.neededPermissions.allSatisfy { (statuses[$0] ?? $0.status) == .granted } ? "Done" : "Later") { close() }
                     .keyboardShortcut(.defaultAction)
                     .controlSize(.large)
             }
