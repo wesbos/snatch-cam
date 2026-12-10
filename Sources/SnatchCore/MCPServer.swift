@@ -122,7 +122,7 @@ public final class MCPServer: @unchecked Sendable {
 
     private func take(_ a: [String: Any]) throws -> TakeRecord {
         let p = try project(a)
-        guard let n = (a["take"] as? Int) ?? (a["take"] as? Double).map(Int.init) ?? (a["take"] as? String).flatMap(Int.init) else {
+        guard let n = try Arg.int(a["take"], "take", 1...999_999) else {
             throw SnatchError.capture("take number required")
         }
         guard let t = try library.take(number: n, project: p.id) else { throw SnatchError.notFound("take \(n) in \(p.name)") }
@@ -225,9 +225,11 @@ public final class MCPServer: @unchecked Sendable {
 
         Tool(name: "start_recording",
              description: "Starts a take with the project's scene. Returns once every source is delivering and files are open (~1–3 s). Set max_seconds as a safety stop.",
-             properties: ["project": Self.projectProp, "max_seconds": ["type": "number", "description": "Stop automatically after this long."]]) { [unowned self] a in
+             properties: ["project": Self.projectProp, "max_seconds": ["type": "number", "description": "Stop automatically after this long (1 s to 24 h)."]]) { [unowned self] a in
+            // Checked before anything starts: a negative value used to stop the take at once, a huge one trapped.
+            let max = try Arg.double(a["max_seconds"], "max_seconds", 1...86_400)
             let started = try await controller.start(projectName: a["project"] as? String)
-            if let max = (a["max_seconds"] as? Double) ?? (a["max_seconds"] as? Int).map(Double.init) {
+            if let max {
                 autoStop?.cancel()
                 let take = started.take
                 autoStop = Task { [controller] in
@@ -393,9 +395,10 @@ public final class MCPServer: @unchecked Sendable {
 
         Tool(name: "get_preview_frame",
              description: "A JPEG of what a source sees right now, to check framing: an output name (\"SCREEN 2\"), \"screen\"/\"camera\" for the first of each, or a device name. Works while recording.",
-             properties: ["source": ["type": "string"], "max_side": ["type": "integer", "description": "Longest side in pixels (default 1280)."]],
+             properties: ["source": ["type": "string"], "max_side": ["type": "integer", "description": "Longest side in pixels (default 1280; 64 to 8192)."]],
              required: ["source"]) { [unowned self] a in
-            MCPImage(data: try await controller.previewFrame(a["source"] as? String ?? "screen", maxSide: (a["max_side"] as? Int) ?? 1280))
+            let side = try Arg.int(a["max_side"], "max_side", 1...Int(Int32.max)) ?? 1280
+            return MCPImage(data: try await controller.previewFrame(a["source"] as? String ?? "screen", maxSide: min(max(side, 64), 8192)))
         },
 
         Tool(name: "recover_takes", description: "Finishes takes interrupted by a crash or power loss (runs automatically at startup).",

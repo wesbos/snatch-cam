@@ -75,6 +75,43 @@ public struct SceneOutput: Codable, Sendable, Identifiable, Equatable {
     public var isProRes: Bool { codec == .proresProxy || codec == .proresLT }
 }
 
+/// Numbers from outside: CLI flags and MCP tool arguments, which arrive as Int, Double or String. `Int(_: Double)`,
+/// `Int32(_:)` and `Duration.seconds(_:)` trap on values like 1e300 or 99999999999, and an agent can send those in the
+/// middle of a take. These throw instead, naming the option; nil only when the value is absent.
+enum Arg {
+    /// Width, height or long edge of a recording.
+    static let pixels = 16...16_384
+
+    private static func present(_ v: Any?) -> Any? {
+        guard let v, !(v is NSNull) else { return nil }
+        return v
+    }
+
+    private static func isBool(_ v: Any) -> Bool { CFGetTypeID(v as CFTypeRef) == CFBooleanGetTypeID() }   // `true as? Int` is 1
+
+    static func int(_ value: Any?, _ name: String, _ range: ClosedRange<Int>) throws -> Int? {
+        guard let v = present(value) else { return nil }
+        var n: Int?
+        if isBool(v) { n = nil }
+        else if let i = v as? Int { n = i }
+        else if let d = v as? Double { n = Int(exactly: d) }
+        else if let s = v as? String { n = Int(s.trimmingCharacters(in: .whitespaces)) }
+        guard let n else { throw SnatchError.capture("\(name): expected a whole number, got \(v)") }
+        guard range.contains(n) else { throw SnatchError.capture("\(name): \(n) is out of range (\(range.lowerBound) to \(range.upperBound))") }
+        return n
+    }
+
+    static func double(_ value: Any?, _ name: String, _ range: ClosedRange<Double>) throws -> Double? {
+        guard let v = present(value) else { return nil }
+        guard !isBool(v), let d = (v as? Double) ?? (v as? String).flatMap({ Double($0.trimmingCharacters(in: .whitespaces)) }) else {
+            throw SnatchError.capture("\(name): expected a number, got \(v)")
+        }
+        // NaN is in no range.
+        guard range.contains(d) else { throw SnatchError.capture("\(name): \(d) is out of range (\(range.lowerBound) to \(range.upperBound))") }
+        return d
+    }
+}
+
 /// A saved set of outputs. Stored per project; devices are found again by fingerprint, so a scene keeps working
 /// when USB devices move ports or displays are re-plugged.
 public struct Scene: Codable, Sendable {
@@ -339,25 +376,34 @@ public struct Scene: Codable, Sendable {
         if let v = o["system_audio"] as? Bool {
             if v { add(SourceCatalog.systemAudio()) } else { outputs(.systemAudio).forEach { remove($0.key) } }
         }
-        func int(_ key: String) -> Int? { (o[key] as? Int) ?? (o[key] as? Double).map(Int.init) ?? (o[key] as? String).flatMap(Int.init) }
+        // Ranges are what a capture can plausibly use; a value outside fails here, not as an obscure error at record time.
+        func int(_ key: String, _ range: ClosedRange<Int>) throws -> Int? { try Arg.int(o[key], key, range) }
         func each(_ kind: SourceKind, _ f: (inout SceneOutput) -> Void) {
             for i in outputs.indices where outputs[i].kind == kind { f(&outputs[i]) }
         }
-        if let v = int("screen_fps") { each(.display) { $0.fps = Int32(v) } }
+        if let v = try int("screen_fps", 1...240) { each(.display) { $0.fps = Int32(v) } }
         if let v = o["screen_size"] as? String {
             switch v {
             case "native": each(.display) { $0.maxLongEdge = nil; $0.size = nil }
             case "auto": each(.display) { $0.maxLongEdge = 3840; $0.size = nil }
             default:
-                let p = v.split(separator: "x").compactMap { Int($0) }
-                guard p.count == 2 else { throw SnatchError.capture("screen_size: WxH, native or auto") }
-                each(.display) { $0.size = p }
+                let parts = v.split(separator: "x", omittingEmptySubsequences: false)
+                guard parts.count == 2, let w = try? Arg.int(String(parts[0]), "width", Arg.pixels), let h = try? Arg.int(String(parts[1]), "height", Arg.pixels) else {
+                    throw SnatchError.capture("screen_size: WxH (each \(Arg.pixels.lowerBound) to \(Arg.pixels.upperBound)), native or auto; got \"\(v)\"")
+                }
+                each(.display) { $0.size = [w, h] }
             }
         }
-        if let v = int("screen_long_edge") { each(.display) { $0.size = nil; $0.maxLongEdge = v > 0 ? v : nil } }
-        if let v = int("screen_mbps") { each(.display) { $0.bitrate = v * 1_000_000 } }
-        if let v = int("camera_mbps") { each(.camera) { $0.bitrate = v * 1_000_000 } }
-        if let v = int("screen_bit_depth") { each(.display) { $0.tenBit = v >= 10 } }
+        if let v = try int("screen_long_edge", 0...Arg.pixels.upperBound) {
+            guard v == 0 || v >= Arg.pixels.lowerBound else { throw SnatchError.capture("screen_long_edge: \(Arg.pixels.lowerBound) to \(Arg.pixels.upperBound), or 0 for native; got \(v)") }
+            each(.display) { $0.size = nil; $0.maxLongEdge = v > 0 ? v : nil }
+        }
+        if let v = try int("screen_mbps", 1...2000) { each(.display) { $0.bitrate = v * 1_000_000 } }
+        if let v = try int("camera_mbps", 1...2000) { each(.camera) { $0.bitrate = v * 1_000_000 } }
+        if let v = try int("screen_bit_depth", 8...10) {
+            guard v != 9 else { throw SnatchError.capture("screen_bit_depth: 8 or 10") }
+            each(.display) { $0.tenBit = v == 10 }
+        }
         for (key, kind) in [("screen_codec", SourceKind.display), ("camera_codec", .camera)] {
             guard let v = o[key] as? String else { continue }
             guard let c = VideoCodec(rawValue: v) else { throw SnatchError.capture("\(key): hevc, h264, proresProxy, proresLT") }

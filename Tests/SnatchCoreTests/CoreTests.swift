@@ -513,3 +513,49 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     #expect(await mcpCall(mcp, "update_transcription_settings", ["transcription": "auto", "summary": "anthropic"]).failed == false)
     #expect(lib.transcriptionSettings.transcription == nil && lib.transcriptionSettings.summary == "anthropic")
 }
+
+@Test func outOfRangeNumbersThrowInsteadOfTrapping() async throws {
+    // As JSON delivers them (NSNumber) and as the CLI does (strings). Each of these used to trap or be stored.
+    let json = try JSONSerialization.jsonObject(with: Data(#"{"huge": 1e300, "big": 99999999999, "neg": -5, "frac": 2.5, "whole": 60.0, "flag": true, "null": null}"#.utf8)) as! [String: Any]
+    for k in ["huge", "big", "neg", "frac", "flag"] { #expect(throws: (any Error).self, "\(k)") { try Arg.int(json[k], k, 1...240) } }
+    #expect(try Arg.int(json["whole"], "whole", 1...240) == 60)
+    #expect(try Arg.int(json["null"], "null", 1...240) == nil && Arg.int(nil, "absent", 1...240) == nil)
+    #expect(try Arg.int(" 30 ", "s", 1...240) == 30)
+    for bad in ["abc", "", "1e3", "99999999999999999999999"] { #expect(throws: (any Error).self, "\(bad)") { try Arg.int(bad, "s", 1...240) } }
+    for bad: Any in [json["huge"]!, json["neg"]!, json["flag"]!, Double.nan, Double.infinity, "nan", "soon"] { #expect(throws: (any Error).self, "\(bad)") { try Arg.double(bad, "max_seconds", 1...86_400) } }
+    #expect(try Arg.double(json["frac"], "max_seconds", 1...86_400) == 2.5)
+
+    // Scene options: nothing out of range is applied, whether it came from MCP (numbers) or `snatch scene set` (strings).
+    var s = Scene()
+    try s.apply(["display": "1", "camera": "CAP 4K"], catalog: fakeCatalog())
+    let before = s.fingerprint
+    let bad: [[String: Any]] = [
+        ["screen_fps": json["huge"]!], ["screen_fps": "99999999999"], ["screen_fps": 0], ["screen_fps": -30], ["screen_fps": "abc"], ["screen_fps": 1000],
+        ["screen_mbps": json["big"]!], ["screen_mbps": "9223372036854775807"], ["screen_mbps": -1], ["screen_mbps": 0], ["camera_mbps": json["huge"]!], ["camera_mbps": "-45"],
+        ["screen_long_edge": json["huge"]!], ["screen_long_edge": -1], ["screen_long_edge": 5], ["screen_bit_depth": 9], ["screen_bit_depth": 12],
+        ["screen_size": "0x0"], ["screen_size": "-1920x1080"], ["screen_size": "99999999999x1080"], ["screen_size": "1920x"], ["screen_size": "1920x1080x2"], ["screen_size": "big"],
+    ]
+    for o in bad {
+        var copy = s
+        #expect(throws: (any Error).self, "\(o)") { try copy.apply(o, catalog: fakeCatalog()) }
+    }
+    #expect(s.fingerprint == before)
+    try s.apply(["screen_fps": "60", "screen_mbps": 80.0, "camera_mbps": 20, "screen_size": "2560x1440", "screen_bit_depth": 8], catalog: fakeCatalog())
+    let d = s.outputs(.display)[0]
+    #expect(d.fps == 60 && d.bitrate == 80_000_000 && d.size == [2560, 1440] && !d.tenBit && s.outputs(.camera)[0].bitrate == 20_000_000)
+    try s.apply(["screen_long_edge": 0], catalog: fakeCatalog())
+    #expect(s.outputs(.display)[0].maxLongEdge == nil && s.outputs(.display)[0].size == nil)
+
+    // MCP tools: a bad number is an error result, and a bad max_seconds never starts a take.
+    let lib = try Library(home: tempDir(), root: tempDir())
+    _ = try lib.createProject(name: "Numbers")
+    let mcp = MCPServer(controller: SnatchController(library: lib))
+    for take: Any in [json["huge"]!, json["neg"]!, json["frac"]!, 0, "abc"] { #expect(await mcpCall(mcp, "get_take", ["take": take]).failed) }
+    for seconds: Any in [json["huge"]!, json["neg"]!, 0, "abc"] {
+        let r = await mcpCall(mcp, "start_recording", ["max_seconds": seconds])
+        #expect(r.failed && r.text.contains("max_seconds"), "\(seconds): \(r.text)")
+    }
+    #expect(mcp.controller.isRecording == false)
+    #expect(await mcpCall(mcp, "get_preview_frame", ["source": "no such source", "max_side": json["huge"]!]).text.contains("max_side"))
+    #expect(await mcpCall(mcp, "update_scene", ["screen_fps": json["huge"]!]).text.contains("screen_fps"))
+}
