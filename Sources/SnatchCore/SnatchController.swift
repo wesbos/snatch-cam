@@ -215,9 +215,15 @@ public final class SnatchController: @unchecked Sendable {
             else { try? FileManager.default.removeItem(at: take.folder) }
             throw SnatchError.cancelled(why)
         }
-        let rec = try? library.indexTake(folder: take.folder, project: take.project)
+        // The files are safe either way; a take the library could not index is said so, not silently missing from lists.
+        var problems = report.problems
+        var seconds: Double?
+        do { seconds = try library.indexTake(folder: take.folder, project: take.project).durationSeconds } catch {
+            seconds = (try? TakeManifest.load(take.folder))?.durationSeconds
+            problems.append("The take is saved but could not be added to the library (\(error)); run a rescan")
+        }
         return Stopped(project: take.project.name, take: take.number, folder: take.folder.path,
-                       durationSeconds: rec?.durationSeconds, problems: report.problems, report: report)
+                       durationSeconds: seconds, problems: problems, report: report)
     }
 
     @discardableResult
