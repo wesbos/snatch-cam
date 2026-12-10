@@ -162,6 +162,7 @@ In Takes:
 - ⊞ plays all angles at once: the selected one has sound and controls, the others follow it (click one to hear it).
 - A colored strip under the player shows the segments: green, amber, grey, and faint for no dialogue. Hover for the label; click to jump.
 - `[` / `]` step between segments, and `⇧]` jumps to the next good one.
+- Editor keys: ←/→ one frame, ⇧←/⇧→ one second, J/K/L reverse, pause and forward (press again for faster).
 - The side panel lists them.
 
 `snatch segments N [--redo]` prints them; MCP has `segment_take`, and `get_transcript` includes them.
@@ -171,6 +172,7 @@ In Takes:
 Plug in a camera or its card. A banner names the camera (an Insta360 card says which model) and how many clips match takes in this project. **Review…** opens the import sheet:
 - Clips recorded during a take are pre-checked. They are copied into the take (`external/<camera>/`) and become another angle in Takes, lined up by the clips' clocks.
 - Other new clips are grouped by day. If checked, they go into `<project>/external/<camera>/`.
+- Every clip shows a thumbnail (from the camera's proxy). Select one and press **Space** to preview it in Quick Look.
 - Copies are verified with SHA-256 and the camera's `.lrv` proxy comes along.
 - **The card is only read**: nothing on it is renamed, marked or deleted. What's been imported is remembered in the library.
 

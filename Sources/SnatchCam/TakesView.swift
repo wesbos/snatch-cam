@@ -273,10 +273,10 @@ struct TakeDetail: View {
                     }
                 }
                 if !thumbs.isEmpty {
-                    Filmstrip(thumbs: thumbs, duration: take.durationSeconds ?? 1, now: now) { seek($0) }
+                    Filmstrip(thumbs: thumbs, duration: take.durationSeconds ?? 1, now: now, scrub: scrub)
                 }
                 if let segs = segments?.segments, !segs.isEmpty {
-                    SegmentBar(segments: segs, duration: take.durationSeconds ?? segs.last?.end ?? 1, now: now) { seek($0) }
+                    SegmentBar(segments: segs, duration: take.durationSeconds ?? segs.last?.end ?? 1, now: now, scrub: scrub)
                 }
                 HStack(spacing: 8) {
                     Text(String(format: "%03d", take.number)).font(Theme.mono(13, .medium))
@@ -305,6 +305,7 @@ struct TakeDetail: View {
             }
             side
         }
+        .background(editorKeys)
         .onAppear {
             loadAll()
             // `now` is take time (seconds from t0): the playing file's time plus its offset (external angles).
@@ -521,6 +522,38 @@ struct TakeDetail: View {
         now = t
     }
 
+    @State private var scrubResume: Float?
+
+    /// Click or drag on the filmstrip / segment bar: playback pauses while dragging, the picture follows the pointer,
+    /// and play resumes on release if it was playing. nil = released.
+    func scrub(_ t: Double?) {
+        guard let t else {
+            if let r = scrubResume, r != 0 { player.rate = r }
+            scrubResume = nil
+            return
+        }
+        if scrubResume == nil { scrubResume = player.rate; player.pause() }
+        let clamped = min(max(0, t), take.durationSeconds ?? t)
+        // Loose tolerance while dragging keeps up with the pointer; the last position is exact.
+        player.seek(to: CMTime(seconds: max(0, clamped - currentOffset), preferredTimescale: 600),
+                    toleranceBefore: CMTime(seconds: 0.04, preferredTimescale: 600), toleranceAfter: CMTime(seconds: 0.04, preferredTimescale: 600))
+        now = clamped
+    }
+
+    /// Editor keys: ←/→ one frame, ⇧←/⇧→ one second, J/K/L reverse / pause / forward (L again = faster).
+    @ViewBuilder var editorKeys: some View {
+        Group {
+            Button("") { player.pause(); player.currentItem?.step(byCount: -1) }.keyboardShortcut(.leftArrow, modifiers: [])
+            Button("") { player.pause(); player.currentItem?.step(byCount: 1) }.keyboardShortcut(.rightArrow, modifiers: [])
+            Button("") { seek(max(0, now - 1)) }.keyboardShortcut(.leftArrow, modifiers: .shift)
+            Button("") { seek(now + 1) }.keyboardShortcut(.rightArrow, modifiers: .shift)
+            Button("") { player.rate = player.rate < 0 ? max(player.rate * 2, -8) : -1 }.keyboardShortcut("j", modifiers: [])
+            Button("") { player.pause() }.keyboardShortcut("k", modifiers: [])
+            Button("") { player.rate = player.rate > 0 ? min(player.rate * 2, 8) : 1 }.keyboardShortcut("l", modifiers: [])
+        }
+        .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+    }
+
     /// Previous / next segment start from the playhead (skipping silence), or the next good one.
     func jump(_ dir: Int, goodOnly: Bool = false) {
         let segs = (segments?.segments ?? []).filter { $0.kind != .silence && (!goodOnly || $0.kind == .good) }
@@ -652,7 +685,7 @@ struct SegmentBar: View {
     let segments: [TakeSegments.Segment]
     let duration: Double
     let now: Double
-    let seek: (Double) -> Void
+    let scrub: (Double?) -> Void
     @State private var hover: Int?
 
     static func color(_ k: TakeSegments.Segment.Kind) -> Color {
@@ -694,10 +727,9 @@ struct SegmentBar: View {
                     hover = segments.firstIndex { t >= $0.start && t < $0.end }
                 } else { hover = nil }
             }
-            .onTapGesture { p in
-                let t = Double(p.x / max(w, 1)) * duration
-                if let s = segments.first(where: { t >= $0.start && t < $0.end }), s.kind != .silence { seek(s.start) } else { seek(t) }
-            }
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in scrub(Double(v.location.x / max(w, 1)) * duration) }
+                .onEnded { _ in scrub(nil) })
         }
         .frame(height: 18)
         .padding(.horizontal, 12).padding(.top, 6)
@@ -711,7 +743,8 @@ struct Filmstrip: View {
     let thumbs: [CGImage]
     let duration: Double
     let now: Double
-    let seek: (Double) -> Void
+    let scrub: (Double?) -> Void
+    @State private var dragging = false
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
@@ -722,11 +755,21 @@ struct Filmstrip: View {
                     }
                 }
                 .opacity(0.85)
-                Rectangle().fill(Theme.text).frame(width: 2)
-                    .offset(x: min(max(0, CGFloat(now / max(duration, 0.001)) * g.size.width - 1), g.size.width - 2))
+                let x = min(max(0, CGFloat(now / max(duration, 0.001)) * g.size.width - 1), g.size.width - 2)
+                Rectangle().fill(Theme.text).frame(width: 2).offset(x: x)
+                if dragging {
+                    Text(String(format: "%d:%02d.%02d", Int(now) / 60, Int(now) % 60, Int((now * 100).truncatingRemainder(dividingBy: 100))))
+                        .font(Theme.mono(10, .medium)).padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(RoundedRectangle(cornerRadius: 3).fill(Color.black.opacity(0.75)))
+                        .fixedSize()
+                        .offset(x: min(max(0, x - 24), g.size.width - 60), y: -12)
+                }
             }
             .contentShape(Rectangle())
-            .onTapGesture { p in seek(Double(p.x / max(g.size.width, 1)) * duration) }
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in dragging = true; scrub(Double(v.location.x / max(g.size.width, 1)) * duration) }
+                .onEnded { _ in dragging = false; scrub(nil) })
+            .onHover { inside in if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
         }
         .frame(height: 40)
         .clipShape(RoundedRectangle(cornerRadius: 4))

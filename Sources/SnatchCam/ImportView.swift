@@ -1,3 +1,5 @@
+import AVFoundation
+import QuickLook
 import SnatchCore
 import SwiftUI
 
@@ -34,6 +36,8 @@ struct ImportView: View {
     @Bindable var model: AppModel
     @State private var chosen: Set<String> = []
     @State private var suggestions: [ExternalMedia.Suggestion] = []
+    @State private var selected: String?
+    @State private var quickLook: URL?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -46,7 +50,7 @@ struct ImportView: View {
             }
             .padding(14)
             Theme.line.frame(height: 1)
-            List {
+            List(selection: $selected) {
                 let matched = suggestions.filter { $0.take != nil }
                 if !matched.isEmpty {
                     Section("Recorded during a take in \(model.project?.name ?? "this project")") {
@@ -60,10 +64,18 @@ struct ImportView: View {
                 }
             }
             .listStyle(.inset)
+            // Space previews the selected clip, like Finder (the card is only read).
+            .onKeyPress(.space) {
+                guard let id = selected else { return .ignored }
+                quickLook = URL(fileURLWithPath: id)
+                return .handled
+            }
+            .quickLookPreview($quickLook, in: suggestions.map { URL(fileURLWithPath: $0.clip.path) })
             Theme.line.frame(height: 1)
             HStack {
                 let bytes = suggestions.filter { chosen.contains($0.id) }.map(\.clip.size).reduce(0, +)
-                Text("\(chosen.count) selected · \(Scene.formatBytes(Double(bytes)))").font(Theme.ui(12)).foregroundStyle(Theme.muted)
+                Text("\(chosen.count) checked · \(Scene.formatBytes(Double(bytes)))").font(Theme.ui(12)).foregroundStyle(Theme.muted)
+                Text("Space: preview").font(Theme.ui(11)).foregroundStyle(Theme.faint)
                 Text("Matched clips go into their take (as another angle); others into \(model.project?.name ?? "the project")/external.")
                     .font(Theme.ui(11)).foregroundStyle(Theme.faint)
                 Spacer()
@@ -89,15 +101,23 @@ struct ImportView: View {
     }
 
     func row(_ s: ExternalMedia.Suggestion) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Toggle("", isOn: Binding(get: { chosen.contains(s.id) }, set: { on in if on { chosen.insert(s.id) } else { chosen.remove(s.id) } }))
                 .labelsHidden().disabled(s.imported)
-            Text(s.clip.start?.formatted(date: .omitted, time: .shortened) ?? "—").font(Theme.mono(11)).frame(width: 64, alignment: .leading)
-            Text(s.clip.name).font(Theme.mono(11)).foregroundStyle(s.imported ? Theme.faint : Theme.text)
-            if let d = s.clip.duration {
-                Text(String(format: "%d:%02d", Int(d) / 60, Int(d) % 60)).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+            ClipThumb(clip: s.clip).frame(width: 112, height: 63)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(s.clip.start?.formatted(date: .omitted, time: .shortened) ?? "—").font(Theme.ui(13, .medium))
+                    if let d = s.clip.duration {
+                        Text(String(format: "%d:%02d", Int(d) / 60, Int(d) % 60)).font(Theme.mono(12)).foregroundStyle(Theme.muted)
+                    }
+                    Text(Scene.formatBytes(Double(s.clip.size))).font(Theme.ui(11)).foregroundStyle(Theme.muted)
+                }
+                Text(s.clip.name).font(Theme.mono(10)).foregroundStyle(Theme.faint)
+                if let w = s.clip.width, let h = s.clip.height {
+                    Text("\(w)×\(h)").font(Theme.mono(10)).foregroundStyle(Theme.faint)
+                }
             }
-            Text(Scene.formatBytes(Double(s.clip.size))).font(Theme.ui(11)).foregroundStyle(Theme.muted)
             Spacer()
             if s.imported {
                 Label("Imported", systemImage: "checkmark").font(Theme.ui(11)).foregroundStyle(Theme.green)
@@ -106,8 +126,49 @@ struct ImportView: View {
                     .font(Theme.ui(11)).foregroundStyle(Theme.blue)
             }
         }
+        .padding(.vertical, 2)
+        .tag(s.id)
         .contextMenu {
+            Button("Quick Look") { quickLook = URL(fileURLWithPath: s.clip.path) }
             Button("Show on Card in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: s.clip.path)]) }
+        }
+    }
+}
+
+/// A frame from a clip on the card (from the camera's small proxy when there is one: fast over USB).
+struct ClipThumb: View {
+    let clip: ExternalMedia.Clip
+    @State private var image: CGImage?
+    nonisolated(unsafe) private static var cache: [String: CGImage] = [:]
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4).fill(Theme.tile)
+            if let image { Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fill) }
+            else { Image(systemName: "film").foregroundStyle(Theme.faint) }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .task(id: clip.path) {
+            if let c = Self.cache[clip.path] { image = c; return }
+            // .lrv is an MP4 under another name: AVFoundation reads it through a copy-free symlink with an .mp4 name.
+            var url = URL(fileURLWithPath: clip.path)
+            if let proxy = clip.proxy {
+                let link = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-thumb-\(abs(proxy.hashValue)).mp4")
+                if (try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == nil {
+                    try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: URL(fileURLWithPath: proxy))
+                }
+                url = link
+            }
+            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            gen.maximumSize = CGSize(width: 240, height: 240)
+            gen.appliesPreferredTrackTransform = true
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
+            let at = min(2, (clip.duration ?? 2) / 2)
+            if let img = try? await gen.image(at: CMTime(seconds: at, preferredTimescale: 600)).image {
+                Self.cache[clip.path] = img
+                image = img
+            }
         }
     }
 }

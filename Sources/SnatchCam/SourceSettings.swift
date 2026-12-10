@@ -6,6 +6,8 @@ struct SourceSettings: View {
     @Bindable var model: AppModel
     let key: String
     @State private var name = ""
+    @State private var savingPreset = false
+    @State private var presetName = ""
 
     var output: SceneOutput? { model.scene[key] }
 
@@ -22,6 +24,7 @@ struct SourceSettings: View {
                         Text(o.isVideo ? ".mov" : ".wav").font(Theme.mono(11)).foregroundStyle(Theme.muted)
                     }
                 }
+                if o.isVideo { presetRow(o) }
                 if o.kind == .display { displayRows(o) }
                 if o.kind == .camera { cameraRows(o) }
                 divider
@@ -43,6 +46,49 @@ struct SourceSettings: View {
         .foregroundStyle(Theme.text)
         .onAppear { name = output?.name ?? "" }
         .onDisappear(perform: commitName)
+    }
+
+    /// Built-in and saved encoding presets; shows which one the current settings match.
+    func presetRow(_ o: SceneOutput) -> some View {
+        let (builtIn, saved) = EncodingPreset.all(o.kind)
+        let current = (saved + builtIn).first { $0.matches(o) }
+        return row("Preset") {
+            Menu {
+                ForEach(builtIn) { p in
+                    Button { update { p.apply(to: &$0) } } label: {
+                        Text(p.name + (p.note.map { " — \($0)" } ?? ""))
+                    }
+                }
+                if !saved.isEmpty {
+                    Divider()
+                    ForEach(saved) { p in Button(p.name) { update { p.apply(to: &$0) } } }
+                }
+                Divider()
+                Button("Save Current as Preset…") { presetName = ""; savingPreset = true }
+                if !saved.isEmpty {
+                    Menu("Delete Preset") {
+                        ForEach(saved) { p in Button(p.name) { EncodingPreset.saved.removeAll { $0.id == p.id } } }
+                    }
+                }
+            } label: {
+                Text(current?.name ?? "Custom").font(Theme.ui(12, .medium))
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            Spacer()
+        }
+        .alert("Save preset", isPresented: $savingPreset) {
+            TextField("Name", text: $presetName)
+            Button("Save") {
+                let n = presetName.trimmingCharacters(in: .whitespaces)
+                guard !n.isEmpty, let o = output else { return }
+                var all = EncodingPreset.saved.filter { !($0.kind == o.kind && $0.name == n) }
+                all.append(EncodingPreset(name: n, from: o))
+                EncodingPreset.saved = all
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Saves this \(o.kind == .display ? "display" : "camera")'s codec, bitrate\(o.kind == .display ? ", frame rate, size and depth" : "").")
+        }
     }
 
     var divider: some View { Rectangle().fill(Color(hex: 0x26262B)).frame(height: 1).padding(.vertical, 8) }
