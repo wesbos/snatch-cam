@@ -212,13 +212,16 @@ final class AppModel {
 
     /// Follows changes made by agents over MCP (they drive the same controller).
     private func syncWithController() {
+        // While this window is starting or stopping a take itself, it sets its own state. A take an agent started is
+        // adopted only once it has a frame zero: while its devices are still opening nothing is being written, and
+        // the red "recording" UI must not say otherwise.
+        guard !busy else { return }
         let live = controller.isRecording
-        if live && !recording {
-            let st = controller.status()
-            recording = true; takeNumber = st.take
-            recordStart = controller.liveSession?.originWall ?? Date().addingTimeInterval(-(st.health?.elapsedSeconds ?? 0))
+        if !recording, let since = controller.recordingSince {
+            recording = true; takeNumber = controller.status().take
+            recordStart = since
             reload()
-        } else if !live && recording && !busy {
+        } else if !live && recording {
             recording = false; self.live = false; countdown = nil; recordStart = nil; takeNumber = nil; health = nil
             reload()
             Task { await restartMonitoring() }

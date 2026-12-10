@@ -185,8 +185,16 @@ public final class SnatchController: @unchecked Sendable {
     /// while a start is still opening devices, it waits for the start and stops that take. A take stopped before
     /// frame zero leaves nothing behind and throws `SnatchError.cancelled`.
     public func stop() async throws -> Stopped {
+        guard let stopped = try await stop(ifFolder: nil) else { throw SnatchError.capture("not recording") }
+        return stopped
+    }
+
+    /// Stops the take only if it is the one in `folder`; nil when another take (or none) is running. For timers
+    /// set for one take: checked and acted on in one step, so a timer can never stop the take after its own.
+    public func stop(ifFolder folder: String?) async throws -> Stopped? {
         while lock.withLock({ phase == .starting }) { try? await Task.sleep(for: .milliseconds(20)) }
-        let task: Task<Stopped, Error> = try lock.withLock {
+        let task: Task<Stopped, Error>? = try lock.withLock {
+            if let folder, activeTake?.folder.path != folder { return nil }
             if phase == .stopping, let t = stopTask { return t }
             guard phase == .recording, let s = session, let take = activeTake else { throw SnatchError.capture("not recording") }
             phase = .stopping
@@ -195,7 +203,7 @@ public final class SnatchController: @unchecked Sendable {
             stopTask = t
             return t
         }
-        return try await task.value
+        return try await task?.value
     }
 
     private func finish(_ s: TakeSession, _ take: (project: Project, number: Int, folder: URL)) async throws -> Stopped {

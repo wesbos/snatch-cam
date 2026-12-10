@@ -286,7 +286,7 @@ public final class MCPServer: @unchecked Sendable {
                 let folder = started.folder
                 let timer = Task { [controller] in
                     try? await Task.sleep(for: .seconds(max))
-                    guard !Task.isCancelled, controller.status().folder == folder, let s = try? await controller.stop() else { return }
+                    guard !Task.isCancelled, let s = try? await controller.stop(ifFolder: folder) else { return }
                     controller.processInBackground(folder: s.folder)
                 }
                 state.mutate { $0.autoStop?.cancel(); $0.autoStop = timer }
