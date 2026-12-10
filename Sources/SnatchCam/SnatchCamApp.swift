@@ -119,7 +119,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
         }
         Task {
-            _ = try? await controller.stop()
+            // There is no time to transcribe now: mark the take so the Takes list offers it, instead of it
+            // sitting there untranscribed with no reason.
+            if let s = try? await controller.stop(), let t = try? controller.library.take(folder: s.folder) {
+                try? controller.library.setPipeline(PipelineStatus.interrupted, take: t.id)
+            }
             await controller.stopMonitoring()
             reply()
         }

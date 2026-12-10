@@ -201,8 +201,8 @@ final class AppModel {
     /// Recover crashed takes, then start monitoring so previews and meters are live.
     func launch() async {
         await PowerAssertion.wakeDisplays(expecting: 1, timeout: 3)
-        // Nothing is transcribing yet in this process: anything marked as running was cut off when the app quit.
-        try? library.markInterruptedPipelines()
+        // Anything marked as running by a process that is gone was cut off. A live `snatch` CLI's work is left alone.
+        library.markAbandonedPipelines()
         // Keys saved by an earlier build trust only that program: re-save them so the app and CLI share them (once).
         if !snapshotting { Credentials.shareExistingKeys() }
         if !snapshotting { watchCards(); watchSleep() }
@@ -300,16 +300,6 @@ final class AppModel {
     func retryMonitoring() {
         monitorErrorDismissed = nil; monitorRetryDelay = 0; monitorRetryAt = nil
         Task { await restartMonitoring() }
-    }
-
-    func disarm(_ key: String) {
-        guard !recording, var p = project else { return }
-        p.scene.remove(key)
-        do {
-            try library.updateScene(p.scene, project: p.id)
-            project = p
-            Task { await restartMonitoring() }
-        } catch { fail(error) }
     }
 
     /// The permissions the armed sources need.
@@ -505,13 +495,10 @@ final class AppModel {
     /// Stop and mark the take bad in one go (⌥⌘B).
     func stopAsBad() {
         guard recording, !busy else { return }
-        let n = takeNumber
+        badOnStop = true
         toggleRecording()
-        Task {
-            while recording || busy { try? await Task.sleep(for: .milliseconds(50)) }
-            if let n, let p = project, let t = try? library.take(number: n, project: p.id) { rate(t, .bad) }
-        }
     }
+    private var badOnStop = false
 
     func switchProject(_ p: Project) {
         guard !recording else { message = "Stop recording first"; return }
@@ -559,12 +546,15 @@ final class AppModel {
                     message = s.problems.isEmpty ? String(format: "Take %03d saved · %@", s.take, duration(s.durationSeconds ?? 0))
                                                  : "Take \(s.take) saved with \(s.problems.count) problem\(s.problems.count == 1 ? "" : "s")"
                     if !s.problems.isEmpty { Telemetry.capture(message: message ?? "", problems: s.problems, "take") }
+                    // Rated before it is queued: the pipeline and the rating both rewrite the take's record.
+                    if badOnStop, let t = try? library.take(folder: s.folder) { setRating(t, .bad) }
                     controller.processInBackground(folder: s.folder)
                 } catch SnatchError.cancelled {
                     // Stopped during the countdown. The engine decides this from the take's own clock (was frame zero
                     // reached?), never from what the window happened to be showing, and it has already removed the take.
                     message = "Cancelled"; lastProblems = []
                 } catch { fail(error) }
+                badOnStop = false
                 recording = false; live = false; countdown = nil; recordStart = nil; takeNumber = nil; health = nil
                 reload()
                 await restartMonitoring()
