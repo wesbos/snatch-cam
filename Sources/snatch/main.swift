@@ -50,7 +50,8 @@ snatch — multi-source recorder
   snatch mcp [--standalone]                    MCP server on stdio (for Claude Code and other agents). Relays to the
                                               app when it is running; --standalone always runs its own recorder.
 
-  snatch selftest-drift [--clicks] [--ppm N]   dev: run the resampler against a simulated drifting device
+  snatch selftest-drift [--clicks] [--ppm N] [--no-dropout] [--jitter-ms MS]
+                                               dev: run the resampler against a simulated drifting device
   snatch tap-probe                             dev: count system-audio callbacks per 250 ms
   snatch monitor-test                          dev: monitor the scene, then record a 5 s take reusing the captures
 
@@ -113,9 +114,11 @@ case "permissions":
         || !CGPreflightScreenCaptureAccess() { exitStatus = 1 }
 
 case "project":
-    let lib = openLibrary()
     let sub = args.first ?? "show"
+    if sub == "-h" || sub == "--help" { print(usage); exit(0) }
+    guard ["new", "open", "list", "use", "show"].contains(sub) else { fail("unknown subcommand \"\(sub)\": snatch project new|open|list|use|show") }
     if !args.isEmpty { args.removeFirst() }
+    let lib = openLibrary()
     allow("project \(sub)", options: sub == "new" ? ["--folder"] : sub == "show" ? ["--project"] : [], positionals: ["new", "open", "use"].contains(sub) ? 1 : 0)
     switch sub {
     case "new":
@@ -178,7 +181,8 @@ case "record":
         if args.contains("--project") || args.contains("--no-post") { fail("--project and --no-post do not apply to `record --out` (it has no project and is never transcribed)") }
         let dir = URL(fileURLWithPath: out)
         // The writers replace files of the same name: never over an earlier take unless asked to.
-        if let existing = holdsATake(dir), !flag("--force") { fail("\(out) already holds a take (\(existing)); choose another folder, or pass --force to replace it") }
+        let replacing = holdsATake(dir)
+        if let replacing, !flag("--force") { fail("\(out) already holds a take (\(replacing)); choose another folder, or pass --force to replace it") }
         _ = flag("--force")
         await PowerAssertion.wakeDisplays()
         var scene = Scene()
@@ -187,6 +191,12 @@ case "record":
         let cfg: TakeConfig
         do { cfg = try scene.makeConfig(folder: dir, strict: true).0 } catch { fail("\(error)") }
         say(describe(scene))
+        if replacing != nil {
+            // Replaced means replaced: a SCREEN 2.mov the new scene doesn't write would otherwise sit beside the new
+            // take as if it belonged to it. To the Trash, not deleted, in case --force was a mistake; and only now,
+            // once the new take's sources are known to be valid.
+            do { try trashTakeFiles(in: dir) } catch { fail("could not clear \(out) for --force: \(error)") }
+        }
         let session = TakeSession(config: cfg)
         // A sleep mid-take is marked in it (the project path gets this from SnatchController).
         let sleepWatcher = SleepWatcher { session.noteSleep(waking: $0 == .didWake) }
@@ -232,7 +242,10 @@ case "record":
         } catch SnatchError.cancelled {
             if let current, current != project.id { try? lib.setCurrent(current) }
             say("cancelled before the take began; nothing was recorded"); exitStatus = 1
-        } catch { fail("\(error)") }
+        } catch {
+            if let current, current != project.id { try? lib.setCurrent(current) }
+            fail("\(error)")
+        }
     }
 
 case "takes":
@@ -273,14 +286,14 @@ case "take":
             guard readLine()?.lowercased().hasPrefix("y") == true else { print("not deleted"); exit(1) }
         }
         let where_ = attempt { try lib.trash(take: t) }
-        print("moved take \(n) to the Trash\(where_.map { ": \($0.path)" } ?? "")")
+        print(where_.map { "moved take \(n) to the Trash: \($0.path)" } ?? "take \(n)'s folder was already gone; removed it from the list")
     default: fail("snatch take show|rate|trash N")
     }
 
 case "transcribe":
+    allow("transcribe", flags: ["--all", "--missing"], options: ["--project", "--provider"], positionals: 1)
     let lib = openLibrary()
     let p = projectArg(lib)
-    allow("transcribe", flags: ["--all", "--missing"], options: ["--project", "--provider"], positionals: 1)
     let provider = option("--provider")
     var batch: [TakeRecord]?
     if flag("--all") { batch = attempt { try lib.takes(project: p.id) } }
@@ -308,9 +321,9 @@ case "transcribe":
 
 case "segments":
     // snatch segments N [--redo] [--provider ID]
+    allow("segments", flags: ["--redo"], options: ["--project", "--provider"], positionals: 1)
     let lib = openLibrary()
     let p = projectArg(lib)
-    allow("segments", flags: ["--redo"], options: ["--project", "--provider"], positionals: 1)
     let redo = flag("--redo"), provider = option("--provider")
     guard let n = args.first.flatMap(Int.init), let t = attempt({ try lib.take(number: n, project: p.id) }) else { fail("snatch segments N [--redo]") }
     let folder = URL(fileURLWithPath: t.folder)
@@ -330,9 +343,9 @@ case "import":
     // snatch import                 list clips on mounted camera cards for the current project
     // snatch import --matched       copy every clip that overlaps a take
     // snatch import NAME…           copy these clips (file names on the card)
+    allow("import", flags: ["--matched", "--all"], options: ["--project"], positionals: .max)
     let lib = openLibrary()
     let p = projectArg(lib)
-    allow("import", flags: ["--matched", "--all"], options: ["--project"], positionals: .max)
     let matchedOnly = flag("--matched"), listAll = flag("--all")
     let vols = ExternalMedia.cards()
     if vols.isEmpty { print("no camera cards mounted"); exit(0) }
@@ -514,6 +527,7 @@ case "mcp":
 
 case "monitor-test":
     // Dev: monitor the current scene, then record reusing the open captures.
+    allow("monitor-test")
     let c = SnatchController(library: openLibrary())
     var t = Date()
     do { try await c.startMonitoring() } catch { fail("\(error)") }
@@ -531,6 +545,7 @@ case "monitor-test":
     print(stopped.folder)
 
 case "tap-probe":
+    allow("tap-probe")
     await attemptAsync { try await tapProbe() }
 
 case "selftest-drift":

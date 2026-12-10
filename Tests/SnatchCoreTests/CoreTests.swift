@@ -1056,6 +1056,19 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     w = nil
 }
 
+@Test func trashingATakeWhoseFolderIsGoneDropsOnlyItsRow() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let t = try testTake(lib)
+    try FileManager.default.removeItem(atPath: t.folder)   // deleted by hand in the Finder
+    #expect(try lib.trash(take: t) == nil)
+    #expect(try lib.take(id: t.id) == nil)
+    // A take on a drive that is not mounted stays listed: its folder's parent is missing too.
+    let away = try testTake(lib)
+    try FileManager.default.removeItem(at: URL(fileURLWithPath: away.folder).deletingLastPathComponent())
+    #expect(throws: (any Error).self) { try lib.trash(take: away) }
+    #expect(try lib.take(id: away.id) != nil)
+}
+
 // MARK: - Recovery outcomes
 
 @Test func recoveryOnlyMarksATakeRecoveredWhenItWas() async throws {

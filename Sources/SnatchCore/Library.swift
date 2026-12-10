@@ -381,6 +381,12 @@ public final class Library: @unchecked Sendable {
     public func trash(take t: TakeRecord) throws -> URL? {
         // Its files are open and still growing: in the Trash it would be a broken take that can't be stopped properly.
         if isBeingRecorded(URL(fileURLWithPath: t.folder)) { throw SnatchError.capture("take \(t.number) is being recorded; stop it first") }
+        // Deleted by hand (or the folder was moved away): there is nothing to move, only the row to drop. A folder
+        // that is unreachable because its drive is gone is not this case: the take must stay listed.
+        if !FileManager.default.fileExists(atPath: t.folder), FileManager.default.fileExists(atPath: URL(fileURLWithPath: t.folder).deletingLastPathComponent().path) {
+            try deleteTakeRow(t.id)
+            return nil
+        }
         var trashed: NSURL?
         try FileManager.default.trashItem(at: URL(fileURLWithPath: t.folder), resultingItemURL: &trashed)
         try deleteTakeRow(t.id)

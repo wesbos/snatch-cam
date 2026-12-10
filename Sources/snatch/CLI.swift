@@ -123,6 +123,19 @@ func holdsATake(_ dir: URL) -> String? {
     return names.first { $0 == "take.json" || ["mov", "wav"].contains(($0 as NSString).pathExtension.lowercased()) }
 }
 
+/// Moves a take's files (take.json, movies, WAVs and the hidden files a take keeps) to the Trash, leaving anything else.
+func trashTakeFiles(in dir: URL) throws {
+    let fm = FileManager.default
+    for name in try fm.contentsOfDirectory(atPath: dir.path) where isTakeFile(name) {
+        try fm.trashItem(at: dir.appendingPathComponent(name), resultingItemURL: nil)
+    }
+}
+
+func isTakeFile(_ name: String) -> Bool {
+    ["take.json", "transcript.json", "transcript.txt", "summary.md", "segments.json", ".recovery.json", ".recovery.lock"].contains(name)
+        || ["mov", "wav"].contains((name as NSString).pathExtension.lowercased())
+}
+
 func printJSON<T: Encodable>(_ v: T) {
     let enc = JSONEncoder()
     enc.outputFormatting = [.prettyPrinted, .sortedKeys]
