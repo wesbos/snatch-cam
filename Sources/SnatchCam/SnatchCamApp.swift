@@ -23,7 +23,7 @@ struct SnatchCamApp: App {
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Switch Project…") { delegate.model?.showProjects = true }.keyboardShortcut("p")
-                Button(delegate.model?.showTakes == true ? "Hide Takes" : "Show Takes") { delegate.model?.showTakes.toggle() }.keyboardShortcut("t")
+                TakesCommand(model: delegate.model)
                 Button("Permissions…") { delegate.model?.showPermissions = true }
             }
             CommandMenu("Record") {
@@ -40,11 +40,7 @@ struct SnatchCamApp: App {
 
         // Takes popped out of the main window's drawer.
         Window("Takes", id: "takes") {
-            if let model = delegate.model {
-                TakesView(model: model, placement: .window)
-                    .frame(minWidth: 900, minHeight: 520)
-                    .onDisappear { if model.takesPlacement == .window { model.takesPlacement = .hidden } }
-            }
+            if let model = delegate.model { TakesWindow(model: model) }
         }
         .defaultSize(width: 1200, height: 760)
 
@@ -106,7 +102,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerHotKey()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !(model?.recording ?? false) }
+    /// Closing the last window quits, unless something is still running that quitting would cut off (a take, an
+    /// import, queued transcriptions): then the app stays in the menu bar, which has "Open Snatch Cam" and Quit.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !(model?.hasBackgroundWork ?? false) }
 
     /// Never quit with a take half-written: stop it first (files are fine either way, but this keeps the report).
     /// A stop already under way ("Saving…") is joined, not started again. If saving hangs, quit anyway after a
@@ -138,6 +136,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }, 1, &spec, nil, nil)
         let id = EventHotKeyID(signature: OSType(0x5245_4352), id: 1)  // 'RECR'
         RegisterEventHotKey(UInt32(kVK_ANSI_R), UInt32(cmdKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+    }
+}
+
+/// File › Show Takes (⌘T). With the main window closed there is no drawer to show them in, and nothing in a window
+/// to react to the change: they open in their own window, from here.
+struct TakesCommand: View {
+    var model: AppModel?
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Button(model?.takesVisible == true ? "Hide Takes" : "Show Takes") {
+            guard let model else { return }
+            if model.takesVisible { model.takesPlacement = .hidden }
+            else if model.mainWindowOpen { model.showTakes = true }
+            else { model.takesPlacement = .window; openWindow(id: "takes") }
+        }
+        .keyboardShortcut("t")
+    }
+}
+
+/// The Takes window's content. It closes itself when Takes are hidden or docked, since the main window (which
+/// otherwise does that) may be closed; docking then opens the main window to hold the drawer.
+struct TakesWindow: View {
+    @Bindable var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+    var body: some View {
+        TakesView(model: model, placement: .window)
+            .frame(minWidth: 900, minHeight: 520)
+            .onDisappear { if model.takesPlacement == .window { model.takesPlacement = .hidden } }
+            .onChange(of: model.takesPlacement) { _, new in
+                guard new != .window else { return }
+                if new == .drawer, !model.mainWindowOpen { openWindow(id: "main") }
+                dismissWindow(id: "takes")
+            }
     }
 }
 
@@ -235,7 +267,12 @@ struct MenuBarMenu: View {
             }
         }
         Button("Open Snatch Cam") { openWindow(id: "main"); NSApp.activate() }
-        Button("Takes…") { openWindow(id: "main"); model.showTakes = true; NSApp.activate() }
+        Button("Takes…") {
+            openWindow(id: "main"); model.showTakes = true
+            // A main window that is only now opening does not see the change it would open the Takes window on.
+            if model.takesPlacement == .window { openWindow(id: "takes") }
+            NSApp.activate()
+        }
         Divider()
         Button("Quit Snatch Cam") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }

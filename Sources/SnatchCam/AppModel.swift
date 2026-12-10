@@ -99,6 +99,13 @@ final class AppModel {
         get { takesPlacement != .hidden }
         set { takesPlacement = newValue ? (takesPrefersWindow ? .window : .drawer) : .hidden }
     }
+    /// The main window is on screen (it holds the drawer). False after it is closed: the app lives on in the menu bar
+    /// while a take, an import or a transcription is running.
+    var mainWindowOpen = false
+    /// Takes are really on screen: a drawer only counts while there is a main window to hold it.
+    var takesVisible: Bool { takesPlacement == .window || (takesPlacement == .drawer && mainWindowOpen) }
+    /// Work that closing the last window must not cut off.
+    var hasBackgroundWork: Bool { recording || busy || controller.isRecording || importProgress != nil || anyTranscribing }
     /// A take waiting for the user to confirm it goes to the Trash.
     var pendingTrash: TakeRecord?
     var showProjects = false

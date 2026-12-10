@@ -37,6 +37,8 @@ struct MainView: View {
             if new == .drawer { model.takesPrefersWindow = false }
             if old == .window && new != .window { dismissWindow(id: "takes") }
         }
+        .onAppear { model.mainWindowOpen = true }
+        .onDisappear { model.mainWindowOpen = false }
         .task {
             let a = CommandLine.arguments
             if let i = a.firstIndex(of: "--open"), i + 1 < a.count, a[i + 1] == "settings" { openSettings() }
