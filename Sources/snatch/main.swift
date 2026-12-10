@@ -290,8 +290,11 @@ case "import":
         }
         for s in pick {
             do {
-                let dest = try ExternalMedia.importClip(s, card: card, project: p, library: lib)
+                let dest = try await ExternalMedia.importClip(s, card: card, project: p, library: lib)
                 print("✓ \(s.clip.name) → \(dest.path)")
+                if s.take == nil {
+                    if let t = try? await PostTakePipeline(library: lib).transcribeClip(dest) { print("  transcript (\(t.provider)): \(t.text.prefix(100))") }
+                }
             } catch { print("✗ \(s.clip.name): \(error)") }
         }
     }

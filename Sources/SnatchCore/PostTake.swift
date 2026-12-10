@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// Values of TakeRecord.pipeline. Anything starting with "failed: " carries the error.
@@ -96,6 +97,30 @@ public final class PostTakePipeline: @unchecked Sendable {
 }
 
 extension PostTakePipeline {
+    /// Transcribes an imported clip on its own (b-roll, clips outside a take): `<clip>.transcript.json` / `.txt`
+    /// next to it, with the provider chosen in Settings.
+    @discardableResult
+    public func transcribeClip(_ clip: URL) async throws -> Transcript {
+        let wav = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-clip-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: wav) }
+        let samples = try ExternalSync.monoSamples(clip, rate: 16_000)
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        do {
+            let f = try AVAudioFile(forWriting: wav, settings: fmt.settings)
+            let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(max(1, samples.count)))!
+            b.frameLength = AVAudioFrameCount(samples.count)
+            samples.withUnsafeBufferPointer { if let base = $0.baseAddress { b.floatChannelData![0].update(from: base, count: samples.count) } }
+            try f.write(from: b)
+        }
+        var t = try await Self.transcriber(nil, library: library).transcribe(wav, language: language)
+        t.source = clip.lastPathComponent
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
+        let base = clip.deletingPathExtension()
+        try enc.encode(t).write(to: base.appendingPathExtension("transcript.json"), options: .atomic)
+        try (t.text + "\n").write(to: base.appendingPathExtension("transcript.txt"), atomically: true, encoding: .utf8)
+        return t
+    }
+
     /// Re-detects segments from the existing transcript (no new transcription).
     @discardableResult
     public func segment(_ take: TakeRecord, model preference: String? = nil) async throws -> TakeSegments {

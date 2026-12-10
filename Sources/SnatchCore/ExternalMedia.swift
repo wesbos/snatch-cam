@@ -41,6 +41,8 @@ public enum ExternalMedia {
         /// Seconds from the take's t0 to the clip's first frame (negative: the clip started first).
         public var offset: Double?
         public var imported: Bool
+        /// Chosen in the review sheet; guessed from the picture at import when nil.
+        public var shot: ExternalSync.ShotType?
     }
 
     static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
@@ -127,9 +129,18 @@ public enum ExternalMedia {
     /// take, and verifies the copy with SHA-256. The card is opened read-only.
     @discardableResult
     public static func importClip(_ s: Suggestion, card: Card, project: Project, library: Library,
-                                  progress: (@Sendable (Double) -> Void)? = nil) throws -> URL {
+                                  progress: (@Sendable (Double) -> Void)? = nil) async throws -> URL {
+        let shot: ExternalSync.ShotType
+        if let chosen = s.shot { shot = chosen } else { shot = await ExternalSync.classify(s.clip, matchedTake: s.take != nil) }
+        return try importClip(s, shot: shot, card: card, project: project, library: library, progress: progress)
+    }
+
+    /// Copies into `…/external/<camera>/<shot>/`; for a take, then lines the clip up by sound.
+    static func importClip(_ s: Suggestion, shot: ExternalSync.ShotType, card: Card, project: Project, library: Library,
+                           progress: (@Sendable (Double) -> Void)?) throws -> URL {
         let base = s.take.map { URL(fileURLWithPath: $0.folder) } ?? URL(fileURLWithPath: project.folder)
-        let dir = base.appendingPathComponent("external").appendingPathComponent(card.camera)
+        let sub = "external/\(card.camera)/\(shot.rawValue)"
+        let dir = base.appendingPathComponent(sub)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent(s.clip.name)
         let src = URL(fileURLWithPath: s.clip.path)
@@ -141,11 +152,19 @@ public enum ExternalMedia {
         if let t = s.take {
             let folder = URL(fileURLWithPath: t.folder)
             var m = try TakeManifest.load(folder)
-            let rel = "external/\(card.camera)/\(s.clip.name)"
-            m.files.removeAll { $0.name == rel }
+            let rel = "\(sub)/\(s.clip.name)"
+            m.files.removeAll { $0.name.hasSuffix("/\(s.clip.name)") && $0.external != nil }
             var f = TakeManifest.File(name: rel, kind: "video")
             f.external = card.camera
-            f.offset = s.offset
+            f.shot = shot.rawValue
+            // The cameras' clocks get within a second or two; the take's mic pins it to the sample.
+            let mic = m.files.first { $0.kind == "audio" && $0.source?.kind == .microphone }?.name ?? m.files.first { $0.kind == "audio" }?.name
+            if let mic, let clock = s.offset {
+                let r = ExternalSync.align(clip: dest, takeAudio: folder.appendingPathComponent(mic), clockOffset: clock)
+                f.offset = r.offset; f.syncMethod = r.method
+            } else {
+                f.offset = s.offset; f.syncMethod = "clock"
+            }
             m.files.append(f)
             try m.save(to: folder)
             _ = try library.indexTake(folder: folder, project: project)

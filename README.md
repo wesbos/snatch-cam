@@ -173,6 +173,12 @@ Plug in a camera or its card. A banner names the camera (an Insta360 card says w
 - Clips recorded during a take are pre-checked. They are copied into the take (`external/<camera>/`) and become another angle in Takes, lined up by the clips' clocks.
 - Other new clips are grouped by day. If checked, they go into `<project>/external/<camera>/`.
 - Every clip shows a thumbnail (from the camera's proxy). Select one and press **Space** to preview it in Quick Look.
+- Each clip's type (**talking head**, **second angle** or **b-roll**) is guessed from faces in a few frames, and can be changed in the sheet. Clips are filed in `external/<camera>/<type>/`.
+- **Sync:**
+  - The cameras' clocks only get within a second or two.
+  - Clips in a take are lined up to the take's mic by sound: a coarse loudness match, then a sample-accurate refine, searching ±15 s around the clock guess.
+  - `take.json` records the offset and whether it came from `audio` or the `clock`; an unclear match keeps the clock offset.
+- Clips outside a take are transcribed in the background (`<clip>.transcript.json` / `.txt`) with the provider from Settings.
 - Copies are verified with SHA-256 and the camera's `.lrv` proxy comes along.
 - **The card is only read**: nothing on it is renamed, marked or deleted. What's been imported is remembered in the library.
 

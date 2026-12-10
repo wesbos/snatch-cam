@@ -37,6 +37,8 @@ struct ImportView: View {
     @State private var chosen: Set<String> = []
     @State private var suggestions: [ExternalMedia.Suggestion] = []
     @State private var selected: String?
+    /// Guessed (or picked) shot type per clip; decides the folder it's filed in.
+    @State private var shots: [String: ExternalSync.ShotType] = [:]
     @State private var quickLook: URL?
     @Environment(\.dismiss) private var dismiss
 
@@ -81,7 +83,7 @@ struct ImportView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Import") {
-                    model.importClips(suggestions.filter { chosen.contains($0.id) })
+                    model.importClips(suggestions.filter { chosen.contains($0.id) }.map { var s = $0; s.shot = shots[$0.id]; return s })
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction).disabled(chosen.isEmpty)
@@ -119,6 +121,16 @@ struct ImportView: View {
                 }
             }
             Spacer()
+            Menu {
+                ForEach(ExternalSync.ShotType.allCases, id: \.self) { t in Button(t.title) { shots[s.id] = t } }
+            } label: {
+                Text(shots[s.id]?.title ?? "…").font(Theme.ui(11)).foregroundStyle(Theme.chipText)
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .tooltip("What this clip is (guessed from faces in the picture); it's filed under external/<camera>/<type>")
+            .task(id: s.id) {
+                if shots[s.id] == nil { shots[s.id] = await ExternalSync.classify(s.clip, matchedTake: s.take != nil) }
+            }
             if s.imported {
                 Label("Imported", systemImage: "checkmark").font(Theme.ui(11)).foregroundStyle(Theme.green)
             } else if let t = s.take {

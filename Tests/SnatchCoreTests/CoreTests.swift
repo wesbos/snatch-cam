@@ -351,3 +351,32 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     let segs = await Segmenter.segment(t, duration: 12, model: nil)
     #expect(segs.segments.count == 1 && segs.segments[0].kind == .silence)
 }
+
+@Test func externalClipSyncsByAudioNotClock() throws {
+    // A "speech-like" signal: random bursts of noise. The mic hears all of it; the clip starts 4.0 s in, quieter, with its own hiss.
+    var rng = SystemRandomNumberGenerator()
+    let rate = 48_000, total = 40 * rate
+    var signal = [Float](repeating: 0, count: total)
+    var i = 0
+    while i < total {
+        let len = Int.random(in: rate / 10...rate / 2, using: &rng), gap = Int.random(in: rate / 20...rate / 3, using: &rng)
+        let amp = Float.random(in: 0.1...0.6, using: &rng)
+        for j in i..<min(total, i + len) { signal[j] = amp * Float.random(in: -1...1, using: &rng) }
+        i += len + gap
+    }
+    func write(_ x: [Float], _ url: URL) throws {
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
+        let f = try AVAudioFile(forWriting: url, settings: fmt.settings)
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(x.count))!
+        b.frameLength = b.frameCapacity
+        x.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: x.count) }
+        try f.write(from: b)
+    }
+    let dir = tempDir()
+    let mic = dir.appendingPathComponent("MIC.wav"), clip = dir.appendingPathComponent("clip.wav")
+    try write(signal.map { $0 + Float.random(in: -0.01...0.01, using: &rng) }, mic)
+    try write(signal[(4 * rate)...].map { $0 * 0.5 + Float.random(in: -0.02...0.02, using: &rng) }, clip)
+    let r = ExternalSync.align(clip: clip, takeAudio: mic, clockOffset: 6.5)
+    #expect(r.method == "audio")
+    #expect(abs(r.offset - 4.0) < 0.005)
+}

@@ -280,13 +280,16 @@ final class AppModel {
         let lib = library, cards = cards
         Task.detached { [weak self] in
             var failed: [String] = []
+            var standalone: [URL] = []
             for s in chosen {
                 guard let card = cards.first(where: { s.clip.path.hasPrefix($0.volume.path) }) else { continue }
                 do {
-                    try ExternalMedia.importClip(s, card: card, project: project, library: lib) { p in
+                    let dest = try await ExternalMedia.importClip(s, card: card, project: project, library: lib) { p in
                         Task { @MainActor in self?.importProgress?[s.clip.path] = p }
                     }
                     await MainActor.run { self?.importDone.append(s.clip.path) }
+                    // Clips outside a take get their own transcript (a take already has its mic's).
+                    if s.take == nil { standalone.append(dest) }
                 } catch { failed.append("\(s.clip.name): \(error)") }
             }
             await MainActor.run {
@@ -295,8 +298,11 @@ final class AppModel {
                 self.refreshTakes()
                 let ok = chosen.count - failed.count
                 self.message = "Imported \(ok) clip\(ok == 1 ? "" : "s")" + (failed.isEmpty ? "" : ", \(failed.count) failed")
+                    + (standalone.isEmpty ? "" : " · transcribing \(standalone.count) in the background")
                 self.lastProblems = failed
             }
+            let pipeline = PostTakePipeline(library: lib)
+            for url in standalone { _ = try? await pipeline.transcribeClip(url) }
         }
     }
 

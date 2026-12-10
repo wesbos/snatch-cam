@@ -48,8 +48,12 @@ public struct TakeManifest: Codable, Sendable {
         public var embeddedAudio: [String] = []
         /// Imported from a camera that recorded on its own ("Insta360 Luna Ultra"); not recorded by this app.
         public var external: String?
-        /// For external clips: seconds from the take's t0 to the clip's first frame (from the clips' clocks).
+        /// For external clips: seconds from the take's t0 to the clip's first frame.
         public var offset: Double?
+        /// How `offset` was found: "audio" (matched to the take's mic) or "clock" (the cameras' clocks, ± seconds).
+        public var syncMethod: String?
+        /// "talking-head", "angle" or "b-roll".
+        public var shot: String?
 
         public init(name: String, kind: String, source: SourceInfo? = nil, embeddedAudio: [String] = []) {
             self.name = name; self.kind = kind; self.source = source; self.embeddedAudio = embeddedAudio
@@ -63,6 +67,8 @@ public struct TakeManifest: Codable, Sendable {
             embeddedAudio = try c.decodeIfPresent([String].self, forKey: .embeddedAudio) ?? []
             external = try c.decodeIfPresent(String.self, forKey: .external)
             offset = try c.decodeIfPresent(Double.self, forKey: .offset)
+            syncMethod = try c.decodeIfPresent(String.self, forKey: .syncMethod)
+            shot = try c.decodeIfPresent(String.self, forKey: .shot)
         }
     }
     public var version = 1
