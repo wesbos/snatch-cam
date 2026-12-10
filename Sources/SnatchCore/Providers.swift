@@ -444,6 +444,37 @@ enum HTTP {
     }
 }
 
+/// Waiting for a provider's job (AssemblyAI, Google) with an end: a job that never leaves "processing", or a
+/// response whose status field is missing or renamed, fails the take instead of holding the queue forever.
+enum Poll {
+    enum Step<T> { case done(T), pending, unknown(String) }
+
+    /// Tests bind a stand-in so no time passes.
+    @TaskLocal static var sleep: @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+
+    /// Calls `step` every `interval` seconds until it is done. Throws after `deadline` seconds of waiting, or when
+    /// the status is one this code does not know `maxUnknown` times in a row.
+    static func until<T>(_ who: String, every interval: Double, deadline: Double, maxUnknown: Int = 5,
+                         _ step: () async throws -> Step<T>) async throws -> T {
+        let started = Date()
+        var slept = 0.0, unknown = 0
+        while true {
+            try await sleep(interval)
+            slept += interval
+            switch try await step() {
+            case .done(let v): return v
+            case .pending: unknown = 0
+            case .unknown(let what):
+                unknown += 1
+                if unknown >= maxUnknown { throw SnatchError.writer("\(who): unexpected status \(what) \(unknown) times in a row; gave up") }
+            }
+            if max(slept, Date().timeIntervalSince(started)) >= deadline {
+                throw SnatchError.writer("\(who): still not finished after \(Int(deadline / 60)) min; gave up")
+            }
+        }
+    }
+}
+
 /// Splits audio into FLAC chunks for providers with upload limits, then joins the transcripts with time offsets.
 enum Chunked {
     static func transcribe(_ audio: URL, chunkSeconds: Double, name: String,
@@ -637,8 +668,8 @@ public struct AssemblyAITranscriber: TranscriptionProvider {
         if let language { body["language_code"] = language } else { body["language_detection"] = true }
         create.httpBody = try JSONSerialization.data(withJSONObject: body)
         guard let id = try HTTP.json(try await HTTP.send(create, "AssemblyAI"))["id"] as? String else { throw SnatchError.writer("AssemblyAI: no id") }
-        while true {
-            try await Task.sleep(for: .seconds(3))
+        // Usually done in a fraction of the audio's length: a quarter of an hour plus twice the length is "stuck".
+        return try await Poll.until("AssemblyAI", every: 3, deadline: 900 + 2 * (AudioPrep.seconds(of: flac) ?? 3600)) {
             let o = try HTTP.json(try await HTTP.send(request("transcript/\(id)"), "AssemblyAI"))
             switch o["status"] as? String {
             case "completed":
@@ -646,10 +677,11 @@ public struct AssemblyAITranscriber: TranscriptionProvider {
                     guard let t = w["text"] as? String, let s = w["start"] as? Double, let e = w["end"] as? Double else { return nil }
                     return .init(text: t, start: s / 1000, end: e / 1000)
                 }
-                return Transcript(provider: name, language: o["language_code"] as? String, durationSeconds: o["audio_duration"] as? Double,
-                                  source: audio.lastPathComponent, text: o["text"] as? String ?? "", words: words)
+                return .done(Transcript(provider: name, language: o["language_code"] as? String, durationSeconds: o["audio_duration"] as? Double,
+                                        source: audio.lastPathComponent, text: o["text"] as? String ?? "", words: words))
             case "error": throw SnatchError.writer("AssemblyAI: \(o["error"] as? String ?? "failed")")
-            default: continue
+            case "queued", "processing": return .pending
+            case let other: return .unknown(other.map { "\"\($0.prefix(40))\"" } ?? "(none)")
             }
         }
     }
@@ -723,11 +755,12 @@ public struct GoogleSpeechTranscriber: TranscriptionProvider {
             }
             // The operation name comes from the server: keep it one path component.
             let poll = Self.request("operations/" + (op.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? "-"), key: key)
-            while true {
-                try await Task.sleep(for: .seconds(2))
+            // A chunk is at most 4 minutes of audio.
+            return try await Poll.until("Google Speech", every: 2, deadline: 900) {
                 let o = try HTTP.json(try await HTTP.send(poll, "Google Speech"))
                 if let err = o["error"] as? [String: Any] { throw SnatchError.writer("Google Speech: \(err["message"] as? String ?? "failed")") }
-                guard o["done"] as? Bool == true else { continue }
+                // A running operation has its name and no "done"; anything else is not an operation.
+                guard o["done"] as? Bool == true else { return o["name"] is String ? .pending : .unknown("(no operation in the response)") }
                 let results = (o["response"] as? [String: Any])?["results"] as? [[String: Any]] ?? []
                 var text: [String] = [], words: [Transcript.Word] = []
                 func secs(_ v: Any?) -> Double { (v as? String).flatMap { Double($0.replacingOccurrences(of: "s", with: "")) } ?? 0 }
@@ -739,7 +772,7 @@ public struct GoogleSpeechTranscriber: TranscriptionProvider {
                         return .init(text: t, start: secs(w["startTime"]), end: secs(w["endTime"]))
                     }
                 }
-                return (text.joined(separator: " "), words, lang)
+                return .done((text.joined(separator: " "), words, lang))
             }
         }
     }

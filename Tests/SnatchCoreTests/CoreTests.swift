@@ -520,3 +520,181 @@ func response(_ req: URLRequest, _ code: Int, headers: [String: String] = [:]) -
     let cleaned = try #require(try lib.take(id: take.id)?.pipeline)
     #expect(cleaned.hasPrefix("failed: ") && !cleaned.contains(fakeKey))
 }
+
+/// A second of silence as a WAV, for providers that convert before uploading.
+func shortWav(_ dir: URL = tempDir(), seconds: Double = 1) throws -> URL {
+    let wav = dir.appendingPathComponent("MIC.wav")
+    let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+    let f = try AVAudioFile(forWriting: wav, settings: fmt.settings)
+    let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(16_000 * seconds))!
+    buf.frameLength = buf.frameCapacity
+    try f.write(from: buf)
+    return wav
+}
+
+@Test func pollingGivesUpInsteadOfLoopingForever() async throws {
+    let noSleep: @Sendable (Double) async throws -> Void = { _ in }
+    try await Poll.$sleep.withValue(noSleep) {
+        // A job that never leaves "processing".
+        let polls = Locked(0)
+        await #expect(throws: SnatchError.self) {
+            _ = try await Poll.until("Job", every: 3, deadline: 60) { () -> Poll.Step<Int> in polls.mutate { $0 += 1 }; return .pending }
+        }
+        #expect(polls.value == 20)
+        // A status this code does not know (renamed or missing field): an error after a few polls, well before the deadline.
+        polls.mutate { $0 = 0 }
+        do { _ = try await Poll.until("Job", every: 3, deadline: 3600) { () -> Poll.Step<Int> in polls.mutate { $0 += 1 }; return .unknown("\"paused\"") }; Issue.record("should throw") }
+        catch { #expect("\(error)".contains("paused")) }
+        #expect(polls.value == 5)
+        // Pending, then done.
+        polls.mutate { $0 = 0 }
+        let v = try await Poll.until("Job", every: 3, deadline: 60) { () -> Poll.Step<Int> in polls.mutate { $0 += 1; return $0 } >= 3 ? .done(7) : .pending }
+        #expect(v == 7)
+    }
+}
+
+@Test func providersWithStuckJobsFail() async throws {
+    let wav = try shortWav()
+    let noSleep: @Sendable (Double) async throws -> Void = { _ in }
+    // Google: the operation never becomes done. AssemblyAI: the status field is gone.
+    let stuck: HTTP.Transport = { req, _ in
+        let path = req.url!.path
+        let json = path.hasSuffix("/upload") ? #"{"upload_url":"https://cdn.example/x"}"# : path.hasSuffix("/transcript") ? #"{"id":"t1"}"#
+            : path.contains("/transcript/") ? #"{"state":"processing"}"# : #"{"name":"123"}"#
+        return (Data(json.utf8), response(req, 200))
+    }
+    try await Poll.$sleep.withValue(noSleep) {
+        try await HTTP.$transport.withValue(stuck) {
+            do { _ = try await GoogleSpeechTranscriber(key: fakeKey, model: "latest_long").transcribe(wav, language: "en"); Issue.record("should throw") }
+            catch { #expect("\(error)".contains("still not finished"), "\(error)") }
+            do { _ = try await AssemblyAITranscriber(key: fakeKey, model: "universal").transcribe(wav, language: "en"); Issue.record("should throw") }
+            catch { #expect("\(error)".contains("unexpected status"), "\(error)") }
+        }
+    }
+}
+
+@Test func deadlineStopsWorkThatNeverFinishes() async throws {
+    let started = Date()
+    do { _ = try await Deadline.run(seconds: 0.1, "job") { try await Task.sleep(for: .seconds(60)); return 1 }; Issue.record("should throw") }
+    catch { #expect("\(error)".contains("took longer")) }
+    // Work that ignores cancellation is abandoned, not awaited.
+    await #expect(throws: SnatchError.self) { _ = try await Deadline.run(seconds: 0.1, "job") { Thread.sleep(forTimeInterval: 3); return 1 } }
+    #expect(Date().timeIntervalSince(started) < 2)
+    #expect(try await Deadline.run(seconds: 5, "job") { 42 } == 42)
+    // Cancelling the caller cancels the work and returns at once.
+    let outer = Task { try await Deadline.run(seconds: 60, "job") { try await Task.sleep(for: .seconds(60)); return 1 } }
+    outer.cancel()
+    await #expect(throws: CancellationError.self) { _ = try await outer.value }
+    #expect(Date().timeIntervalSince(started) < 2)
+}
+
+/// Holds transcriptions until released, and counts them.
+final class Gate: @unchecked Sendable {
+    let runs = Locked(0)
+    private let open = Locked(false)
+    func release() { open.mutate { $0 = true } }
+    func transcriber() -> FakeTranscriber {
+        FakeTranscriber(run: { [self] in
+            runs.mutate { $0 += 1 }
+            while !open.value { try await Task.sleep(for: .milliseconds(5)) }
+            return Transcript(provider: "fake", source: "MIC.wav", text: "", words: [])
+        })
+    }
+}
+
+func waitUntil(_ what: @autoclosure () -> Bool) async throws {
+    for _ in 0..<1000 where !what() { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(what())
+}
+
+@Test func queuingATakeTwiceRunsItOnce() async throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let a = try testTake(lib), b = try testTake(lib)
+    let controller = SnatchController(library: lib)
+    let gate = Gate()
+    controller.pipeline.providers = (gate.transcriber(), nil)
+    // Two callers handed the result of the same stop both queue the take; so does a batch that includes it.
+    controller.processInBackground(folder: a.folder)
+    controller.processInBackground(folder: a.folder)
+    controller.processInBackground(folder: b.folder)
+    #expect(controller.pipeline.enqueue(folder: a.folder) == false)
+    #expect(controller.pipeline.enqueue(folder: b.folder) == false)
+    try await waitUntil(gate.runs.value == 1)
+    #expect(try lib.take(id: a.id)?.pipeline == PipelineStatus.transcribing)
+    #expect(try lib.take(id: b.id)?.pipeline == PipelineStatus.queued)
+    // A direct run (MCP's transcribe_take) of a take that is queued or running is refused and leaves its status alone.
+    await #expect(throws: SnatchError.self) { _ = try await controller.pipeline.process(a) }
+    await #expect(throws: SnatchError.self) { _ = try await controller.pipeline.process(b) }
+    #expect(try lib.take(id: a.id)?.pipeline == PipelineStatus.transcribing)
+    #expect(try lib.take(id: b.id)?.pipeline == PipelineStatus.queued)
+    gate.release()
+    await controller.waitForBackgroundWork()
+    #expect(gate.runs.value == 2)
+    #expect(try lib.take(id: a.id)?.pipeline == PipelineStatus.noSpeech)
+    #expect(try lib.take(id: b.id)?.pipeline == PipelineStatus.noSpeech)
+    // Once finished, a take can be queued again (re-transcribe).
+    #expect(controller.pipeline.enqueue(folder: a.folder))
+    await controller.waitForBackgroundWork()
+    #expect(gate.runs.value == 3)
+    #expect(!controller.pipeline.isBusy(folder: a.folder))
+}
+
+@Test func aStuckTakeTimesOutAndTheNextOneRuns() async throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let a = try testTake(lib), b = try testTake(lib)
+    let pipeline = PostTakePipeline(library: lib)
+    let n = Locked(0)
+    pipeline.providers = (FakeTranscriber(run: {
+        if n.mutate({ $0 += 1; return $0 }) == 1 { try await Task.sleep(for: .seconds(600)) }  // the first take's provider never answers
+        return Transcript(provider: "fake", source: "MIC.wav", text: "", words: [])
+    }), nil)
+    pipeline.deadline = { _ in 0.2 }
+    pipeline.enqueue(folder: a.folder)
+    pipeline.enqueue(folder: b.folder)
+    await pipeline.waitForQueue()
+    let failed = try #require(try lib.take(id: a.id)?.pipeline)
+    #expect(failed.hasPrefix(PipelineStatus.failedPrefix) && failed.contains("took longer"))
+    #expect(try lib.take(id: b.id)?.pipeline == PipelineStatus.noSpeech)
+}
+
+@Test func queuedAndRunningTakesCanBeCancelled() async throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let a = try testTake(lib), b = try testTake(lib), c = try testTake(lib)
+    let pipeline = PostTakePipeline(library: lib)
+    let gate = Gate()
+    pipeline.providers = (gate.transcriber(), nil)
+    for t in [a, b, c] { pipeline.enqueue(folder: t.folder) }
+    try await waitUntil(gate.runs.value == 1)
+    // Waiting: leaves the queue at once and can be queued again.
+    #expect(pipeline.cancel(folder: b.folder))
+    #expect(try lib.take(id: b.id)?.pipeline == PipelineStatus.interrupted)
+    #expect(!pipeline.isBusy(folder: b.folder))
+    // Running: stopped, marked interrupted (not failed), and the queue moves on.
+    #expect(pipeline.cancel(folder: a.folder))
+    try await waitUntil(gate.runs.value == 2)
+    #expect(try lib.take(id: a.id)?.pipeline == PipelineStatus.interrupted)
+    gate.release()
+    await pipeline.waitForQueue()
+    #expect(try lib.take(id: c.id)?.pipeline == PipelineStatus.noSpeech)
+    #expect(gate.runs.value == 2)
+    #expect(pipeline.cancel(folder: a.folder) == false)
+}
+
+@Test func pipelinesOfDeadProcessesAreMarkedInterrupted() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let dead = try testTake(lib), live = try testTake(lib), idle = try testTake(lib)
+    // A pid that existed and is gone.
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/true"); try p.run(); p.waitUntilExit()
+    try lib.setPipeline(PipelineStatus.transcribing, take: dead.id); lib.setPipelineOwner(p.processIdentifier, take: dead.id)
+    try lib.setPipeline(PipelineStatus.transcribing, take: live.id); lib.setPipelineOwner(1, take: live.id)  // launchd: always alive
+    try lib.setPipeline(PipelineStatus.done, take: idle.id); lib.setPipelineOwner(p.processIdentifier, take: idle.id)
+    #expect(lib.markAbandonedPipelines() == 1)
+    #expect(try lib.take(id: dead.id)?.pipeline == PipelineStatus.interrupted)
+    #expect(try lib.take(id: live.id)?.pipeline == PipelineStatus.transcribing)
+    #expect(try lib.take(id: idle.id)?.pipeline == PipelineStatus.done)
+    #expect(lib.pipelineOwner(take: dead.id) == nil && lib.pipelineOwner(take: live.id) == 1)
+    // A take another live process is transcribing is not started a second time here, and keeps its status.
+    let pipeline = PostTakePipeline(library: lib)
+    #expect(pipeline.enqueue(folder: live.folder) == false)
+    #expect(try lib.take(id: live.id)?.pipeline == PipelineStatus.transcribing)
+}

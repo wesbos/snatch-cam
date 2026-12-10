@@ -212,6 +212,10 @@ enum SummaryPrompt {
 // MARK: - Audio prep
 
 enum AudioPrep {
+    static func seconds(of audio: URL) -> Double? {
+        (try? AVAudioFile(forReading: audio)).map { Double($0.length) / $0.processingFormat.sampleRate }
+    }
+
     /// The audio as consecutive 16 kHz mono FLAC files of at most `seconds` each, with each chunk's start offset.
     static func speechFLACChunks(from src: URL, seconds: Double, in dir: URL) throws -> [(url: URL, offset: Double, duration: Double)] {
         let whole = dir.appendingPathComponent("all.flac")
