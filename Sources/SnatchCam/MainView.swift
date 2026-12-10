@@ -102,7 +102,37 @@ struct Sidebar: View {
         Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(Theme.muted)
             .frame(height: 28).padding(.leading, 16).padding(.top, 10)
             .help(label).accessibilityLabel(label)
-        ForEach(sources, id: \.id) { s in SourceRow(model: model, source: s) }
+        ForEach(sources.filter { !model.isHidden($0) }, id: \.id) { s in SourceRow(model: model, source: s) }
+        let hidden = sources.filter { model.isHidden($0) }
+        if !hidden.isEmpty { HiddenSources(model: model, sources: hidden) }
+    }
+}
+
+/// "+ 2 hidden" under a group; opens a list to show them again.
+struct HiddenSources: View {
+    @Bindable var model: AppModel
+    let sources: [SourceInfo]
+    @State private var open = false
+    var body: some View {
+        Button { open = true } label: {
+            Text("+ \(sources.count) hidden").font(Theme.ui(10)).foregroundStyle(Theme.faint)
+                .padding(.leading, 44).frame(height: 18).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $open, arrowEdge: .trailing) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Hidden").font(Theme.ui(11, .semibold)).foregroundStyle(Theme.muted).padding(.bottom, 4)
+                ForEach(sources, id: \.id) { s in
+                    HStack(spacing: 10) {
+                        Text(SourceRow.shortName(s)).font(Theme.ui(12)).lineLimit(1)
+                        Spacer(minLength: 16)
+                        Button("Show") { model.setHidden(s, false); if sources.count == 1 { open = false } }.controlSize(.small)
+                    }
+                    .frame(minHeight: 26)
+                }
+            }
+            .padding(12).frame(minWidth: 240)
+        }
     }
 }
 
@@ -160,6 +190,11 @@ struct SourceRow: View {
             }
             .frame(minHeight: 32)
             .help(source.unavailable.map { "\($0): it's listed, but sends no video until it's open" } ?? "")
+            .contextMenu {
+                Button("Hide \(shortName)") { model.setHidden(source, true) }
+                    .disabled(armed)
+                if armed { Text("Disarm it to hide it") }
+            }
             if let o = output, o.isVideo, !model.scene.audios.isEmpty {
                 AudioRoute(model: model, video: o).padding(.leading, 28).padding(.bottom, 6)
             }

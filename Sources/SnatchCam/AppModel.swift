@@ -210,6 +210,22 @@ final class AppModel {
     /// Which connected device each output is using now.
     var resolved: [String: SnatchCore.Scene.Match] { scene.resolve(catalog: catalog) }
 
+    // MARK: Hidden inputs
+
+    /// Inputs the user never uses, by kind and name (stable across reconnects and USB ports).
+    var hiddenSources: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "hiddenSources") ?? []) {
+        didSet { UserDefaults.standard.set(Array(hiddenSources).sorted(), forKey: "hiddenSources") }
+    }
+
+    static func hideKey(_ s: SourceInfo) -> String { "\(s.kind.rawValue):\(s.name)" }
+
+    /// Armed inputs always show, even if hidden.
+    func isHidden(_ s: SourceInfo) -> Bool { hiddenSources.contains(Self.hideKey(s)) && !isArmed(s) }
+
+    func setHidden(_ s: SourceInfo, _ hidden: Bool) {
+        if hidden { hiddenSources.insert(Self.hideKey(s)) } else { hiddenSources.remove(Self.hideKey(s)) }
+    }
+
     /// The scene as it will record now: only devices that are here.
     var connectedScene: SnatchCore.Scene {
         var sc = scene

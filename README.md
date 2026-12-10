@@ -23,7 +23,7 @@ open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + 
 ```
 
 **Main window:**
-- Sources are listed on the left. Click the circle to arm one. Hover an armed source and click **⋯** for its settings: name, codec, bitrate, fps, size, bit depth.
+- Sources are listed on the left. Click the circle to arm one. Right-click an input to hide it; "+ N hidden" under a group shows them again. Hover an armed source and click **⋯** for its settings: name, codec, bitrate, fps, size, bit depth.
 - Previews are live before you record. Record reuses the open devices, so a take starts in under a second. The camera tile has grid overlays (thirds, centre, safe).
 - The footer has labelled meters, Record, a timer, the size of 10 minutes with the current outputs (hover for each file, and time left on the disk), and health. While recording it shows the disk time left at the real data rate.
 
