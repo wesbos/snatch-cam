@@ -801,7 +801,7 @@ struct Filmstrip: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in dragging = true; scrub(Double(v.location.x / max(g.size.width, 1)) * duration) }
                 .onEnded { _ in dragging = false; scrub(nil) })
-            .onHover { inside in if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+            .hoverCursor(.resizeLeftRight)
         }
         .frame(height: 40)
         .clipShape(RoundedRectangle(cornerRadius: 4))

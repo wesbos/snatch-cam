@@ -7,6 +7,11 @@ struct MainView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
+    @State private var windowHeight: CGFloat = 0
+
+    /// The tallest the drawer may be in this window: the header, footer and a strip of previews stay. The saved
+    /// height is the user's choice and is kept; a small window only shows less of it.
+    var drawerLimit: Double { windowHeight > 0 ? max(220, Double(windowHeight) - 38 - 64 - 9 - 180) : 900 }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,12 +30,13 @@ struct MainView: View {
                 }
             }
             if model.takesPlacement == .drawer {
-                DrawerHandle(height: $model.drawerHeight)
-                TakesView(model: model, placement: .drawer).frame(height: model.drawerHeight)
+                DrawerHandle(height: $model.drawerHeight, limit: drawerLimit)
+                TakesView(model: model, placement: .drawer).frame(height: min(model.drawerHeight, drawerLimit))
             }
             Footer(model: model)
         }
         .background(Theme.bg)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
         .ignoresSafeArea(.container, edges: .top)   // the header is the title bar
         .onChange(of: model.takesPlacement) { old, new in
             if new == .window { openWindow(id: "takes"); model.takesPrefersWindow = true }
@@ -302,7 +308,7 @@ struct Previews: View {
                     HStack(spacing: 10) {
                         Image(systemName: "mic.slash.fill").font(.system(size: 16, weight: .semibold))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(m.device) (\(m.name)) hasn't heard anything since this take started").font(Theme.ui(13, .semibold))
+                            Text("\(m.device) (\(m.name)) hasn't heard anything yet").font(Theme.ui(13, .semibold))
                             Text("Wrong mic, muted, or gain down?").font(Theme.ui(11))
                         }
                     }
@@ -439,7 +445,8 @@ struct PreviewTile: View {
             let cam = model.resolved[o.key]?.source
             return "\(cam.map { SourceRow.resolution(Self.longEdge($0.detail)) } ?? "") · \(codec)"
         }
-        let size = o.size.map { "\($0[0])×\($0[1])" } ?? (o.maxLongEdge.map { "≤\($0)" } ?? "native")
+        // A stored size of the wrong length is ignored (as the encoder does), not indexed.
+        let size = o.size.flatMap { $0.count == 2 ? "\($0[0])×\($0[1])" : nil } ?? (o.maxLongEdge.map { "≤\($0)" } ?? "native")
         return "\(size) · \(o.fps) · \(codec)"
     }
 
@@ -668,6 +675,8 @@ struct MessageBar: View {
 /// Drag to resize the takes drawer.
 struct DrawerHandle: View {
     @Binding var height: Double
+    /// What fits in the window now.
+    var limit: Double = 900
     @State private var start: Double?
     var body: some View {
         ZStack {
@@ -677,11 +686,12 @@ struct DrawerHandle: View {
         .frame(height: 9).frame(maxWidth: .infinity)
         .background(Theme.panel)
         .contentShape(Rectangle())
-        .onHover { $0 ? NSCursor.resizeUpDown.push() : NSCursor.pop() }
+        .hoverCursor(.resizeUpDown)
         .gesture(DragGesture(coordinateSpace: .global)
             .onChanged { g in
-                if start == nil { start = height }
-                height = min(900, max(220, (start ?? height) - g.translation.height))
+                // From the height on screen, which a small window may have made less than the saved one.
+                if start == nil { start = min(height, limit) }
+                height = min(900, limit, max(220, (start ?? height) - g.translation.height))
             }
             .onEnded { _ in start = nil })
         .tooltip("Drag to resize")

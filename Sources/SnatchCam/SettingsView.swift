@@ -213,7 +213,7 @@ private struct ProviderRow: View {
     func field(_ label: String, text: Binding<String>, placeholder: String) -> some View {
         HStack(spacing: 8) {
             Text(label).font(Theme.ui(11)).foregroundStyle(Theme.muted).frame(width: 118, alignment: .leading)
-            TextField(placeholder, text: text).textFieldStyle(.roundedBorder).font(Theme.mono(11)).controlSize(.small)
+            DraftField(placeholder: placeholder, text: text)
         }
     }
 
@@ -246,5 +246,31 @@ private struct ProviderRow: View {
             case .failure(let e): check = .failed("\(e)")
             }
         }
+    }
+}
+
+/// A text field that hands its text on when typing pauses, on Return and when it goes away. Every change to the
+/// settings is written to the library database and makes the Takes list recompute: not once per keystroke.
+private struct DraftField: View {
+    let placeholder: String
+    @Binding var text: String
+    @State private var draft = ""
+    @State private var pending: Task<Void, Never>?
+
+    var body: some View {
+        TextField(placeholder, text: $draft).textFieldStyle(.roundedBorder).font(Theme.mono(11)).controlSize(.small)
+            .onAppear { draft = text }
+            .onChange(of: text) { if pending == nil, text != draft { draft = text } }
+            .onChange(of: draft) {
+                pending?.cancel()
+                pending = Task { try? await Task.sleep(for: .milliseconds(500)); if !Task.isCancelled { commit() } }
+            }
+            .onSubmit(commit)
+            .onDisappear(perform: commit)
+    }
+
+    private func commit() {
+        pending?.cancel(); pending = nil
+        if text != draft { text = draft }
     }
 }

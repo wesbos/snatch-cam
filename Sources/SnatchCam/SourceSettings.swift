@@ -8,6 +8,7 @@ struct SourceSettings: View {
     @State private var name = ""
     @State private var savingPreset = false
     @State private var presetName = ""
+    @State private var deletingPreset: EncodingPreset?
 
     var output: SceneOutput? { model.scene[key] }
 
@@ -67,13 +68,22 @@ struct SourceSettings: View {
                 Button("Save Current as Preset…") { presetName = ""; savingPreset = true }
                 if !saved.isEmpty {
                     Menu("Delete Preset") {
-                        ForEach(saved) { p in Button(p.name) { EncodingPreset.saved.removeAll { $0.id == p.id } } }
+                        ForEach(saved) { p in Button(p.name + "…") { deletingPreset = p } }
                     }
                 }
             } label: {
                 Text(current?.name ?? "Custom").font(Theme.ui(12, .medium))
             }
             .menuStyle(.borderlessButton).fixedSize()
+            .alert("Delete the preset “\(deletingPreset?.name ?? "")”?", isPresented: Binding(get: { deletingPreset != nil }, set: { if !$0 { deletingPreset = nil } })) {
+                Button("Delete", role: .destructive) {
+                    if let p = deletingPreset { EncodingPreset.saved.removeAll { $0.id == p.id } }
+                    deletingPreset = nil
+                }
+                Button("Cancel", role: .cancel) { deletingPreset = nil }
+            } message: {
+                Text("Outputs that use it keep their settings.")
+            }
             Spacer()
         }
         .alert("Save preset", isPresented: $savingPreset) {
@@ -157,8 +167,8 @@ struct SourceSettings: View {
             Segmented(options: [("30 fps", Int32(30)), ("60 fps", 60)], value: o.fps) { f in update { $0.fps = f } }
         }
         row("Size") {
-            Segmented(options: sizeOptions(o), value: o.maxLongEdge ?? 0) { k in
-                update { $0.size = nil; $0.maxLongEdge = k == 0 ? nil : k }
+            Segmented(options: sizeOptions(o), value: sizeValue(o)) { k in
+                if k >= 0 { update { $0.size = nil; $0.maxLongEdge = k == 0 ? nil : k } }
             }
         }
         row("Depth") {
@@ -182,13 +192,28 @@ struct SourceSettings: View {
         }
     }
 
-    /// Long-edge choices from the display's native size: native, 3840, 2560.
+    /// Long-edge choices from the display's native size: native, 3840, 2560. Plus what the scene holds when it is
+    /// none of those (set from the CLI or by an agent): another long edge, or an exact size (-1).
     func sizeOptions(_ o: SceneOutput) -> [(String, Int)] {
-        let n = PreviewTile.longEdge(model.resolved[o.key]?.source.detail ?? o.source.detail)
+        let n = nativeLongEdge(o)
         var opts: [(String, Int)] = [("Native", 0)]
         for e in [3840, 2560] where n == 0 || e < n { opts.append(("\(e)", e)) }
+        let v = sizeValue(o)
+        if v > 0, !opts.contains(where: { $0.1 == v }) { opts.append(("\(v)", v)) }
+        if v == -1, let s = o.size { opts.append(("\(s[0])×\(s[1])", -1)) }
         return opts
     }
+
+    /// The segment that is on. A long-edge limit the display does not exceed (the default 3840 on a 4K or smaller
+    /// display) records at native size, so that is what is lit.
+    func sizeValue(_ o: SceneOutput) -> Int {
+        if let s = o.size, s.count == 2 { return -1 }
+        let n = nativeLongEdge(o)
+        guard let e = o.maxLongEdge, n == 0 || e < n else { return 0 }
+        return e
+    }
+
+    func nativeLongEdge(_ o: SceneOutput) -> Int { PreviewTile.longEdge(model.resolved[o.key]?.source.detail ?? o.source.detail) }
 
     func bitrateRow(_ bps: Int, set: @escaping (Int) -> Void) -> some View {
         row("Bitrate") {

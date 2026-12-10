@@ -41,16 +41,17 @@ final class AppModel {
     /// Armed mics that haven't heard anything yet (no peak above `heardLevel` since they started). Quiet stretches
     /// are normal; a mic that has never picked up a voice is the wrong one, muted, or has no gain.
     var unheardMics: [(name: String, device: String)] = []
-    /// Mic output names that have heard something since monitoring (re)started.
+    /// Mic output names that have heard something since their captures were opened (monitoring included: a take
+    /// that reuses the monitoring captures keeps what they heard).
     @ObservationIgnored private var heard: Set<String> = []
-    @ObservationIgnored private var heardSession: ObjectIdentifier?
+    /// The session `heard` is about. Weak, not an ObjectIdentifier: a new session can be allocated at the address of
+    /// the one just closed, and would inherit "heard".
+    @ObservationIgnored private weak var heardSession: TakeSession?
     /// A voice near a mic peaks well above this; room noise and a far-off voice stay below it.
     static let heardLevel = -40.0
 
     private func updateUnheardMics() {
-        guard let session = controller.liveSession else { if !unheardMics.isEmpty { unheardMics = [] }; return }
-        // New devices (scene change, restart): start over.
-        if heardSession != ObjectIdentifier(session) { heardSession = ObjectIdentifier(session); heard = [] }
+        guard controller.liveSession != nil else { if !unheardMics.isEmpty { unheardMics = [] }; return }
         let list = connectedScene.audios.filter { $0.kind == .microphone && !heard.contains($0.name) }
             .map { (name: $0.name, device: SourceRow.shortName(resolved[$0.key]?.source ?? $0.source)) }
         if list.map(\.name) != unheardMics.map(\.name) { unheardMics = list }
@@ -600,8 +601,11 @@ final class AppModel {
                 if let pb = s.latestFrame(v.name) { frames[v.key] = image(pb, maxWidth: width) }
             }
         }
+        // New captures (scene change, restart, none): what the old ones heard says nothing about these.
+        let session = controller.liveSession
+        if heardSession !== session { heardSession = session; heard = [] }
         // Meters: fast, with a ~20 dB/s fall so peaks stay readable.
-        if let peaks = controller.liveSession?.meterPeaks() {
+        if let peaks = session?.meterPeaks() {
             for (k, v) in peaks { meters[k] = max(v, (meters[k] ?? -120) - 20.0 / 12) }
             for (k, v) in peaks where v > Self.heardLevel { heard.insert(k) }
         } else { meters = [:] }

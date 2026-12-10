@@ -172,7 +172,9 @@ struct ClipThumb: View {
             // .lrv is an MP4 under another name: AVFoundation reads it through a copy-free symlink with an .mp4 name.
             var url = URL(fileURLWithPath: clip.path)
             if let proxy = clip.proxy {
-                let link = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-thumb-\(abs(proxy.hashValue)).mp4")
+                // Named from the path itself (FNV-1a): `hashValue` is seeded per process, so every launch left new links.
+                let hash = proxy.utf8.reduce(UInt64(0xcbf2_9ce4_8422_2325)) { ($0 ^ UInt64($1)) &* 0x100_0000_01b3 }
+                let link = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-thumb-\(String(hash, radix: 16)).mp4")
                 if (try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == nil {
                     try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: URL(fileURLWithPath: proxy))
                 }

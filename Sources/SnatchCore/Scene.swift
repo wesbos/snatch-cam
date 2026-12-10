@@ -329,16 +329,8 @@ public struct Scene: Codable, Sendable {
     // MARK: Summary
 
     /// Estimated storage per hour (video bitrates + 24-bit 48 kHz audio, in WAVs and embedded copies).
-    public var gigabytesPerHour: Double {
-        var bps = 0.0
-        for v in videos {
-            if v.isProRes { bps += v.kind == .camera ? (v.codec == .proresProxy ? 140_000_000 : 300_000_000) : 0 }
-            else { bps += Double(v.bitrate) }
-            bps += Double(v.audio.count) * 48_000 * 24 * 2
-        }
-        bps += Double(audios.count) * 48_000 * 24 * 2
-        return bps / 8 * 3600 / 1e9
-    }
+    /// The same estimate as the footer's: ProRes (displays included, which used to count as nothing) by size and rate.
+    public var gigabytesPerHour: Double { estimatedBytesPerSecond * 3600 / 1e9 }
 
     public var isEmpty: Bool { outputs.isEmpty }
 

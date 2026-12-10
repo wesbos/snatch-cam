@@ -91,20 +91,27 @@ public enum SourceCatalog {
         return (IORegistryEntryCreateCFProperty(entry, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool) ?? false
     }
 
-    /// Virtual cameras are always "connected" but only send frames while their app runs.
-    static let virtualCameraApps: [(match: String, app: String, bundles: [String])] = [
-        ("OBS", "OBS", ["com.obsproject.obs-studio"]),
-        ("Elgato", "Camera Hub", ["com.elgato.CameraHub"]),
-        ("Insta360", "Insta360 Link Controller", ["com.insta360.linkcontroller", "com.insta360.InsightStudio"]),
-        ("Camo", "Camo", ["com.reincubate.macos.cam"]),
-        ("mmhmm", "mmhmm", ["app.mmhmm.app"]),
-        ("Snap Camera", "Snap Camera", ["com.snap.SnapCamera"]),
-        ("Ecamm", "Ecamm Live", ["com.ecamm.EcammLive"]),
+    /// Virtual cameras are always "connected" but only send frames while their app runs. `softwareOnly`: the maker
+    /// sells no cameras, so any camera carrying the name is its app's. The others make real cameras too (Elgato
+    /// Facecam, Insta360 Link 2; "OBSBOT" starts with "OBS"): only a name that says "virtual" is the app's.
+    static let virtualCameraApps: [(match: String, app: String, bundles: [String], softwareOnly: Bool)] = [
+        ("OBS", "OBS", ["com.obsproject.obs-studio"], false),
+        ("Elgato", "Camera Hub", ["com.elgato.CameraHub"], false),
+        ("Insta360", "Insta360 Link Controller", ["com.insta360.linkcontroller", "com.insta360.InsightStudio"], false),
+        ("Camo", "Camo", ["com.reincubate.macos.cam"], true),
+        ("mmhmm", "mmhmm", ["app.mmhmm.app"], true),
+        ("Snap Camera", "Snap Camera", ["com.snap.SnapCamera"], true),
+        ("Ecamm", "Ecamm Live", ["com.ecamm.EcammLive"], true),
     ]
 
+    /// The app a camera of this name needs running, when the name is a virtual camera's.
+    static func virtualCameraApp(_ name: String) -> (match: String, app: String, bundles: [String], softwareOnly: Bool)? {
+        let saysVirtual = name.localizedCaseInsensitiveContains("virtual")
+        return virtualCameraApps.first { saysVirtual ? name.localizedCaseInsensitiveContains($0.match) : $0.softwareOnly && name.hasPrefix($0.match) }
+    }
+
     static func virtualCameraAppMissing(_ name: String) -> String? {
-        guard name.localizedCaseInsensitiveContains("virtual") || virtualCameraApps.contains(where: { name.hasPrefix($0.match) && name != "Insta360 Link" }),
-              let entry = virtualCameraApps.first(where: { name.localizedCaseInsensitiveContains($0.match) }) else { return nil }
+        guard let entry = virtualCameraApp(name) else { return nil }
         let running = NSWorkspace.shared.runningApplications
         let found = running.contains { app in
             entry.bundles.contains(app.bundleIdentifier ?? "") || (app.localizedName ?? "").localizedCaseInsensitiveContains(entry.match)

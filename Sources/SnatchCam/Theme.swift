@@ -116,6 +116,27 @@ struct MaybeScroll<Content: View>: View {
     }
 }
 
+// MARK: - Cursors
+
+extension View {
+    /// Shows `cursor` while the pointer is over the view. `NSCursor.push()` and `pop()` straight from `.onHover`
+    /// go out of step when the view goes away under the pointer (no exit is sent), and the cursor then sticks.
+    func hoverCursor(_ cursor: NSCursor) -> some View { modifier(HoverCursor(cursor: cursor)) }
+}
+
+private struct HoverCursor: ViewModifier {
+    let cursor: NSCursor
+    @State private var pushed = false
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                if inside, !pushed { cursor.push(); pushed = true } else if !inside { release() }
+            }
+            .onDisappear(perform: release)
+    }
+    private func release() { if pushed { NSCursor.pop(); pushed = false } }
+}
+
 // MARK: - Tooltips
 
 extension View {
