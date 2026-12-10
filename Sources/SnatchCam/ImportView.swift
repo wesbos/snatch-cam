@@ -61,8 +61,13 @@ struct ImportView: View {
                 }
                 ForEach(days, id: \.self) { day in
                     Section(day.formatted(date: .complete, time: .omitted)) {
-                        ForEach(suggestions.filter { $0.take == nil && Calendar.current.isDate($0.clip.start ?? .distantPast, inSameDayAs: day) }) { row($0) }
+                        ForEach(suggestions.filter { s in s.take == nil && s.clip.start.map { Calendar.current.isDate($0, inSameDayAs: day) } == true }) { row($0) }
                     }
+                }
+                // Counted in the banner, so they have to be somewhere in the list.
+                let undated = suggestions.filter { $0.take == nil && $0.clip.start == nil }
+                if !undated.isEmpty {
+                    Section("No date") { ForEach(undated) { row($0) } }
                 }
             }
             .listStyle(.inset)
@@ -136,6 +141,8 @@ struct ImportView: View {
             } else if let t = s.take {
                 Text(String(format: "→ take %03d", t.number) + (s.offset.map { String(format: " (%+.0f s)", $0) } ?? ""))
                     .font(Theme.ui(11)).foregroundStyle(Theme.blue)
+                    .tooltip(s.alsoIn.isEmpty ? "Recorded during this take" : "Also runs through take \(s.alsoIn.map { String(format: "%03d", $0.number) }.joined(separator: ", ")); it is filed with the take it overlaps most")
+                if !s.alsoIn.isEmpty { Text("+\(s.alsoIn.count)").font(Theme.ui(11)).foregroundStyle(Theme.amber) }
             }
         }
         .padding(.vertical, 2)

@@ -80,6 +80,7 @@ public enum ExternalSync {
 
     /// Finds where `clip` sits in the take by matching its sound to the take's mic, searching ±`window` seconds around
     /// the clocks' guess. Falls back to the clock offset when the match isn't clear.
+    /// `window` must cover how wrong the clocks can be (ExternalMedia.clockTolerance when matching by clock).
     public static func align(clip: URL, takeAudio: URL, clockOffset: Double, window: Double = 15) -> SyncResult {
         let fallback = SyncResult(offset: clockOffset, method: "clock", confidence: 0)
         let rate = 8_000.0, hop = 40                       // 200 envelope frames per second (5 ms)
@@ -98,13 +99,26 @@ public enum ExternalSync {
             print("sync: clip \(c.count) mic \(m.count) samples; guess \(guess) lag \(coarse.lag) score \(coarse.score) runner-up \(coarse.runnerUp) conf \(conf)")
         }
         guard coarse.score > 0, conf >= 1.4 else { return SyncResult(offset: clockOffset, method: "clock", confidence: conf) }
-        // Refine to the sample on 10 s of raw audio around the coarse lag.
+        // Refine to the sample on 10 s of raw audio around the coarse lag: the stretch of the clip with the most
+        // going on. (Its first seconds may be silence, where this pass would lock onto noise.)
         let coarseSamples = coarse.lag * hop
-        let n = min(c.count, Int(rate) * 10)
-        let fine = bestLag(m, Array(c[0..<n]), range: (coarseSamples - hop)...(coarseSamples + hop), exclusion: 4)
+        let n = min(c.count, Int(rate) * 10), frames = n / hop
+        // Clip frame k ↔ mic frame k + lag: stay where both have sound.
+        let lo = max(0, -coarse.lag), hi = min(ec.count - frames, (m.count - n) / hop - coarse.lag)
+        var lag = coarseSamples
+        if lo <= hi, frames > 0 {
+            var sum = ec[lo..<(lo + frames)].reduce(0, +), best = sum, k0 = lo
+            for k in stride(from: lo + 1, through: hi, by: 1) {
+                sum += ec[k + frames - 1] - ec[k - 1]
+                if sum > best { best = sum; k0 = k }
+            }
+            let s0 = k0 * hop
+            let fine = bestLag(m, Array(c[s0..<(s0 + n)]), range: (coarseSamples + s0 - hop)...(coarseSamples + s0 + hop), exclusion: 4)
+            if fine.score > 0 { lag = fine.lag - s0 }   // else keep the coarse lag (good to 5 ms)
+        }
         let micExcerptStart = max(0, clockOffset + overlapStart - window)
-        // Clip sample 0 (at clip time overlapStart) ↔ mic excerpt sample `fine.lag`.
-        let offset = micExcerptStart + Double(fine.lag) / rate - overlapStart
+        // Clip sample 0 (at clip time overlapStart) ↔ mic excerpt sample `lag`.
+        let offset = micExcerptStart + Double(lag) / rate - overlapStart
         return SyncResult(offset: offset, method: "audio", confidence: conf)
     }
 

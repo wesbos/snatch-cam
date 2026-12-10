@@ -39,8 +39,9 @@ public final class MCPServer: @unchecked Sendable {
     // MARK: Transport
 
     public func run() async {
-        // Finish anything a crash left behind before taking requests.
-        _ = await controller.recoverAll()
+        // Finish anything a crash left behind, without making the client wait for its `initialize` reply while
+        // gigabytes are copied.
+        let recovery = Task { [controller] in _ = await controller.recoverAll() }
         await withDiscardingTaskGroup { group in
             do {
                 for try await line in FileHandle.standardInput.bytes.lines where !line.allSatisfy(\.isWhitespace) {
@@ -53,6 +54,7 @@ public final class MCPServer: @unchecked Sendable {
             // stdin closed: never leave a take running without anyone to stop it (before waiting for slow requests).
             if controller.isRecording, let s = try? await controller.stop() { controller.processInBackground(folder: s.folder) }
         }
+        await recovery.value
         await controller.waitForBackgroundWork()
     }
 
@@ -210,8 +212,9 @@ public final class MCPServer: @unchecked Sendable {
                                                                takes: try library.takes(project: $0.id).count, scene: $0.scene) }
         },
 
-        Tool(name: "create_project", description: "Creates a project folder (default ~/Movies/Snatch Cam/NAME) and makes it current. It starts with the current project's scene.",
-             properties: ["name": ["type": "string"], "folder": ["type": "string", "description": "Optional absolute folder path."]],
+        Tool(name: "create_project", description: "Creates a project folder (default ~/Movies/Snatch Cam/NAME) and makes it current. It starts with the current project's scene. A folder that already holds a project (it has a project.json) is added back with its own scene and takes instead.",
+             properties: ["name": ["type": "string", "description": "Also the folder name: no / and no leading dot."],
+                          "folder": ["type": "string", "description": "Optional absolute folder path."]],
              required: ["name"]) { [unowned self] a in
             try library.createProject(name: a["name"] as? String ?? "", folder: (a["folder"] as? String).map { URL(fileURLWithPath: $0) })
         },
@@ -349,10 +352,9 @@ public final class MCPServer: @unchecked Sendable {
             return ["trashed": t.folder, "trashLocation": url?.path ?? ""]
         },
 
-        Tool(name: "rescan_project", description: "Rebuilds the project's take list from the take.json files on disk (after moving or copying folders by hand).",
+        Tool(name: "rescan_project", description: "Rebuilds the project's take list from the take.json files on disk (after moving, renaming or copying folders by hand). `skipped` lists folders that were left out and why.",
              properties: ["project": Self.projectProp]) { [unowned self] a in
-            let r = try library.rescan(project: try project(a))
-            return ["indexed": r.indexed, "removed": r.removed]
+            try library.rescan(project: try project(a))
         },
 
         Tool(name: "transcribe_take",
@@ -438,11 +440,12 @@ public final class MCPServer: @unchecked Sendable {
             try await controller.pipeline.segment(try take(a), model: a["provider"] as? String)
         },
 
-        Tool(name: "search_transcripts", description: "Full-text search over what was said in every take (FTS5: words, \"exact phrase\", OR, prefix*).",
-             properties: ["query": ["type": "string"], "project": ["type": "string", "description": "Limit to one project."]],
+        Tool(name: "search_transcripts", description: "Full-text search over what was said in every take: takes containing all the words; \"exact phrase\" and prefix* work, punctuation is fine.",
+             properties: ["query": ["type": "string"], "project": ["type": "string", "description": "Limit to one project."],
+                          "raw": ["type": "boolean", "description": "Treat query as SQLite FTS5 syntax (OR, NOT, NEAR). Default false."]],
              required: ["query"]) { [unowned self] a in
             let pid = try (a["project"] as? String).map { try project(["project": $0]).id }
-            return try library.search(a["query"] as? String ?? "", project: pid)
+            return try library.search(a["query"] as? String ?? "", project: pid, raw: a["raw"] as? Bool == true)
         },
 
         Tool(name: "get_preview_frame",
@@ -453,7 +456,7 @@ public final class MCPServer: @unchecked Sendable {
             return MCPImage(data: try await controller.previewFrame(a["source"] as? String ?? "screen", maxSide: min(max(side, 64), 8192)))
         },
 
-        Tool(name: "recover_takes", description: "Finishes takes interrupted by a crash or power loss (runs automatically at startup).",
+        Tool(name: "recover_takes", description: "Finishes takes interrupted by a crash or power loss (runs automatically at startup). Returns the takes that were recovered; one that could not be finished stays interrupted, with the reason in its problems (get_take), and is retried next time.",
              properties: [:]) { [unowned self] _ in await controller.recoverAll() },
     ] }
 }

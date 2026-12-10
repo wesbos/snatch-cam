@@ -338,7 +338,11 @@ final class AppModel {
             var failed: [String] = []
             var standalone: [URL] = []
             for s in chosen {
-                guard let card = cards.first(where: { s.clip.path.hasPrefix($0.volume.path) }) else { continue }
+                // By the card's id: the path of /Volumes/Untitled is also the start of /Volumes/Untitled 1's.
+                guard let card = cards.first(where: { $0.volumeUUID == s.volumeUUID }) ?? cards.first(where: { s.clip.path.hasPrefix($0.volume.path + "/") }) else {
+                    failed.append("\(s.clip.name): its card is no longer connected")
+                    continue
+                }
                 do {
                     let dest = try await ExternalMedia.importClip(s, card: card, project: project, library: lib) { p in
                         Task { @MainActor in self?.importProgress?[s.clip.path] = p }
@@ -438,7 +442,7 @@ final class AppModel {
 
     func addMarker() {
         guard recording else { return }
-        if let m = try? controller.addMarker() { message = "Marker at \(duration(m.seconds))"; lastProblems = [] }
+        do { let m = try controller.addMarker(); message = "Marker at \(duration(m.seconds))"; lastProblems = [] } catch { fail(error, "marker") }
     }
 
     /// Stop and mark the take bad in one go (⌥⌘B).
@@ -454,14 +458,14 @@ final class AppModel {
 
     func switchProject(_ p: Project) {
         guard !recording else { message = "Stop recording first"; return }
-        try? library.setCurrent(p.id)
+        do { try library.setCurrent(p.id) } catch { fail(error, "project") }
         reload()
         frames = [:]
         Task { await restartMonitoring() }
     }
 
     func createProject(_ name: String, in parent: URL? = nil) {
-        guard !recording else { return }
+        guard !recording else { message = "Stop recording first"; lastProblems = []; return }
         do {
             _ = try library.createProject(name: name, folder: parent?.appendingPathComponent(name))
             reload()
@@ -601,13 +605,12 @@ final class AppModel {
 
     /// Sets the rating exactly (the G / B keys toggle instead).
     func setRating(_ t: TakeRecord, _ r: TakeRating?) {
-        _ = try? library.rate(take: t, r)
+        do { _ = try library.rate(take: t, r) } catch { fail(error, "rate") }
         refreshTakes()
     }
 
     func rate(_ t: TakeRecord, _ r: TakeRating?) {
-        _ = try? library.rate(take: t, t.rating == r ? nil : r)
-        takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
+        setRating(t, t.rating == r ? nil : r)
     }
 
     // MARK: Transcription
@@ -615,6 +618,7 @@ final class AppModel {
     /// Takes in this project with no transcript: never run, failed, or interrupted.
     var untranscribed: [TakeRecord] {
         takes.filter { t in
+            if isRecording(t) { return false }
             guard let p = t.pipeline else { return true }
             return p == PipelineStatus.interrupted || p.hasPrefix(PipelineStatus.failedPrefix)
         }
@@ -624,7 +628,7 @@ final class AppModel {
 
     /// Queues takes (one at a time, in order) with the provider from Settings, or `provider`.
     func transcribe(_ ts: [TakeRecord], provider: String? = nil) {
-        for t in ts where !PipelineStatus.running.contains(t.pipeline ?? "") {
+        for t in ts where !PipelineStatus.running.contains(t.pipeline ?? "") && !isRecording(t) {
             controller.processInBackground(folder: t.folder, provider: provider)
         }
         refreshTakes()
@@ -653,8 +657,14 @@ final class AppModel {
         takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
     }
 
+    /// The take in the list that is being recorded now: its files are open, so it can't be played, transcribed or
+    /// trashed yet. (It can be rated: the rating is kept until the take is saved.)
+    func isRecording(_ t: TakeRecord) -> Bool { recording && t.status == "recording" }
+
     func trash(_ t: TakeRecord) {
-        _ = try? library.trash(take: t)
-        takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
+        guard !isRecording(t) else { message = String(format: "Take %03d is being recorded — stop first", t.number); lastProblems = []; return }
+        // Fails on a volume that is gone or has no Trash: say so, the take is still there.
+        do { _ = try library.trash(take: t) } catch { fail(error, "trash") }
+        refreshTakes()
     }
 }

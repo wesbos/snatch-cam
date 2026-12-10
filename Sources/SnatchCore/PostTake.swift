@@ -59,6 +59,7 @@ public final class PostTakePipeline: @unchecked Sendable {
         let folder = URL(fileURLWithPath: take.folder)
         do {
             try library.setPipeline(PipelineStatus.transcribing, take: take.id)
+            try? library.setTitleError(nil, take: take.id)
             let audio = try Self.speechAudio(in: folder)
             let transcript = try await Self.transcriber(provider, library: library).transcribe(audio, language: language)
             try transcript.write(to: folder)
@@ -75,7 +76,11 @@ public final class PostTakePipeline: @unchecked Sendable {
                     summary = SummaryPrompt.markdown(fromReply: try await s.summarize(transcript, context: context))
                     try summary!.write(to: folder.appendingPathComponent("summary.md"), atomically: true, encoding: .utf8)
                     out.summaryProvider = s.name
-                } catch { out.summaryError = "\(error)" }
+                } catch {
+                    out.summaryError = "\(error)"
+                    // The background path drops `Output`: without this the take ends "done", untitled, with no reason.
+                    try? library.setTitleError("\(s.name): \(error)", take: take.id)
+                }
             }
             // A summary left from an earlier run describes the old transcript.
             if summary == nil { try? FileManager.default.removeItem(at: folder.appendingPathComponent("summary.md")) }

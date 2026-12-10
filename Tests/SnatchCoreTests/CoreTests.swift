@@ -609,3 +609,429 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     #expect(MCPEndpoint.stored(at: file)?.token == "second")
     #expect(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path) == ["mcp-endpoint.json"])
 }
+
+// MARK: - Migrations
+
+@Test func migrationsAreAtomicAndResumeFromHalfDoneDatabases() throws {
+    // A step that fails part-way leaves neither its tables nor its version behind.
+    let db = try Database(path: tempDir().appendingPathComponent("a.sqlite").path)
+    struct Boom: Error {}
+    #expect(throws: Boom.self) {
+        try Library.migrate(db, steps: [(1, { try $0.exec("CREATE TABLE one (x)") }), (2, { try $0.exec("CREATE TABLE two (x)"); throw Boom() })])
+    }
+    #expect(try db.userVersion() == 1)
+    #expect(try db.query("SELECT name FROM sqlite_master WHERE name = 'two'").isEmpty)
+
+    // An older build died after "ALTER TABLE takes ADD COLUMN pipeline" with the version still 1: it must open again.
+    let home = tempDir()
+    let old = try Database(path: home.appendingPathComponent("snatch.sqlite").path)
+    try Library.migrate(old, steps: Array(Library.migrations.prefix(1)))
+    try old.exec("ALTER TABLE takes ADD COLUMN pipeline TEXT")
+    #expect(try old.userVersion() == 1)
+    let lib = try Library(home: home, root: home.appendingPathComponent("Projects"))
+    #expect(try lib.db.userVersion() == Library.migrations.last!.version)
+    #expect(try lib.importedClips(volume: "none").isEmpty)   // the imports table is part of the schema now
+    // Opening again (as a second process would) is a no-op.
+    #expect(try Library(home: home, root: home.appendingPathComponent("Projects")).projects().isEmpty)
+}
+
+// MARK: - Search
+
+@Test func searchTreatsPunctuationAsText() throws {
+    #expect(Library.ftsQuery("don't re-take") == #""don't" "re-take""#)
+    #expect(Library.ftsQuery(#"say "exact phrase" scre*"#) == #""say" "exact phrase" "scre"*"#)
+    #expect(Library.ftsQuery(#"an "unbalanced quote"#) == #""an" """unbalanced" "quote""#)
+    #expect(Library.ftsQuery(" ? * -- ") == nil)
+
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, files: []).save(to: folder)
+    let t = try lib.indexTake(folder: folder, project: p)
+    let said = "Don't re-take this: what is C++ and why? Meet at 10:30, rock AND roll."
+    try lib.saveTranscript(Transcript(provider: "test", source: "MIC.wav", text: said, words: []), summary: nil, take: t.id)
+    // Every one of these was an FTS5 syntax error (or "no such column") when passed through as typed.
+    for q in ["don't", "re-take", "what?", "c++", "10:30", "AND", "\"rock", "rock AND roll", "(why", "take:", "ro*", "\"re-take this\""] {
+        #expect(try lib.search(q).map(\.id) == [t.id], "query \(q)")
+    }
+    #expect(try lib.search("banana").isEmpty && lib.search("?").isEmpty)
+    // FTS5 syntax is still there when asked for, and a mistake in it is an error rather than "no results".
+    #expect(try lib.search("banana OR roll", raw: true).count == 1)
+    #expect(throws: (any Error).self) { try lib.search("re-take", raw: true) }
+}
+
+// MARK: - Projects
+
+@Test func projectNamesStayInsideTheProjectsFolder() throws {
+    let home = tempDir()
+    let lib = try Library(home: home, root: home.appendingPathComponent("Projects"))
+    for bad in ["..", ".", ".hidden", "a/b", "../up", "  ", "new\nline"] {
+        #expect(throws: (any Error).self, "name \(bad.debugDescription)") { try lib.createProject(name: bad) }
+    }
+    #expect(try lib.projects().isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent("takes").path))   // what ".." used to create
+    // The same name in another case or Unicode form is the same folder on a Mac.
+    _ = try lib.createProject(name: "Caf\u{E9}")
+    #expect(throws: (any Error).self) { try lib.createProject(name: "CAFE\u{301}") }
+    #expect(throws: (any Error).self) { try lib.createProject(name: "Other", folder: lib.root.appendingPathComponent("CAF\u{C9}")) }
+    #expect(try lib.project(named: "cafe\u{301}") != nil)
+}
+
+@Test func projectFolderIsEnoughToGetAProjectBack() throws {
+    let home = tempDir()
+    let lib = try Library(home: home, root: home.appendingPathComponent("Projects"))
+    let a = try lib.createProject(name: "Course")
+    var scene = Scene()
+    try scene.apply(["mic": "Volt"], catalog: fakeCatalog())
+    try lib.updateScene(scene, project: a.id)
+    let (_, folder) = try lib.newTakeFolder(in: a)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, durationSeconds: 3, files: []).save(to: folder)
+    _ = try lib.createProject(name: "Empty")   // a different current project, with a different (empty) scene
+    try lib.updateScene(Scene(), project: lib.currentProject()!.id)
+
+    // One row whose scene this build can't decode doesn't hide the others; its scene comes from project.json.
+    try lib.db.run("UPDATE projects SET scene = '{\"outputs\": 7}' WHERE id = ?", [a.id])
+    #expect(try lib.projects().count == 2)
+    #expect(try lib.project(id: a.id)?.scene.audios.map(\.name) == ["MIC"])
+
+    // The database is lost: the folder alone brings back the name, the scene and the takes.
+    try lib.db.run("DELETE FROM projects")
+    let back = try lib.openProject(folder: URL(fileURLWithPath: a.folder))
+    #expect(back.name == "Course" && back.scene.audios.map(\.name) == ["MIC"])
+    #expect(try lib.takes(project: back.id).map(\.number) == [1])
+    #expect(throws: (any Error).self) { try lib.openProject(folder: home) }   // no project.json there
+}
+
+@Test func takeNumbersAreReservedOnDisk() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    try Data().write(to: p.takesFolder.appendingPathComponent("2026 notes.txt"))   // a file, not take 2026
+    #expect(try lib.newTakeFolder(in: p).number == 1)
+    // That start failed (no folder was made): the same process gets the number again instead of skipping it.
+    #expect(try lib.newTakeFolder(in: p).number == 1)
+    // Another live process holds 1 (launchd stands in for it): this one gets 2.
+    try "1".write(to: p.takesFolder.appendingPathComponent(".take-1"), atomically: true, encoding: .utf8)
+    let (n, folder) = try lib.newTakeFolder(in: p)
+    #expect(n == 2)
+    // A marker left by a process that is gone doesn't hold its number.
+    try "999999".write(to: p.takesFolder.appendingPathComponent(".take-2"), atomically: true, encoding: .utf8)
+    #expect(try lib.newTakeFolder(in: p).number == 2)
+    // Once the take exists, its marker (and older ones) are cleaned up by the next reservation.
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    #expect(try lib.newTakeFolder(in: p).number == 3)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: p.takesFolder.path).filter { $0.hasPrefix(".take-") } == [".take-3"])
+}
+
+@Test func legacyRecorderFolderIsOnlyMovedWhenItIsOurs() throws {
+    let fm = FileManager.default
+    // Someone else's ~/Movies/Recorder stays where it is.
+    var base = tempDir()
+    try fm.createDirectory(at: base.appendingPathComponent("Movies/Recorder/Screen grabs"), withIntermediateDirectories: true)
+    Library.moveLegacyFolders(home: base.appendingPathComponent("AS/Snatch Cam"), root: base.appendingPathComponent("Movies/Snatch Cam"))
+    #expect(fm.fileExists(atPath: base.appendingPathComponent("Movies/Recorder").path))
+    // Ours (project folders with takes/) moves.
+    base = tempDir()
+    try fm.createDirectory(at: base.appendingPathComponent("Movies/Recorder/Course/takes"), withIntermediateDirectories: true)
+    Library.moveLegacyFolders(home: base.appendingPathComponent("AS/Snatch Cam"), root: base.appendingPathComponent("Movies/Snatch Cam"))
+    #expect(fm.fileExists(atPath: base.appendingPathComponent("Movies/Snatch Cam/Course/takes").path))
+
+    // Stored paths follow, however often it runs, and `_` in the path is not a wildcard.
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let now = Date()
+    for (name, folder) in [("A", "/Users/w_b/Movies/Recorder/A"), ("B", "/Users/wxb/Movies/Recorder/B")] {
+        try lib.db.run("INSERT INTO projects (name, folder, scene, created) VALUES (?, ?, '{}', ?)", [name, folder, now])
+    }
+    for _ in 0..<2 { try lib.rewriteFolders(from: "/Users/w_b/Movies/Recorder", to: "/Users/w_b/Movies/Snatch Cam") }
+    #expect(try lib.projects().map(\.folder).sorted() == ["/Users/w_b/Movies/Snatch Cam/A", "/Users/wxb/Movies/Recorder/B"])
+}
+
+// MARK: - Rescan
+
+@Test func rescanFollowsRenamesReportsCopiesAndRefusesAMissingDrive() throws {
+    let fm = FileManager.default
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    func take(_ name: String, started: Date) throws -> URL {
+        let folder = p.takesFolder.appendingPathComponent(name)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try TakeManifest(status: "complete", startedAt: started, startTimecode: "", originHostSeconds: 0, durationSeconds: 5, files: []).save(to: folder)
+        return folder
+    }
+    let six = try take("006 2026-12-08 14.00.00", started: Date(timeIntervalSince1970: 1_000))
+    let seven = try take("007 2026-12-08 14.22.10", started: Date(timeIntervalSince1970: 2_000))
+    _ = try lib.indexTake(folder: six, project: p)
+    let t7 = try lib.indexTake(folder: seven, project: p)
+    let said = Transcript(provider: "test", source: "MIC.wav", text: "the intro take", words: [])
+    try said.write(to: seven)
+    try lib.saveTranscript(said, summary: nil, take: t7.id)
+    try lib.setPipeline(PipelineStatus.noSpeech, take: t7.id)
+
+    // Renamed by hand: still take 7, with the same row (so its status and transcript stay), in one rescan.
+    let renamed = p.takesFolder.appendingPathComponent("007 intro")
+    try fm.moveItem(at: seven, to: renamed)
+    var r = try lib.rescan(project: p)
+    #expect(r.indexed == 2 && r.removed == 0 && r.skipped.isEmpty)
+    let after = try #require(try lib.take(number: 7, project: p.id))
+    #expect(after.id == t7.id && after.folder == renamed.path && after.pipeline == PipelineStatus.noSpeech)
+    #expect(try lib.search("intro").map(\.id) == [t7.id])
+
+    // A copy has the same number: it is reported, not silently dropped, and the original stays.
+    try fm.copyItem(at: renamed, to: p.takesFolder.appendingPathComponent("007 intro copy"))
+    r = try lib.rescan(project: p)
+    #expect(r.indexed == 2 && r.skipped.count == 1 && r.skipped[0].hasPrefix("007 intro copy"))
+    #expect(try lib.take(number: 7, project: p.id)?.folder == renamed.path)
+    try fm.removeItem(at: p.takesFolder.appendingPathComponent("007 intro copy"))
+
+    // The drive is unplugged: an error, and the index is untouched.
+    let away = URL(fileURLWithPath: p.folder + " (ejected)")
+    try fm.moveItem(at: URL(fileURLWithPath: p.folder), to: away)
+    #expect(throws: (any Error).self) { try lib.rescan(project: p) }
+    #expect(try lib.takes(project: p.id).count == 2)
+    try fm.moveItem(at: away, to: URL(fileURLWithPath: p.folder))
+
+    // A deleted folder is removed; an index rebuilt from nothing knows which takes have a transcript.
+    try fm.removeItem(at: six)
+    #expect(try lib.rescan(project: p).removed == 1)
+    try lib.db.run("DELETE FROM takes")
+    #expect(try lib.rescan(project: p).indexed == 1)
+    #expect(try lib.take(number: 7, project: p.id)?.pipeline == PipelineStatus.done)
+}
+
+// MARK: - Import
+
+@Test func importNeverReplacesADifferentClipWithTheSameName() throws {
+    let fm = FileManager.default
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    // Three cards (or one card, formatted in between): each has its own C0001.MP4.
+    func clip(_ content: String, card uuid: String) throws -> (ExternalMedia.Suggestion, ExternalMedia.Card) {
+        let volume = tempDir()
+        let file = volume.appendingPathComponent("DCIM/100MEDIA/C0001.MP4")
+        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(content.utf8).write(to: file)
+        let c = ExternalMedia.Clip(path: file.path, name: "C0001.MP4", size: Int64(content.utf8.count))
+        return (ExternalMedia.Suggestion(clip: c, imported: false), ExternalMedia.Card(volume: volume, volumeName: "Untitled", volumeUUID: uuid, camera: "Camera", clips: [c]))
+    }
+    func bring(_ c: (ExternalMedia.Suggestion, ExternalMedia.Card), _ shot: ExternalSync.ShotType = .broll) throws -> URL {
+        try ExternalMedia.importClip(c.0, shot: shot, card: c.1, project: p, library: lib, progress: nil)
+    }
+    func text(_ u: URL) -> String? { try? String(contentsOf: u, encoding: .utf8) }
+    let lastWeek = try clip("last week", card: "A"), today = try clip("today, longer", card: "B"), sameSize = try clip("LAST WEEK", card: "C")
+    let dir = URL(fileURLWithPath: p.folder).appendingPathComponent("external/Camera/b-roll")
+
+    let first = try bring(lastWeek), second = try bring(today), third = try bring(sameSize)
+    #expect(Set([first, second, third].map(\.lastPathComponent)) == ["C0001.MP4", "C0001 2.MP4", "C0001 3.MP4"])
+    #expect(text(first) == "last week" && text(second) == "today, longer" && text(third) == "LAST WEEK")
+    // The same clip again is the copy that is already there, not a fourth file.
+    #expect(try bring(lastWeek) == first && bring(sameSize) == third)
+    #expect(try fm.contentsOfDirectory(atPath: dir.path).sorted() == ["C0001 2.MP4", "C0001 3.MP4", "C0001.MP4"])   // and no temp files
+    #expect(try lib.importedClips(volume: "A") == ["C0001.MP4|9"])
+
+    // Filed under another shot type: the copy moves there instead of leaving the old one behind; other clips stay.
+    let moved = try bring(today, .angle)
+    #expect(moved.path.hasSuffix("external/Camera/angle/C0001.MP4") && text(moved) == "today, longer")
+    #expect(try fm.contentsOfDirectory(atPath: dir.path).sorted() == ["C0001 3.MP4", "C0001.MP4"])
+
+    // A copy that fails (card pulled) leaves nothing behind.
+    try fm.removeItem(atPath: today.0.clip.path)
+    #expect(throws: (any Error).self) { try bring(today, .talkingHead) }
+    #expect(try fm.contentsOfDirectory(atPath: URL(fileURLWithPath: p.folder).appendingPathComponent("external/Camera/talking-head").path).isEmpty)
+
+    // In a take, both clips become angles; the second doesn't push the first out of take.json.
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, durationSeconds: 60, files: []).save(to: folder)
+    var a = lastWeek, b = sameSize
+    a.0.take = try lib.indexTake(folder: folder, project: p); b.0.take = a.0.take
+    _ = try bring(a, .angle); _ = try bring(b, .angle); _ = try bring(a, .angle)
+    #expect(try TakeManifest.load(folder).files.map(\.name) == ["external/Camera/angle/C0001 2.MP4", "external/Camera/angle/C0001.MP4"])
+}
+
+// MARK: - External clips
+
+@Test func clipsMatchTakesOnlyWhenTheyReallyOverlap() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    func at(_ s: Double) -> Date { Date(timeIntervalSince1970: 1_800_000_000 + s) }
+    func take(_ n: Int, _ start: Double, _ dur: Double) -> TakeRecord {
+        TakeRecord(id: n, projectID: 1, number: n, folder: "/takes/\(n)", startedAt: at(start), durationSeconds: dur, status: "complete", problems: 0, files: [])
+    }
+    func clip(_ name: String, _ start: Double, _ dur: Double) -> ExternalMedia.Clip {
+        var c = ExternalMedia.Clip(path: "/Volumes/X/DCIM/\(name)", name: name, size: 1); c.start = at(start); c.duration = dur; return c
+    }
+    func suggest(_ clips: [ExternalMedia.Clip]) -> [String: ExternalMedia.Suggestion] {
+        let card = ExternalMedia.Card(volume: URL(fileURLWithPath: "/Volumes/X"), volumeName: "X", volumeUUID: "X", camera: "Camera", clips: clips)
+        return Dictionary(uniqueKeysWithValues: ExternalMedia.suggest(card, takes: takes, library: lib).map { ($0.clip.name, $0) })
+    }
+    let takes = [take(3, 10_000, 600), take(4, 11_000, 300), take(5, 12_000, 300)]
+
+    // Five minutes of b-roll that ended 100 s before take 3 is not an angle of take 3.
+    var s = suggest([clip("broll", 9_600, 300), clip("inside", 10_100, 60), clip("rolling", 10_900, 1_500)])
+    #expect(s["broll"]?.take == nil && s["broll"]?.offset == nil)
+    #expect(s["inside"]?.take?.number == 3 && s["inside"]?.offset == 100 && s["inside"]?.volumeUUID == "X")
+    // A camera left rolling through two takes says so.
+    #expect(s["rolling"]?.take?.number == 4 && s["rolling"]?.alsoIn.map(\.number) == [5])
+
+    // A camera whose clock is a minute slow: started with take 3, but the clocks say it ended before the take began.
+    // One shift for the whole card puts it in the take; it does not pull the b-roll in with it.
+    s = suggest([clip("slow clock", 9_940, 30), clip("broll", 9_540, 300)])
+    #expect(s["slow clock"]?.take?.number == 3 && s["slow clock"]?.offset == 0)
+    #expect(s["broll"]?.take == nil)
+    // Further out than the tolerance is not the same moment.
+    #expect(suggest([clip("yesterday", 10_000 - 86_400, 30)])["yesterday"]?.take == nil)
+}
+
+@Test func externalClipSyncsWhenTheClockIsFarOffAndItStartsSilent() throws {
+    var rng = SystemRandomNumberGenerator()
+    let rate = 48_000, total = 60 * rate
+    var signal = [Float](repeating: 0, count: total)
+    var i = 0
+    while i < total {
+        let len = Int.random(in: rate / 10...rate / 2, using: &rng), gap = Int.random(in: rate / 20...rate / 3, using: &rng)
+        let amp = Float.random(in: 0.1...0.6, using: &rng)
+        for j in i..<min(total, i + len) { signal[j] = amp * Float.random(in: -1...1, using: &rng) }
+        i += len + gap
+    }
+    func write(_ x: [Float], _ url: URL) throws {
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
+        let f = try AVAudioFile(forWriting: url, settings: fmt.settings)
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(x.count))!
+        b.frameLength = b.frameCapacity
+        x.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: x.count) }
+        try f.write(from: b)
+    }
+    let dir = tempDir()
+    let mic = dir.appendingPathComponent("MIC.wav"), clip = dir.appendingPathComponent("clip.wav")
+    try write(signal.map { $0 + Float.random(in: -0.01...0.01, using: &rng) }, mic)
+    // The clip starts 4.0 s into the take and hears nothing but hiss for its first 12 s (the camera was across the room).
+    var heard = signal[(4 * rate)...].map { $0 * 0.5 + Float.random(in: -0.02...0.02, using: &rng) }
+    for j in 0..<(12 * rate) { heard[j] = Float.random(in: -0.02...0.02, using: &rng) }
+    try write(heard, clip)
+    // The camera's clock is 100 s out: inside the matching tolerance, far outside the old ±15 s search.
+    let r = ExternalSync.align(clip: clip, takeAudio: mic, clockOffset: 104, window: ExternalMedia.clockTolerance)
+    #expect(r.method == "audio")
+    #expect(abs(r.offset - 4.0) < 0.005, "offset \(r.offset)")
+}
+
+// MARK: - Recovery outcomes
+
+@Test func recoveryOnlyMarksATakeRecoveredWhenItWas() async throws {
+    let fm = FileManager.default
+    let dir = tempDir()
+    // A WAV whose header was never patched (1000 frames on disk), and a movie.
+    var h = Data()
+    func u16(_ v: UInt16) { var x = v.littleEndian; h.append(Data(bytes: &x, count: 2)) }
+    func u32(_ v: UInt32) { var x = v.littleEndian; h.append(Data(bytes: &x, count: 4)) }
+    h.append(Data("RIFF".utf8)); u32(0); h.append(Data("WAVE".utf8))
+    h.append(Data("fmt ".utf8)); u32(16); u16(1); u16(2); u32(48_000); u32(48_000 * 6); u16(6); u16(24)
+    h.append(Data("data".utf8)); u32(0)
+    h.append(Data(count: 1000 * 6))
+    try h.write(to: dir.appendingPathComponent("MIC.wav"))
+    try Data("fragments".utf8).write(to: dir.appendingPathComponent("SCREEN.mov"))
+    try Data().write(to: dir.appendingPathComponent("SYSTEM.wav"))   // opened, never written to
+    var m = TakeManifest(status: "recording", startedAt: Date(), startTimecode: "", originHostSeconds: 0,
+                         files: [.init(name: "SCREEN.mov", kind: "video"), .init(name: "MIC.wav", kind: "audio"), .init(name: "SYSTEM.wav", kind: "audio")])
+    m.pid = 999_999
+    try m.save(to: dir)
+
+    // The disk is full: the movie can't be finished. The take must stay retryable, however often that happens.
+    struct DiskFull: Error {}
+    for _ in 0..<2 {
+        await #expect(throws: (any Error).self) { try await Recovery.recover(dir, force: false) { _ in throw DiskFull() } }
+    }
+    m = try TakeManifest.load(dir)
+    #expect(m.status == "recording")
+    #expect(m.report?.problems.filter { $0.hasPrefix(Recovery.failedPrefix) }.count == 1)   // the reason, once
+    #expect(Recovery.findInterrupted(under: dir) == [dir])
+
+    // Another process is recovering it right now: hands off.
+    let fd = open(dir.appendingPathComponent(".recovery.lock").path, O_CREAT | O_RDWR, 0o644)
+    #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+    await #expect(throws: (any Error).self) { try await Recovery.recover(dir, force: false) { _ in 12 } }
+    #expect(try TakeManifest.load(dir).status == "recording")
+    flock(fd, LOCK_UN); close(fd)
+
+    // Space was made. The WAV was already fixed by the first attempt and keeps its length; the empty one is a note.
+    let r = try await Recovery.recover(dir, force: false) { _ in 12 }
+    #expect(r.files["SCREEN.mov"] == 12 && abs((r.files["MIC.wav"] ?? 0) - 1000.0 / 48_000) < 1e-9 && r.files["SYSTEM.wav"] == nil)
+    m = try TakeManifest.load(dir)
+    #expect(m.status == "recovered" && m.durationSeconds == r.durationSeconds)
+    #expect(m.report?.problems.contains { $0.hasPrefix(Recovery.failedPrefix) } == false)
+    #expect(m.report?.problems.contains { $0.hasPrefix("SYSTEM.wav") } == true)
+    #expect(try fm.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix(".") }.isEmpty)   // no lock, progress or temp files
+    await #expect(throws: (any Error).self) { try await Recovery.recover(dir) }   // not interrupted any more
+}
+
+@Test func reusedPidsDoNotBlockRecovery() throws {
+    #expect(Recovery.isAlive(getpid(), since: Date()))
+    // A take from last year can't be being recorded by a process that started today, whatever its pid.
+    #expect(!Recovery.isAlive(getpid(), since: Date(timeIntervalSinceNow: -365 * 86_400)))
+    // launchd is alive, but it is not this user's recorder.
+    #expect(!Recovery.isAlive(1))
+    // --force lists takes whose recorder looks alive too.
+    let dir = tempDir()
+    var m = TakeManifest(status: "recording", startedAt: Date(), startTimecode: "", originHostSeconds: 0, files: [])
+    m.pid = getpid()
+    try m.save(to: dir)
+    #expect(Recovery.findInterrupted(under: dir).isEmpty && Recovery.findInterrupted(under: dir, includingLive: true) == [dir])
+}
+
+// MARK: - The take being recorded
+
+@Test func takeBeingRecordedKeepsItsRatingAndCannotBeTrashed() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    // What a running TakeSession has on disk, and keeps in memory: no rating in it.
+    var session = TakeManifest(status: "recording", startedAt: Date(), startTimecode: "", originHostSeconds: 0, files: [])
+    session.pid = getpid()
+    try session.save(to: folder)
+    let t = try lib.indexTake(folder: folder, project: p)
+    #expect(lib.isBeingRecorded(folder))
+
+    // B is pressed on it in the Takes list (or an agent calls rate_take).
+    #expect(try lib.rate(take: t, .bad, note: "coughed").rating == .bad)
+    #expect(try TakeManifest.load(folder).rating == nil)   // take.json is the recorder's until it stops
+    #expect(throws: (any Error).self) { try lib.trash(take: t) }
+    #expect(FileManager.default.fileExists(atPath: folder.path))
+    #expect(try lib.take(id: t.id) != nil)
+
+    // A marker rewrites take.json from the session's copy; a re-index in between keeps the rating.
+    session.markers = [.init(seconds: 3, label: nil)]
+    try session.save(to: folder)
+    #expect(try lib.indexTake(folder: folder, project: p).rating == .bad)
+
+    // Stop: the session writes its final manifest (still without a rating), then the take is indexed again.
+    session.status = "complete"; session.durationSeconds = 9
+    try session.save(to: folder)
+    let done = try lib.indexTake(folder: folder, project: p)
+    #expect(done.status == "complete" && done.rating == .bad && done.note == "coughed")
+    let saved = try TakeManifest.load(folder)
+    #expect(saved.rating == .bad && saved.note == "coughed" && saved.markers?.count == 1)   // and it is in the sidecar now
+
+    // From here take.json is the truth again: clearing the rating sticks.
+    #expect(try lib.rate(take: done, nil).rating == nil)
+    #expect(try lib.indexTake(folder: folder, project: p).rating == nil)
+}
+
+// MARK: - Errors that used to vanish
+
+@Test func titleErrorsAndUnindexedTakesAreNotLost() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, durationSeconds: 3, files: []).save(to: folder)
+    // Indexing failed when the take stopped: the transcription queue can still find the take by its folder.
+    #expect(try lib.take(folder: folder.path) == nil)
+    let t = try lib.indexTake(at: folder.path)
+    #expect(t.projectID == p.id && t.number == 1)
+    #expect(throws: (any Error).self) { try lib.indexTake(at: "/nowhere/001 x") }
+    // A title that failed stays on the take, through a re-index, until the next run clears it.
+    try lib.setTitleError("xAI: 401 unauthorized", take: t.id)
+    #expect(try lib.indexTake(folder: folder, project: p).titleError == "xAI: 401 unauthorized")
+    try lib.setTitleError(nil, take: t.id)
+    #expect(try lib.take(id: t.id)?.titleError == nil)
+}

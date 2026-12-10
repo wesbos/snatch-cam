@@ -11,7 +11,9 @@ struct TakesView: View {
     @State private var filter: TakeFilter = .all
     @State private var selectedID: Int?
     @State private var search = ""
+    /// Take ids matching the submitted search (nil: not searching), and what went wrong if it couldn't run.
     @State private var hits: Set<Int>?
+    @State private var searchError: String?
 
     var filtered: [TakeRecord] {
         model.takes.reversed().filter { t in
@@ -21,9 +23,10 @@ struct TakesView: View {
             case .bad: t.rating == .bad
             case .unrated: t.rating == nil
             }
-        }.filter { hits == nil || hits!.contains($0.number) }
+        }.filter { hits == nil || hits!.contains($0.id) }
     }
-    var selected: TakeRecord? { model.takes.first { $0.id == selectedID } ?? filtered.first }
+    /// Always a take that is in the list: G and B never rate one the filter or search has hidden.
+    var selected: TakeRecord? { filtered.first { $0.id == selectedID } ?? filtered.first }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,7 +38,7 @@ struct TakesView: View {
                     Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
                     TextField("Search what you said", text: $search).textFieldStyle(.plain).font(Theme.ui(12))
                         .onSubmit(runSearch)
-                        .onChange(of: search) { if search.isEmpty { hits = nil } }
+                        .onChange(of: search) { if search.isEmpty { hits = nil; searchError = nil } }
                 }
                 .padding(.horizontal, 8).frame(width: 260, height: 28)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Theme.bg))
@@ -53,7 +56,9 @@ struct TakesView: View {
             HStack(spacing: 0) {
                 list
                 if let t = selected { TakeDetail(model: model, take: t).id(t.id) } else {
-                    Text("No takes yet").font(Theme.ui(12)).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text(searchError ?? (hits != nil ? "No take says “\(search)”" : model.takes.isEmpty ? "No takes yet" : "No takes here"))
+                        .font(Theme.ui(12)).foregroundStyle(searchError != nil ? Theme.amber : Theme.muted)
+                        .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -70,6 +75,8 @@ struct TakesView: View {
         }
         .foregroundStyle(Theme.text)
         .preferredColorScheme(.dark)
+        // The hits belong to the project that was searched.
+        .onChange(of: model.project?.id) { search = ""; hits = nil; searchError = nil; selectedID = nil }
         .onKeyPress("g") { if let t = selected { model.rate(t, .good) }; return .handled }
         .onKeyPress("b") { if let t = selected { model.rate(t, .bad) }; return .handled }
     }
@@ -150,8 +157,13 @@ struct TakesView: View {
 
     func runSearch() {
         let q = search.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { hits = nil; return }
-        hits = Set(((try? model.library.search(q, project: model.project?.id)) ?? []).map(\.take))
+        guard !q.isEmpty else { hits = nil; searchError = nil; return }
+        do {
+            hits = Set(try model.library.search(q, project: model.project?.id, limit: 1000).map(\.id))
+            searchError = nil
+        } catch {
+            hits = []; searchError = "Search failed: \(error)"
+        }
     }
 }
 
@@ -173,7 +185,12 @@ struct TakeRow: View {
                     Text(title).font(Theme.ui(12)).foregroundStyle(Theme.muted).lineLimit(1)
                 }
                 HStack(spacing: 6) {
-                    Text(model.duration(take.durationSeconds ?? 0)).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                    if model.isRecording(take) {
+                        Circle().fill(Theme.red).frame(width: 6, height: 6)
+                        Text("Recording").font(Theme.ui(11)).foregroundStyle(Theme.red)
+                    } else {
+                        Text(model.duration(take.durationSeconds ?? 0)).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                    }
                     if take.problems > 0 { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(Theme.amber) }
                     if take.status == "recovered" { Image(systemName: "bandage").font(.system(size: 10)).foregroundStyle(Theme.amber).tooltip("Recovered after a crash") }
                     if PipelineStatus.running.contains(take.pipeline ?? "") {
@@ -199,9 +216,9 @@ struct TakeRow: View {
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: take.folder)]) }
             Divider()
             Button(take.pipeline == nil ? "Transcribe" : "Re-transcribe") { model.transcribe([take]) }
-                .disabled(PipelineStatus.running.contains(take.pipeline ?? ""))
+                .disabled(PipelineStatus.running.contains(take.pipeline ?? "") || model.isRecording(take))
             Divider()
-            Button("Move to Trash…", role: .destructive) { model.pendingTrash = take }
+            Button("Move to Trash…", role: .destructive) { model.pendingTrash = take }.disabled(model.isRecording(take))
         }
     }
 }
@@ -250,6 +267,10 @@ struct TakeDetail: View {
                 ZStack(alignment: .topLeading) {
                     if snapshotting {
                         Color.black.overlay { if let poster { Image(decorative: poster, scale: 1).resizable().aspectRatio(contentMode: .fit) } }
+                    } else if active {
+                        // Its movies are still being written: nothing to play yet.
+                        Color.black.overlay { Label("Recording — it can be played once it is saved", systemImage: "record.circle").font(Theme.ui(12)).foregroundStyle(Theme.muted) }
+                            .frame(minHeight: 160)
                     } else if multi && videos.count > 1 {
                         angleGrid
                     } else {
@@ -296,7 +317,8 @@ struct TakeDetail: View {
                     Spacer()
                     IconButton(symbol: "checkmark", label: "Good · G", tint: take.rating == .good ? Theme.green : Theme.muted) { model.rate(take, .good) }
                     IconButton(symbol: "xmark", label: "Bad · B", tint: take.rating == .bad ? Theme.red : Theme.muted) { model.rate(take, .bad) }
-                    IconButton(symbol: "trash", label: "Move to Trash…") { model.pendingTrash = take }
+                    IconButton(symbol: "trash", label: active ? "Stop recording before moving it to the Trash" : "Move to Trash…") { model.pendingTrash = take }
+                        .disabled(active)
                     Theme.line.frame(width: 1, height: 16)
                     IconButton(symbol: "folder", label: "Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
                 }
@@ -316,6 +338,8 @@ struct TakeDetail: View {
                 }
             }
         }
+        // Saved (it was being recorded when it was opened): now there is something to play.
+        .onChange(of: take.status) { loadAll() }
         .onChange(of: take.pipeline) { old, new in
             // Finished (or failed) while open: pick up the new transcript and summary.
             if PipelineStatus.running.contains(old ?? ""), !PipelineStatus.running.contains(new ?? "") {
@@ -392,18 +416,20 @@ struct TakeDetail: View {
     }
 
     var running: Bool { PipelineStatus.running.contains(take.pipeline ?? "") }
+    /// This take is being recorded right now.
+    var active: Bool { model.isRecording(take) }
 
     /// What happened with this take's transcript and summary, and a way to (re)run it.
     @ViewBuilder var transcriptStatus: some View {
         let p = take.pipeline
-        let failed = p == PipelineStatus.interrupted || (p?.hasPrefix(PipelineStatus.failedPrefix) ?? false)
+        let failed = p == PipelineStatus.interrupted || (p?.hasPrefix(PipelineStatus.failedPrefix) ?? false) || (p == PipelineStatus.done && take.titleError != nil)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if running { ProgressView().controlSize(.mini) }
                 Text(statusLine).font(Theme.ui(11)).foregroundStyle(failed ? Theme.amber : Theme.muted)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
-            if !running {
+            if !running && !active {
                 Button { model.transcribe([take]) } label: {
                     Label(failed ? "Retry" : p == nil ? "Transcribe" : "Re-transcribe", systemImage: "text.bubble")
                 }
@@ -417,6 +443,7 @@ struct TakeDetail: View {
         switch take.pipeline {
         case PipelineStatus.done?:
             let by = transcript.map { "Transcribed by \(Providers.info($0.provider)?.name ?? $0.provider)" } ?? "Transcribed"
+            if let e = take.titleError { return by + ". The title failed: \(e)" }
             return summary == nil ? by + ". No title: no title provider was available, or the take was too short." : by + "."
         case PipelineStatus.noSpeech?:
             return "No speech detected" + (transcript.map { " (\(Providers.info($0.provider)?.name ?? $0.provider))" } ?? "") + "."
@@ -563,16 +590,21 @@ struct TakeDetail: View {
 
     func loadAll() {
         segments = TakeSegments.load(folder)
-        defer { loadThumbs() }
         manifest = try? TakeManifest.load(folder)
         transcript = try? Transcript.load(folder)
         summary = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8)
+        // Half-written movies are not opened: no player, no frame grabs. It loads when the take is saved.
+        guard !active else { return }
+        defer { loadThumbs() }
         if let v = videos.first(where: { $0.source?.kind == .camera }) ?? videos.first {
             load(v.name)
-            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: folder.appendingPathComponent(v.name)))
-            gen.maximumSize = CGSize(width: 1280, height: 1280)
-            gen.appliesPreferredTrackTransform = true
-            poster = try? gen.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600), actualTime: nil)
+            // Only snapshots show the poster, and grabbing it blocks the main thread.
+            if snapshotting {
+                let gen = AVAssetImageGenerator(asset: AVURLAsset(url: folder.appendingPathComponent(v.name)))
+                gen.maximumSize = CGSize(width: 1280, height: 1280)
+                gen.appliesPreferredTrackTransform = true
+                poster = try? gen.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600), actualTime: nil)
+            }
         }
     }
 

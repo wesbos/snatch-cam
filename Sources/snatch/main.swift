@@ -13,6 +13,7 @@ snatch — multi-source recorder
 
   snatch project new NAME [--folder PATH]      create and switch to a project
   snatch project list | use NAME | show        NAME can be a unique prefix
+  snatch project open PATH                     add back a project folder that is already on disk (reads its project.json)
   snatch scene [show]                          the current project's sources and settings
   snatch scene set [SOURCE/ENCODING OPTIONS]   change them (devices are remembered by fingerprint)
 
@@ -24,7 +25,8 @@ snatch — multi-source recorder
   snatch takes [--project NAME] [--json]
   snatch take show N | rate N good|bad|clear [--note TEXT] | trash N [--yes]
   snatch rescan [--project NAME]               rebuild the index from take.json files
-  snatch recover [DIR]                         finish interrupted takes (all projects, or under DIR)
+  snatch recover [DIR] [--force]               finish interrupted takes (all projects, or under DIR)
+                                              (--force: even a take that looks like it is still being recorded)
   snatch transcribe N|--missing|--all [--provider ID]
                                               (re)run transcript + summary: take N, takes without a transcript,
                                               or every take in the project
@@ -32,7 +34,8 @@ snatch — multi-source recorder
   snatch import [--matched | NAME…]            camera cards (Insta360…): list clips, copy the ones that match takes,
                                               or named clips (the card is only read, never changed)
   snatch preview screen|camera|NAME [--out F]  JPEG of what a source sees now
-  snatch search QUERY [--project NAME]         search what was said across takes
+  snatch search QUERY [--project NAME] [--raw] search what was said across takes: all the words, "exact phrase", prefix*
+                                              (--raw: SQLite FTS5 syntax, e.g. intro OR outro)
   snatch config                                show providers, keys and models
   snatch config key PROVIDER KEY | --clear     store an API key in the Keychain (xai, openai, groq, deepgram,
                                               assemblyai, elevenlabs, google, anthropic, custom)
@@ -102,6 +105,12 @@ case "project":
             print("✓ \(p.name)  →  \(p.folder)")
             print(describe(p.scene))
         } catch { fail("\(error)") }
+    case "open":
+        guard let path = args.first else { fail("snatch project open PATH") }
+        do {
+            let p = try lib.openProject(folder: URL(fileURLWithPath: path))
+            print("✓ \(p.name)  →  \(p.folder)  (\((try? lib.takes(project: p.id).count) ?? 0) takes)")
+        } catch { fail("\(error)") }
     case "list":
         let current = (try? lib.currentProject())?.id
         for p in (try? lib.projects()) ?? [] {
@@ -116,7 +125,7 @@ case "project":
         let p = projectArg(lib)
         print("● \(p.name)  \(p.folder)")
         print(describe(p.scene))
-    default: fail("snatch project new|list|use|show")
+    default: fail("snatch project new|open|list|use|show")
     }
 
 case "scene":
@@ -201,7 +210,7 @@ case "take":
             print("  timecode \(m.startTimecode)")
             for pr in m.report?.problems ?? [] { print("  ⚠ \(pr)") }
         }
-        print("  post-take: \(t.pipeline ?? "not run")")
+        print("  post-take: \(t.pipeline ?? "not run")" + (t.titleError.map { " (title failed: \($0))" } ?? ""))
         if let s = try? String(contentsOf: URL(fileURLWithPath: t.folder).appendingPathComponent("summary.md"), encoding: .utf8) { print(s) }
     case "rate":
         guard args.count >= 3 else { fail("snatch take rate N good|bad|clear") }
@@ -283,7 +292,8 @@ case "import":
             print("\(card.camera) on \(card.volumeName): \(card.clips.count) clips, \(sugg.filter(\.imported).count) imported")
             for s in sugg.suffix(12) {
                 let when = s.clip.start?.formatted(date: .abbreviated, time: .shortened) ?? "?"
-                let take = s.take.map { String(format: "→ take %03d (%+.0f s)", $0.number, s.offset ?? 0) } ?? ""
+                let take = (s.take.map { String(format: "→ take %03d (%+.0f s)", $0.number, s.offset ?? 0) } ?? "")
+                    + (s.alsoIn.isEmpty ? "" : "  also during take \(s.alsoIn.map { String($0.number) }.joined(separator: ", "))")
                 print("  \(s.imported ? "✓" : " ") \(s.clip.name)  \(when)  \(Int(s.clip.duration ?? 0))s  \(take)")
             }
             continue
@@ -302,8 +312,10 @@ case "import":
 case "search":
     let lib = openLibrary()
     let pid = option("--project").map { require(try? lib.findProject($0), "no project matches \"\($0)\"").id }
+    let raw = flag("--raw")
     guard !args.isEmpty else { fail("snatch search QUERY") }
-    let hits = try lib.search(args.joined(separator: " "), project: pid)
+    let hits: [Library.SearchHit]
+    do { hits = try lib.search(args.joined(separator: " "), project: pid, raw: raw) } catch { fail("\(error)") }
     if hits.isEmpty { print("no matches") }
     for h in hits { print(String(format: "%@ %@ take %03d  %@", h.rating == .good ? "✓" : h.rating == .bad ? "✗" : "·", h.project, h.take, h.snippet)) }
 
@@ -370,21 +382,24 @@ case "preview":
 case "rescan":
     let lib = openLibrary()
     let p = projectArg(lib)
-    let r = try lib.rescan(project: p)
+    let r: Library.RescanResult
+    do { r = try lib.rescan(project: p) } catch { fail("\(error)") }
     print("● \(p.name): \(r.indexed) takes indexed, \(r.removed) missing removed")
+    for s in r.skipped { print("  ! skipped \(s)") }
 
 case "recover":
     var takes: [URL] = []
+    let force = flag("--force")
     let lib = args.first == nil ? openLibrary() : nil
     if let dir = args.first {
-        takes = Recovery.findInterrupted(under: URL(fileURLWithPath: dir))
+        takes = Recovery.findInterrupted(under: URL(fileURLWithPath: dir), includingLive: force)
     } else {
-        for p in (try? lib!.projects()) ?? [] { takes += Recovery.findInterrupted(under: p.takesFolder, depth: 1) }
+        for p in (try? lib!.projects()) ?? [] { takes += Recovery.findInterrupted(under: p.takesFolder, depth: 1, includingLive: force) }
     }
     if takes.isEmpty { print("no interrupted takes") }
     for t in takes {
         do {
-            let r = try await Recovery.recover(t)
+            let r = try await Recovery.recover(t, force: force)
             print(String(format: "✓ %@  %.1f s", t.lastPathComponent, r.durationSeconds))
             for (f, d) in r.files.sorted(by: { $0.key < $1.key }) { print(String(format: "    %@  %.3f s", f, d)) }
             for n in r.notes { print("    ! \(n)") }
