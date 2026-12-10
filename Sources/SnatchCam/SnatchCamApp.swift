@@ -13,6 +13,7 @@ struct SnatchCamApp: App {
                 MainView(model: model)
                     .frame(minWidth: 980, minHeight: 620)
                     .sheet(isPresented: Binding(get: { model.showPermissions }, set: { model.showPermissions = $0 })) { PermissionsView(model: model) }
+                    .sheet(isPresented: Binding(get: { model.showImport }, set: { model.showImport = $0 })) { ImportView(model: model) }
             } else {
                 Text(delegate.startupError ?? "Starting…").padding(40)
             }

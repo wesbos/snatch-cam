@@ -46,6 +46,24 @@ public struct TakeManifest: Codable, Sendable {
         public var kind: String
         public var source: SourceInfo?
         public var embeddedAudio: [String] = []
+        /// Imported from a camera that recorded on its own ("Insta360 Luna Ultra"); not recorded by this app.
+        public var external: String?
+        /// For external clips: seconds from the take's t0 to the clip's first frame (from the clips' clocks).
+        public var offset: Double?
+
+        public init(name: String, kind: String, source: SourceInfo? = nil, embeddedAudio: [String] = []) {
+            self.name = name; self.kind = kind; self.source = source; self.embeddedAudio = embeddedAudio
+        }
+
+        public init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            name = try c.decode(String.self, forKey: .name)
+            kind = try c.decode(String.self, forKey: .kind)
+            source = try c.decodeIfPresent(SourceInfo.self, forKey: .source)
+            embeddedAudio = try c.decodeIfPresent([String].self, forKey: .embeddedAudio) ?? []
+            external = try c.decodeIfPresent(String.self, forKey: .external)
+            offset = try c.decodeIfPresent(Double.self, forKey: .offset)
+        }
     }
     public var version = 1
     public var status: String

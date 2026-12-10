@@ -252,7 +252,8 @@ struct TakeDetail: View {
                     if videos.count > 1 {
                         HStack(spacing: 2) {
                             ForEach(videos, id: \.name) { v in
-                                IconButton(symbol: v.source?.kind == .camera ? "video" : "display", label: v.name,
+                                IconButton(symbol: v.external != nil ? "camera" : v.source?.kind == .camera ? "video" : "display",
+                                           label: v.external.map { "\($0) · \(URL(fileURLWithPath: v.name).lastPathComponent)" } ?? v.name,
                                            tint: currentVideo == v.name ? Theme.text : Theme.chipText) { load(v.name) }
                             }
                         }
@@ -289,7 +290,13 @@ struct TakeDetail: View {
             }
             side
         }
-        .onAppear(perform: loadAll)
+        .onAppear {
+            loadAll()
+            // `now` is take time (seconds from t0): the playing file's time plus its offset (external angles).
+            timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { t in
+                MainActor.assumeIsolated { now = (t.seconds.isFinite ? t.seconds : 0) + currentOffset }
+            }
+        }
         .onChange(of: take.pipeline) { old, new in
             // Finished (or failed) while open: pick up the new transcript and summary.
             if PipelineStatus.running.contains(old ?? ""), !PipelineStatus.running.contains(new ?? "") {
@@ -298,7 +305,10 @@ struct TakeDetail: View {
                 segments = TakeSegments.load(folder)
             }
         }
-        .onDisappear { player.pause() }
+        .onDisappear {
+            player.pause()
+            if let timeObserver { player.removeTimeObserver(timeObserver) }
+        }
     }
 
     @State private var currentVideo = ""
@@ -340,7 +350,7 @@ struct TakeDetail: View {
                 }
                 if let words = transcript?.words, !words.isEmpty {
                     Theme.line.frame(height: 1)
-                    TranscriptText(words: words) { t in player.seek(to: CMTime(seconds: t, preferredTimescale: 600)); player.play() }
+                    TranscriptText(words: words) { t in seek(t); player.play() }
                 }
             }
             .padding(14)
@@ -395,8 +405,12 @@ struct TakeDetail: View {
         }
     }
 
+    /// Seconds from take t0 to the playing file's first frame (0 for files this app recorded).
+    var currentOffset: Double { videos.first { $0.name == currentVideo }?.offset ?? 0 }
+
+    /// Seeks to a take time (the playing file may start later or earlier than the take).
     func seek(_ t: Double) {
-        player.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        player.seek(to: CMTime(seconds: max(0, t - currentOffset), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         now = t
     }
 
@@ -421,11 +435,12 @@ struct TakeDetail: View {
         }
     }
 
+    /// Switches angle and keeps the position in take time: this app's files share t0; external clips carry an offset.
     func load(_ name: String) {
-        let t = player.currentTime()
+        let takeTime = player.currentTime().seconds.isFinite ? player.currentTime().seconds + currentOffset : 0
         player.replaceCurrentItem(with: AVPlayerItem(url: folder.appendingPathComponent(name)))
-        player.seek(to: t)  // switching angle keeps the position: all files share t0
         currentVideo = name
+        player.seek(to: CMTime(seconds: max(0, takeTime - currentOffset), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 }
 

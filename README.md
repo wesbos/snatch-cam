@@ -163,6 +163,16 @@ In Takes:
 
 `snatch segments N [--redo]` prints them; MCP has `segment_take`, and `get_transcript` includes them.
 
+## Footage from other cameras (Insta360 and other cards)
+
+Plug in a camera or its card. A banner names the camera (an Insta360 card says which model) and how many clips match takes in this project. **Review…** opens the import sheet:
+- Clips recorded during a take are pre-checked. They are copied into the take (`external/<camera>/`) and become another angle in Takes, lined up by the clips' clocks.
+- Other new clips are grouped by day. If checked, they go into `<project>/external/<camera>/`.
+- Copies are verified with SHA-256 and the camera's `.lrv` proxy comes along.
+- **The card is only read**: nothing on it is renamed, marked or deleted. What's been imported is remembered in the library.
+
+`snatch import` lists the clips; `snatch import --matched` copies the ones that match takes, and `snatch import NAME…` copies named clips.
+
 ## MCP (Claude Code and other agents)
 
 ```sh

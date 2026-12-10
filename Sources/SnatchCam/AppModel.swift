@@ -138,6 +138,7 @@ final class AppModel {
         try? library.markInterruptedPipelines()
         // Keys saved by an earlier build trust only that program: re-save them so the app and CLI share them (once).
         if !snapshotting { Credentials.shareExistingKeys() }
+        if !snapshotting { watchCards() }
         let recovered = await controller.recoverAll()
         if !recovered.isEmpty { message = "Recovered \(recovered.count) interrupted take\(recovered.count == 1 ? "" : "s")" }
         reload()
@@ -209,6 +210,64 @@ final class AppModel {
 
     /// Which connected device each output is using now.
     var resolved: [String: SnatchCore.Scene.Match] { scene.resolve(catalog: catalog) }
+
+    // MARK: External cameras
+
+    /// Camera cards mounted now (scanned), newest mount first.
+    var cards: [ExternalMedia.Card] = []
+    var showImport = false
+    /// Clip path → copy progress 0…1 while importing; nil when idle.
+    var importProgress: [String: Double]?
+    var importDone: [String] = []
+    private var mountObservers: [Any] = []
+
+    func watchCards() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            mountObservers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { Task { await self?.rescanCards() } }
+            })
+        }
+        Task { await rescanCards() }
+    }
+
+    func rescanCards() async {
+        var found: [ExternalMedia.Card] = []
+        for v in ExternalMedia.cards() { found.append(await ExternalMedia.scan(v)) }
+        cards = found
+    }
+
+    /// What's on the mounted cards for the current project.
+    var importSuggestions: [ExternalMedia.Suggestion] {
+        cards.flatMap { ExternalMedia.suggest($0, takes: takes, library: library) }
+    }
+
+    func importClips(_ chosen: [ExternalMedia.Suggestion]) {
+        guard importProgress == nil, let project else { return }
+        importProgress = Dictionary(uniqueKeysWithValues: chosen.map { ($0.clip.path, 0) })
+        importDone = []
+        let lib = library, cards = cards
+        Task.detached { [weak self] in
+            var failed: [String] = []
+            for s in chosen {
+                guard let card = cards.first(where: { s.clip.path.hasPrefix($0.volume.path) }) else { continue }
+                do {
+                    try ExternalMedia.importClip(s, card: card, project: project, library: lib) { p in
+                        Task { @MainActor in self?.importProgress?[s.clip.path] = p }
+                    }
+                    await MainActor.run { self?.importDone.append(s.clip.path) }
+                } catch { failed.append("\(s.clip.name): \(error)") }
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.importProgress = nil
+                self.refreshTakes()
+                let ok = chosen.count - failed.count
+                self.message = "Imported \(ok) clip\(ok == 1 ? "" : "s")" + (failed.isEmpty ? "" : ", \(failed.count) failed")
+                self.lastProblems = failed
+            }
+        }
+    }
 
     // MARK: Hidden inputs
 

@@ -29,6 +29,8 @@ snatch — multi-source recorder
                                               (re)run transcript + summary: take N, takes without a transcript,
                                               or every take in the project
   snatch segments N [--redo] [--provider ID]   attempts, flubs and chatter found in take N (re-detect with --redo)
+  snatch import [--matched | NAME…]            camera cards (Insta360…): list clips, copy the ones that match takes,
+                                              or named clips (the card is only read, never changed)
   snatch preview screen|camera|NAME [--out F]  JPEG of what a source sees now
   snatch search QUERY [--project NAME]         search what was said across takes
   snatch config                                show providers, keys and models
@@ -261,6 +263,37 @@ case "segments":
     for s in segs.segments {
         print(String(format: "  %@ %3d:%05.2f–%3d:%05.2f  %-7@ %@", mark[s.kind]!, Int(s.start) / 60, s.start.truncatingRemainder(dividingBy: 60),
                      Int(s.end) / 60, s.end.truncatingRemainder(dividingBy: 60), s.kind.rawValue, s.label))
+    }
+
+case "import":
+    // snatch import                 list clips on mounted camera cards for the current project
+    // snatch import --matched       copy every clip that overlaps a take
+    // snatch import NAME…           copy these clips (file names on the card)
+    let lib = openLibrary()
+    let p = projectArg(lib)
+    let matchedOnly = flag("--matched")
+    let vols = ExternalMedia.cards()
+    if vols.isEmpty { print("no camera cards mounted"); exit(0) }
+    let takes = try lib.takes(project: p.id)
+    for v in vols {
+        let card = await ExternalMedia.scan(v)
+        let sugg = ExternalMedia.suggest(card, takes: takes, library: lib)
+        let pick = matchedOnly ? sugg.filter { $0.take != nil && !$0.imported } : sugg.filter { args.contains($0.clip.name) }
+        if pick.isEmpty {
+            print("\(card.camera) on \(card.volumeName): \(card.clips.count) clips, \(sugg.filter(\.imported).count) imported")
+            for s in sugg.suffix(12) {
+                let when = s.clip.start?.formatted(date: .abbreviated, time: .shortened) ?? "?"
+                let take = s.take.map { String(format: "→ take %03d (%+.0f s)", $0.number, s.offset ?? 0) } ?? ""
+                print("  \(s.imported ? "✓" : " ") \(s.clip.name)  \(when)  \(Int(s.clip.duration ?? 0))s  \(take)")
+            }
+            continue
+        }
+        for s in pick {
+            do {
+                let dest = try ExternalMedia.importClip(s, card: card, project: p, library: lib)
+                print("✓ \(s.clip.name) → \(dest.path)")
+            } catch { print("✗ \(s.clip.name): \(error)") }
+        }
     }
 
 case "search":

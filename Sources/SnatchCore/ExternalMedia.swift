@@ -1,0 +1,220 @@
+import AVFoundation
+import CryptoKit
+import Foundation
+
+/// Footage from cameras that record on their own (an Insta360 Luna on a card, an action cam): found on mounted
+/// volumes, matched to takes by time, and copied in.
+///
+/// The card is only ever read: no renames, no sidecar files, no deletes. What has been imported is remembered in
+/// the library database.
+public enum ExternalMedia {
+    public struct Card: Sendable, Equatable {
+        public var volume: URL
+        public var volumeName: String
+        /// Stable per card (formatting changes it).
+        public var volumeUUID: String
+        /// "Insta360 Luna Ultra", or "Camera" when the card doesn't say.
+        public var camera: String
+        public var clips: [Clip]
+    }
+
+    public struct Clip: Sendable, Equatable, Codable, Identifiable {
+        public var id: String { path }
+        public var path: String
+        public var name: String
+        public var size: Int64
+        /// When the clip started (the file's creation_time, UTC), and its length.
+        public var start: Date?
+        public var duration: Double?
+        public var width: Int?
+        public var height: Int?
+        /// The low-resolution proxy the camera wrote next to it (Insta360 .lrv), if any.
+        public var proxy: String?
+    }
+
+    /// A clip with where it belongs and whether it's been copied already.
+    public struct Suggestion: Sendable, Identifiable {
+        public var id: String { clip.id }
+        public var clip: Clip
+        /// The take it overlaps (same project), if any.
+        public var take: TakeRecord?
+        /// Seconds from the take's t0 to the clip's first frame (negative: the clip started first).
+        public var offset: Double?
+        public var imported: Bool
+    }
+
+    static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+
+    // MARK: Finding cards
+
+    /// Mounted removable volumes with a camera folder (DCIM).
+    public static func cards() -> [URL] {
+        let keys: [URLResourceKey] = [.volumeIsRemovableKey, .volumeIsEjectableKey, .volumeIsInternalKey]
+        let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        return vols.filter { v in
+            let r = try? v.resourceValues(forKeys: Set(keys))
+            let removable = r?.volumeIsRemovable == true || r?.volumeIsEjectable == true || r?.volumeIsInternal == false
+            var dir: ObjCBool = false
+            return removable && FileManager.default.fileExists(atPath: v.appendingPathComponent("DCIM").path, isDirectory: &dir) && dir.boolValue
+        }
+    }
+
+    /// Lists a card's clips (reading each file's header for start time and length).
+    public static func scan(_ volume: URL) async -> Card {
+        let fm = FileManager.default
+        let uuid = (try? volume.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString ?? volume.lastPathComponent
+        let dcim = volume.appendingPathComponent("DCIM")
+        var clips: [Clip] = []
+        let files = (fm.enumerator(at: dcim, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])?.allObjects as? [URL]) ?? []
+        let proxies = Set(files.filter { $0.pathExtension.lowercased() == "lrv" }.map(\.lastPathComponent))
+        for f in files where videoExtensions.contains(f.pathExtension.lowercased()) {
+            var c = Clip(path: f.path, name: f.lastPathComponent, size: Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0))
+            let lrv = f.lastPathComponent.replacingOccurrences(of: "VID_", with: "LRV_").replacingOccurrences(of: ".\(f.pathExtension)", with: ".lrv")
+            if proxies.contains(lrv) { c.proxy = f.deletingLastPathComponent().appendingPathComponent(lrv).path }
+            let asset = AVURLAsset(url: f)
+            c.duration = (try? await asset.load(.duration)).map(\.seconds)
+            c.start = try? await asset.load(.creationDate)?.load(.dateValue)
+            if c.start == nil { c.start = (try? f.resourceValues(forKeys: [.creationDateKey]))?.creationDate }
+            if let track = try? await asset.loadTracks(withMediaType: .video).first, let size = try? await track.load(.naturalSize) {
+                c.width = Int(size.width); c.height = Int(size.height)
+            }
+            clips.append(c)
+        }
+        clips.sort { ($0.start ?? .distantPast) < ($1.start ?? .distantPast) }
+        return Card(volume: volume, volumeName: volume.lastPathComponent, volumeUUID: uuid, camera: cameraName(volume), clips: clips)
+    }
+
+    /// The camera model, from the card's own index when it has one (Insta360 writes it into DCIM/fileinfo_list.list).
+    static func cameraName(_ volume: URL) -> String {
+        if let d = try? Data(contentsOf: volume.appendingPathComponent("DCIM/fileinfo_list.list"), options: .mappedIfSafe) {
+            let text = String(decoding: d.prefix(4096), as: UTF8.self)
+            if let r = text.range(of: #"Insta360 [A-Za-z0-9 ]+"#, options: .regularExpression) {
+                return text[r].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return "Camera"
+    }
+
+    // MARK: Matching
+
+    /// Pairs each clip with the take it overlaps (clocks can disagree by a minute or two), and marks imported ones.
+    public static func suggest(_ card: Card, takes: [TakeRecord], library: Library) -> [Suggestion] {
+        let done = (try? library.importedClips(volume: card.volumeUUID)) ?? []
+        return card.clips.map { c in
+            var s = Suggestion(clip: c, imported: done.contains(key(c)))
+            if let start = c.start, let dur = c.duration {
+                let end = start.addingTimeInterval(dur)
+                let tolerance: TimeInterval = 120
+                let best = takes.compactMap { t -> (TakeRecord, Double)? in
+                    guard let ts = t.startedAt, let td = t.durationSeconds else { return nil }
+                    let overlap = min(end, ts.addingTimeInterval(td + tolerance)).timeIntervalSince(max(start, ts.addingTimeInterval(-tolerance)))
+                    return overlap > 0 ? (t, overlap) : nil
+                }.max { $0.1 < $1.1 }
+                if let (t, _) = best, let ts = t.startedAt {
+                    s.take = t
+                    s.offset = start.timeIntervalSince(ts)
+                }
+            }
+            return s
+        }
+    }
+
+    static func key(_ c: Clip) -> String { "\(c.name)|\(c.size)" }
+
+    // MARK: Copying
+
+    /// Copies a clip (and its proxy) into the take's `external/<camera>/` folder, or the project's when it matches no
+    /// take, and verifies the copy with SHA-256. The card is opened read-only.
+    @discardableResult
+    public static func importClip(_ s: Suggestion, card: Card, project: Project, library: Library,
+                                  progress: (@Sendable (Double) -> Void)? = nil) throws -> URL {
+        let base = s.take.map { URL(fileURLWithPath: $0.folder) } ?? URL(fileURLWithPath: project.folder)
+        let dir = base.appendingPathComponent("external").appendingPathComponent(card.camera)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(s.clip.name)
+        let src = URL(fileURLWithPath: s.clip.path)
+        let hash = try copyVerified(src, to: dest, progress: progress)
+        if let proxy = s.clip.proxy {
+            _ = try? copyVerified(URL(fileURLWithPath: proxy), to: dir.appendingPathComponent(URL(fileURLWithPath: proxy).lastPathComponent), progress: nil)
+        }
+        // Matched clips become another angle of the take.
+        if let t = s.take {
+            let folder = URL(fileURLWithPath: t.folder)
+            var m = try TakeManifest.load(folder)
+            let rel = "external/\(card.camera)/\(s.clip.name)"
+            m.files.removeAll { $0.name == rel }
+            var f = TakeManifest.File(name: rel, kind: "video")
+            f.external = card.camera
+            f.offset = s.offset
+            m.files.append(f)
+            try m.save(to: folder)
+            _ = try library.indexTake(folder: folder, project: project)
+        }
+        try library.recordImport(volume: card.volumeUUID, key: key(s.clip), destination: dest.path, sha256: hash)
+        return dest
+    }
+
+    /// Streams src → a temporary file next to dst while hashing, re-hashes the written file, then renames into place.
+    static func copyVerified(_ src: URL, to dst: URL, progress: (@Sendable (Double) -> Void)?) throws -> String {
+        let fm = FileManager.default
+        let tmp = dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).importing")
+        try? fm.removeItem(at: tmp)
+        guard fm.createFile(atPath: tmp.path, contents: nil) else { throw SnatchError.writer("can't write \(tmp.path)") }
+        let input = try FileHandle(forReadingFrom: src)   // read-only: the card is never written
+        let output = try FileHandle(forWritingTo: tmp)
+        defer { try? input.close(); try? output.close() }
+        let total = Double((try? src.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 1)
+        var hasher = SHA256()
+        var copied = 0.0
+        while let chunk = try input.read(upToCount: 8 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+            try output.write(contentsOf: chunk)
+            copied += Double(chunk.count)
+            progress?(min(1, copied / max(total, 1)))
+        }
+        try output.synchronize()
+        let want = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let got = try sha256(tmp)
+        guard want == got else {
+            try? fm.removeItem(at: tmp)
+            throw SnatchError.writer("copy of \(src.lastPathComponent) didn't verify (checksum mismatch); the card is untouched")
+        }
+        try? fm.removeItem(at: dst)
+        try fm.moveItem(at: tmp, to: dst)
+        return want
+    }
+
+    static func sha256(_ url: URL) throws -> String {
+        let h = try FileHandle(forReadingFrom: url)
+        defer { try? h.close() }
+        var hasher = SHA256()
+        while let chunk = try h.read(upToCount: 8 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+extension Library {
+    func ensureImportsTable() throws {
+        try db.exec("""
+            CREATE TABLE IF NOT EXISTS imports (
+              volume TEXT NOT NULL, clip TEXT NOT NULL, destination TEXT NOT NULL, sha256 TEXT, imported REAL,
+              PRIMARY KEY (volume, clip));
+            """)
+    }
+
+    /// Keys ("name|size") of clips already copied from this card.
+    public func importedClips(volume: String) throws -> Set<String> {
+        try ensureImportsTable()
+        let rows = try db.query("SELECT clip, destination FROM imports WHERE volume = ?", [volume])
+        // A copy that was deleted since counts as not imported.
+        return Set(rows.filter { FileManager.default.fileExists(atPath: $0["destination"]?.text ?? "") }.compactMap { $0["clip"]?.text })
+    }
+
+    func recordImport(volume: String, key: String, destination: String, sha256: String) throws {
+        try ensureImportsTable()
+        try db.run("""
+            INSERT INTO imports (volume, clip, destination, sha256, imported) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(volume, clip) DO UPDATE SET destination = excluded.destination, sha256 = excluded.sha256, imported = excluded.imported
+            """, [volume, key, destination, sha256, Date()])
+    }
+}

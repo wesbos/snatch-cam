@@ -15,6 +15,7 @@ struct MainView: View {
                 Sidebar(model: model)
                 VStack(spacing: 0) {
                     Previews(model: model)
+                    if !model.cards.isEmpty { CardBanner(model: model) }
                     if let msg = model.message { MessageBar(text: msg, problems: model.lastProblems) { model.message = nil } }
                     else if let err = model.monitorError, !model.recording { MessageBar(text: err, problems: []) { model.monitorError = nil } }
                 }
