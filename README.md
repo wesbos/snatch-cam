@@ -130,6 +130,8 @@ Choose the services in **Settings (⌘,)**, with `snatch config`, or over MCP (`
 - **Automatic** (the default) uses the first provider with a key, else Apple on-device.
 - Keys live in the login Keychain, one item per provider, readable by the app and the CLI. A key saved or removed by one is seen by the other without a relaunch. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
 - Every model can be overridden per provider.
+- **Language:** this Mac's language by default; pick another, or "Detect automatically", in Settings › Transcription (`snatch config language fr|auto|default`).
+- Uploads are streamed from disk, and a rate limit, server error or dropped connection is retried three times before a take fails.
 
 ```sh
 snatch config                                   # what's chosen, which keys are set

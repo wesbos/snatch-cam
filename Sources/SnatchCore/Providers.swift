@@ -296,8 +296,20 @@ public struct TranscriptionSettings: Codable, Sendable, Equatable {
     public var models: [String: String] = [:]
     public var summaryModels: [String: String] = [:]
     public var customBaseURL: String?
+    /// The language spoken in takes: a code ("en", "fr"), "auto" to let the provider detect it, or nil for this Mac's language.
+    public var language: String?
 
     public init() {}
+
+    /// What providers are given: a language code, or nil to detect. (Apple and Google cannot detect and then use
+    /// this Mac's language.)
+    public var languageCode: String? {
+        switch language?.trimmingCharacters(in: .whitespaces).lowercased() {
+        case nil, ""?: Locale.current.language.languageCode?.identifier ?? "en"
+        case "auto"?: nil
+        case let code?: code
+        }
+    }
 
     static let autoOrder = ["xai", "openai", "deepgram", "assemblyai", "elevenlabs", "groq", "google", "custom"]
 
@@ -496,22 +508,49 @@ public enum ProviderCheck {
 // MARK: - HTTP helpers
 
 enum HTTP {
+    /// A multipart form whose file parts stay on disk: the body is written to a temporary file and uploaded from
+    /// there, so an hour of audio is never held in memory (twice, with the form around it).
     struct Multipart {
+        private enum Part { case text(String), file(URL) }
         let boundary = "snatch-\(UUID().uuidString)"
-        var body = Data()
+        private var parts: [Part] = []
         mutating func field(_ name: String, _ value: String) {
-            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
+            parts.append(.text("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n"))
         }
-        mutating func file(_ name: String, filename: String, type: String, data: Data) {
-            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"\(filename)\"\r\nContent-Type: \(type)\r\n\r\n".utf8))
-            body.append(data)
-            body.append(Data("\r\n".utf8))
+        mutating func file(_ name: String, filename: String, type: String, url: URL) {
+            parts.append(.text("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"\(filename)\"\r\nContent-Type: \(type)\r\n\r\n"))
+            parts.append(.file(url))
+            parts.append(.text("\r\n"))
         }
-        mutating func finish() -> Data { body.append(Data("--\(boundary)--\r\n".utf8)); return body }
         var contentType: String { "multipart/form-data; boundary=\(boundary)" }
+
+        func write(to dst: URL) throws {
+            FileManager.default.createFile(atPath: dst.path, contents: nil)
+            let out = try FileHandle(forWritingTo: dst)
+            defer { try? out.close() }
+            for p in parts + [.text("--\(boundary)--\r\n")] {
+                switch p {
+                case .text(let s): try out.write(contentsOf: Data(s.utf8))
+                case .file(let url):
+                    let input = try FileHandle(forReadingFrom: url)
+                    defer { try? input.close() }
+                    while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty { try out.write(contentsOf: chunk) }
+                }
+            }
+        }
+
+        /// POSTs the form with `req` (its Content-Type is set here) and returns the response body.
+        func send(_ req: URLRequest, _ who: String) async throws -> Data {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-form-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            try write(to: tmp)
+            var req = req
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            return try await HTTP.send(req, body: .file(tmp), who)
+        }
     }
 
-    enum Body: Sendable { case none, data(Data) }
+    enum Body: Sendable { case none, data(Data), file(URL) }
     typealias Transport = @Sendable (URLRequest, Body) async throws -> (Data, URLResponse)
 
     /// How requests reach the network: URLSession, or a stand-in bound by a test (`HTTP.$transport.withValue`).
@@ -519,7 +558,23 @@ enum HTTP {
         switch body {
         case .none: try await URLSession.shared.data(for: req)
         case .data(let d): try await URLSession.shared.upload(for: req, from: d)
+        case .file(let url): try await URLSession.shared.upload(for: req, fromFile: url)
         }
+    }
+
+    /// Seconds to wait before retry 1, 2, 3 of a request that hit a rate limit, a server error or a dropped connection.
+    static let backoff: [Double] = [2, 6, 18]
+
+    /// Whether sending the same request again can help, and the server's Retry-After (seconds), if it gave one.
+    static func retryable(_ code: Int, _ resp: URLResponse) -> (Bool, Double?) {
+        let after = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap { Double($0) }
+        return ([408, 429, 500, 502, 503, 504, 529].contains(code), after)
+    }
+
+    /// Not a timeout: these requests wait up to 15 minutes for one, and three more of those help nobody.
+    static func retryable(_ error: Error) -> Bool {
+        guard let e = error as? URLError else { return false }
+        return [.networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(e.code)
     }
 
     /// The secrets a request carries in its headers: scrubbed from any error it produces, even if the Keychain
@@ -530,20 +585,32 @@ enum HTTP {
     }
 
     /// Sends a request and returns the body, throwing with the provider's name and error text on a non-2xx status.
+    /// A 429, a 5xx or a dropped connection is tried again (three times, with a growing pause): one busy moment
+    /// at the provider should not fail a take, or throw away the chunks already transcribed.
     /// Whatever is thrown is safe to store and show: no key, no URL query, no NSError dump.
-    static func send(_ req: URLRequest, body: Data? = nil, _ who: String) async throws -> Data {
+    static func send(_ req: URLRequest, body: Body = .none, _ who: String) async throws -> Data {
         let secrets = secrets(in: req)
-        let data: Data, resp: URLResponse
-        do { (data, resp) = try await transport(req, body.map { .data($0) } ?? .none) } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
-            throw SnatchError.writer("\(who): \(Redact.describe(error, secrets: secrets))")
-        }
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code) else {
+        var attempt = 0
+        while true {
+            let data: Data, resp: URLResponse
+            do { (data, resp) = try await transport(req, body) } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+                if retryable(error), attempt < backoff.count {
+                    try await Poll.sleep(backoff[attempt]); attempt += 1
+                    continue
+                }
+                throw SnatchError.writer("\(who): \(Redact.describe(error, secrets: secrets))")
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(code) { return data }
+            let (again, after) = retryable(code, resp)
+            if again, attempt < backoff.count {
+                try await Poll.sleep(min(60, max(backoff[attempt], after ?? 0))); attempt += 1
+                continue
+            }
             // Some servers quote the request (or the key they rejected) back in the error body.
             throw SnatchError.writer("\(who) HTTP \(code): \(Redact.text(String(decoding: data.prefix(500), as: UTF8.self), secrets: secrets))")
         }
-        return data
     }
 
     static func json(_ data: Data) throws -> [String: Any] {
@@ -594,8 +661,12 @@ enum Chunked {
         var texts: [String] = [], words: [Transcript.Word] = [], language: String?
         for c in chunks {
             let r = try await one(c.url)
-            texts.append(r.text.trimmingCharacters(in: .whitespacesAndNewlines))
-            words += r.words.map { var w = $0; w.start += c.offset; w.end += c.offset; return w }
+            let text = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            texts.append(text)
+            // Text without timings (the gpt-4o transcribe models): spread it over the chunk, so the take still has
+            // segments and subtitles instead of "No dialogue".
+            words += r.words.isEmpty ? Transcript.words(fromSegments: [(text, c.offset, c.offset + c.duration)])
+                : r.words.map { var w = $0; w.start += c.offset; w.end += c.offset; return w }
             language = language ?? r.language
         }
         let duration = chunks.last.map { $0.offset + $0.duration }
@@ -638,12 +709,11 @@ public struct OpenAICompatibleTranscriber: TranscriptionProvider {
                 form.field("timestamp_granularities[]", "word")
                 form.field("timestamp_granularities[]", "segment")
             }
-            form.file("file", filename: "audio.flac", type: "audio/flac", data: try Data(contentsOf: chunk))
+            form.file("file", filename: "audio.flac", type: "audio/flac", url: chunk)
             var req = URLRequest(url: try ProviderInfo.endpoint(baseURL, "/audio/transcriptions"))
             req.httpMethod = "POST"; req.timeoutInterval = 600
             if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-            req.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
-            let o = try HTTP.json(try await HTTP.send(req, body: form.finish(), name))
+            let o = try HTTP.json(try await form.send(req, name))
             let text = o["text"] as? String ?? ""
             var words = (o["words"] as? [[String: Any]] ?? []).compactMap { w -> Transcript.Word? in
                 guard let t = w["word"] as? String, let s = w["start"] as? Double, let e = w["end"] as? Double else { return nil }
@@ -734,7 +804,7 @@ public struct DeepgramTranscriber: TranscriptionProvider {
         req.httpMethod = "POST"; req.timeoutInterval = 900
         req.setValue("Token \(key)", forHTTPHeaderField: "Authorization")
         req.setValue("audio/flac", forHTTPHeaderField: "Content-Type")
-        let o = try HTTP.json(try await HTTP.send(req, body: try Data(contentsOf: flac), "Deepgram"))
+        let o = try HTTP.json(try await HTTP.send(req, body: .file(flac), "Deepgram"))
         let results = o["results"] as? [String: Any]
         let channel = (results?["channels"] as? [[String: Any]])?.first
         let alt = (channel?["alternatives"] as? [[String: Any]])?.first
@@ -767,7 +837,7 @@ public struct AssemblyAITranscriber: TranscriptionProvider {
         }
         var up = request("upload", method: "POST")
         up.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        guard let uploadURL = try HTTP.json(try await HTTP.send(up, body: try Data(contentsOf: flac), "AssemblyAI upload"))["upload_url"] as? String else {
+        guard let uploadURL = try HTTP.json(try await HTTP.send(up, body: .file(flac), "AssemblyAI upload"))["upload_url"] as? String else {
             throw SnatchError.writer("AssemblyAI: no upload_url")
         }
         var create = request("transcript", method: "POST")
@@ -810,12 +880,11 @@ public struct ElevenLabsTranscriber: TranscriptionProvider {
         form.field("model_id", model)
         form.field("timestamps_granularity", "word")
         if let language { form.field("language_code", language) }
-        form.file("file", filename: "audio.flac", type: "audio/flac", data: try Data(contentsOf: flac))
+        form.file("file", filename: "audio.flac", type: "audio/flac", url: flac)
         var req = URLRequest(url: URL(string: "https://api.elevenlabs.io/v1/speech-to-text")!)
         req.httpMethod = "POST"; req.timeoutInterval = 900
         req.setValue(key, forHTTPHeaderField: "xi-api-key")
-        req.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
-        let o = try HTTP.json(try await HTTP.send(req, body: form.finish(), "ElevenLabs"))
+        let o = try HTTP.json(try await form.send(req, "ElevenLabs"))
         let words = (o["words"] as? [[String: Any]] ?? []).compactMap { w -> Transcript.Word? in
             guard (w["type"] as? String ?? "word") == "word", let t = w["text"] as? String,
                   let s = w["start"] as? Double, let e = w["end"] as? Double else { return nil }

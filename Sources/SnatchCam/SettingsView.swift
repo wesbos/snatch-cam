@@ -44,6 +44,23 @@ struct SettingsView: View {
                     picker(Providers.transcription, selection: $settings.transcription, effective: settings.effectiveTranscription)
                     Text("Automatic uses the first provider below that has a key, else Apple's on-device model.")
                         .font(Theme.ui(11)).foregroundStyle(Theme.muted)
+                    HStack(spacing: 8) {
+                        Text("Language").font(Theme.ui(12))
+                        Picker("", selection: $settings.language) {
+                            Text("This Mac's — \(Self.languageName(Locale.current.language.languageCode?.identifier ?? "en"))").tag(String?.none)
+                            Text("Detect automatically").tag(String?.some("auto"))
+                            Divider()
+                            ForEach(Self.languages(including: settings.language), id: \.self) { code in
+                                Text(Self.languageName(code)).tag(String?.some(code))
+                            }
+                        }
+                        .labelsHidden().frame(maxWidth: 240, alignment: .leading)
+                    }
+                    .padding(.top, 4)
+                    if settings.language == "auto" {
+                        Text("Apple on-device and Google cannot detect the language: they use this Mac's.")
+                            .font(Theme.ui(11)).foregroundStyle(Theme.muted)
+                    }
                 }
                 Theme.line.frame(height: 1)
                 section("Titles", icon: "textformat") {
@@ -74,6 +91,15 @@ struct SettingsView: View {
             try? model?.library.saveTranscriptionSettings(new)
             model?.settingsChanged += 1
         }
+    }
+
+    static func languageName(_ code: String) -> String { "\(Locale.current.localizedString(forLanguageCode: code) ?? code) (\(code))" }
+
+    /// Common languages, plus whatever code is saved (`snatch config language` takes any).
+    static func languages(including saved: String?) -> [String] {
+        let common = ["en", "es", "fr", "de", "it", "pt", "nl", "sv", "pl", "tr", "uk", "ru", "ar", "hi", "ja", "ko", "zh"]
+        guard let saved, saved != "auto", !saved.isEmpty, !common.contains(saved) else { return common }
+        return common + [saved]
     }
 
     private func refreshKeys() {

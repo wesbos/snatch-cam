@@ -39,6 +39,7 @@ snatch — multi-source recorder
   snatch config transcription PROVIDER|auto    which service transcribes takes (auto: first with a key, else apple)
   snatch config summary PROVIDER|auto          which service writes summaries
   snatch config model PROVIDER MODEL|default [--summary]   override a provider's model
+  snatch config language CODE|auto|default     language spoken in takes (auto: the provider detects it; default: this Mac's)
   snatch config custom-url URL                 base URL of an OpenAI-compatible server (…/v1)
   snatch mcp                                   MCP server on stdio (for Claude Code and other agents)
 
@@ -319,6 +320,7 @@ case "config":
     case nil:
         print("transcription: \(settings.transcription ?? "auto") → \(settings.effectiveTranscription)")
         print("summary:       \(settings.summary ?? "auto") → \(settings.effectiveSummary)")
+        print("language:      \(settings.language ?? "default") → \(settings.languageCode ?? "detected by the provider")")
         if let u = settings.customBaseURL { print("custom URL:    \(u)") }
         for p in Providers.all {
             let key = !p.needsKey ? "no key needed" : Credentials.keyFromEnvironment(p.id) ? "key from \(p.envKey!)" : Credentials.hasKey(p.id) ? "key saved" : "no key"
@@ -356,12 +358,17 @@ case "config":
         if summaryModel { settings.summaryModels[id] = m } else { settings.models[id] = m }
         try lib.saveTranscriptionSettings(settings)
         print("\(id) \(summaryModel ? "summary" : "transcription") model: \(m ?? "default")")
+    case "language"?:
+        guard args.count >= 2 else { fail("snatch config language CODE|auto|default") }
+        settings.language = args[1] == "default" ? nil : args[1].lowercased()
+        try lib.saveTranscriptionSettings(settings)
+        print("language: \(settings.language ?? "default") → \(settings.languageCode ?? "detected by the provider")")
     case "custom-url"?:
         guard args.count >= 2 else { fail("snatch config custom-url URL") }
         do { settings.customBaseURL = args[1] == "none" ? nil : try TranscriptionSettings.validBaseURL(args[1]) } catch { fail("\(error)") }
         try lib.saveTranscriptionSettings(settings)
         print("custom URL: \(settings.customBaseURL ?? "none")")
-    default: fail("snatch config [key|transcription|summary|model|custom-url] …")
+    default: fail("snatch config [key|transcription|summary|model|language|custom-url] …")
     }
 
 case "preview":

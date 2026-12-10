@@ -488,8 +488,9 @@ func response(_ req: URLRequest, _ code: Int, headers: [String: String] = [:]) -
     let offline: HTTP.Transport = { r, _ in throw offlineError(url: r.url!.absoluteString) }
     // A server (or proxy) that quotes the key and the request back.
     let echo: HTTP.Transport = { r, _ in (Data("bad key \(fakeKey) for \(r.url!.absoluteString), Authorization: Bearer \(fakeKey)".utf8), response(r, 401)) }
+    let noSleep: @Sendable (Double) async throws -> Void = { _ in }  // being offline is retried: don't wait for it here
     for t in [offline, echo] {
-        await HTTP.$transport.withValue(t) {
+        await Poll.$sleep.withValue(noSleep) { await HTTP.$transport.withValue(t) {
             do { _ = try await HTTP.send(req, "Example"); Issue.record("should throw") } catch {
                 #expect(error is SnatchError)
                 #expect(!"\(error)".contains(fakeKey) && !error.localizedDescription.contains(fakeKey), "\(error)")
@@ -498,7 +499,7 @@ func response(_ req: URLRequest, _ code: Int, headers: [String: String] = [:]) -
             // The Settings "Test" button.
             guard case .failure(let e) = await ProviderCheck.test("google", key: fakeKey) else { Issue.record("should fail"); return }
             #expect(!"\(e)".contains(fakeKey) && !Redact.describe(e).contains(fakeKey), "\(e)")
-        }
+        } }
     }
 }
 
@@ -796,4 +797,149 @@ final class FakeStore: SecretStore, @unchecked Sendable {
         #expect(throws: SnatchError.self) { try Credentials.setKey(nil, for: "groq") }
         #expect(store.items.value[Credentials.service("groq")]?.secret == "real-key-666666")
     }
+}
+
+@Test func rateLimitsAndServerErrorsAreRetriedWithBackoff() async throws {
+    let req = URLRequest(url: URL(string: "https://example.com/v1/x")!)
+    /// Answers with `script` in order (a status, or an error to throw), then 200; returns the attempts and the pauses.
+    func run(_ script: [Any], headers: [String: String] = [:]) async -> (result: Result<Data, Error>, attempts: Int, pauses: [Double]) {
+        let attempts = Locked(0), pauses = Locked<[Double]>([])
+        nonisolated(unsafe) let script = script
+        let transport: HTTP.Transport = { r, _ in
+            let i = attempts.mutate { $0 += 1; return $0 } - 1
+            if i < script.count, let e = script[i] as? Error { throw e }
+            let code = i < script.count ? script[i] as! Int : 200
+            return (Data("body \(code)".utf8), response(r, code, headers: headers))
+        }
+        let sleep: @Sendable (Double) async throws -> Void = { s in pauses.mutate { $0.append(s) } }
+        let result: Result<Data, Error> = await Poll.$sleep.withValue(sleep) {
+            await HTTP.$transport.withValue(transport) {
+                do { return .success(try await HTTP.send(req, "Example")) } catch { return .failure(error) }
+            }
+        }
+        return (result, attempts.value, pauses.value)
+    }
+    // One busy moment does not fail the take.
+    var r = await run([429, 503])
+    #expect(try r.result.get() == Data("body 200".utf8) && r.attempts == 3 && r.pauses == [2, 6])
+    // The server's Retry-After is honoured, up to a minute.
+    r = await run([429], headers: ["Retry-After": "30"])
+    #expect(r.pauses == [30])
+    r = await run([429], headers: ["Retry-After": "3600"])
+    #expect(r.pauses == [60])
+    // Bounded: three retries, then the error.
+    r = await run([500, 502, 503, 504])
+    #expect(r.attempts == 4 && r.pauses == [2, 6, 18])
+    #expect(throws: SnatchError.self) { try r.result.get() }
+    // A request the server rejects is not sent again; nor is one that timed out after minutes.
+    r = await run([401])
+    #expect(r.attempts == 1 && r.pauses.isEmpty)
+    r = await run([URLError(.timedOut)])
+    #expect(r.attempts == 1)
+    // A dropped connection is.
+    r = await run([URLError(.networkConnectionLost)])
+    #expect(try r.result.get() == Data("body 200".utf8) && r.attempts == 2)
+}
+
+@Test func uploadsAreStreamedFromDisk() async throws {
+    let dir = tempDir(), audio = dir.appendingPathComponent("a.flac")
+    let payload = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0) })
+    try payload.write(to: audio)
+    var form = HTTP.Multipart()
+    form.field("model", "m")
+    form.file("file", filename: "audio.flac", type: "audio/flac", url: audio)
+    let seen = Locked<(body: Data, type: String?, fromFile: Bool)?>(nil)
+    let transport: HTTP.Transport = { r, body in
+        if case .file(let url) = body { seen.mutate { $0 = (try! Data(contentsOf: url), r.value(forHTTPHeaderField: "Content-Type"), true) } }
+        return (Data("{}".utf8), response(r, 200))
+    }
+    _ = try await HTTP.$transport.withValue(transport) { try await form.send(URLRequest(url: URL(string: "https://example.com/up")!), "Example") }
+    let got = try #require(seen.value)
+    let head = "--\(form.boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n--\(form.boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.flac\"\r\nContent-Type: audio/flac\r\n\r\n"
+    #expect(got.fromFile && got.type == form.contentType)
+    #expect(got.body == Data(head.utf8) + payload + Data("\r\n--\(form.boundary)--\r\n".utf8))
+    // The temporary form file is gone afterwards.
+    #expect(try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path).filter { $0.hasPrefix("snatch-form-") && $0.contains(form.boundary) }.isEmpty)
+}
+
+@Test func chunksAreCutInPausesNotMidWord() throws {
+    // 25 s of "speech" (noise) with pauses at 8.0–8.6 s and 17.0–17.6 s; 10 s chunks.
+    let rate = 16_000, dir = tempDir(), wav = dir.appendingPathComponent("talk.wav")
+    var rng = SystemRandomNumberGenerator()
+    var x = (0..<rate * 25).map { _ in Float.random(in: -0.3...0.3, using: &rng) }
+    for (a, b) in [(8.0, 8.6), (17.0, 17.6)] { for i in Int(a * Double(rate))..<Int(b * Double(rate)) { x[i] = 0 } }
+    let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
+    do {
+        let f = try AVAudioFile(forWriting: wav, settings: fmt.settings)
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(x.count))!
+        b.frameLength = b.frameCapacity
+        x.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: x.count) }
+        try f.write(from: b)
+    }
+    let chunks = try AudioPrep.speechFLACChunks(from: wav, seconds: 10, in: dir)
+    #expect(chunks.count == 3)
+    #expect(chunks[1].offset > 8.05 && chunks[1].offset < 8.55, "\(chunks.map(\.offset))")
+    #expect(chunks[2].offset > 17.05 && chunks[2].offset < 17.55, "\(chunks.map(\.offset))")
+    // Nothing lost, nothing twice: each chunk starts where the last one ended, and holds the audio from there.
+    for i in 1..<chunks.count { #expect(abs(chunks[i].offset - (chunks[i - 1].offset + chunks[i - 1].duration)) < 0.001) }
+    #expect(abs(chunks.map(\.duration).reduce(0, +) - 25) < 0.01)
+    for c in chunks {
+        #expect(c.duration <= 10.001)
+        let f = try AVAudioFile(forReading: c.url)
+        #expect(abs(Double(f.length) / 16_000 - c.duration) < 0.001)
+        let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: 1600)!
+        try f.read(into: b, frameCount: 1600)
+        let want = x[Int(c.offset * 16_000)..<Int(c.offset * 16_000) + 1600]
+        let diff = zip(want, UnsafeBufferPointer(start: b.floatChannelData![0], count: 1600)).map { abs($0 - $1) }.max() ?? 1
+        #expect(diff < 0.001, "chunk at \(c.offset) does not start with the audio from that time")
+    }
+}
+
+@Test func textWithoutTimingsStillGetsWordsAndSegments() async throws {
+    // What the gpt-4o transcribe models return: text, no words.
+    let wav = try shortWav(seconds: 25)
+    let t = try await Chunked.transcribe(wav, chunkSeconds: 10, name: "openai") { _ in ("We set up the camera and record a take.", [], "en") }
+    #expect(t.words.count == 27)
+    #expect(t.words.first?.start == 0 && abs((t.words.last?.end ?? 0) - 25) < 0.01)
+    #expect(t.words[9].start >= 10 && t.words[9].start < 11)  // the second chunk's words lie in the second chunk
+    let segs = await Segmenter.segment(t, duration: 25, model: nil)
+    #expect(segs.segments.contains { $0.kind != .silence })
+    #expect(!t.srt().isEmpty)
+    // Providers that are not chunked: the pipeline spreads the words over the take.
+    let plain = Transcript(provider: "x", source: "MIC.wav", text: "one two three four", words: []).withCoarseWords(duration: 8)
+    #expect(plain.words.map(\.text) == ["one", "two", "three", "four"] && plain.words[3].end == 8)
+    #expect(Transcript(provider: "x", source: "MIC.wav", text: "", words: []).withCoarseWords(duration: 8).words.isEmpty)
+}
+
+struct LanguageSpy: TranscriptionProvider {
+    let name = "spy"
+    let seen: Locked<[String?]>
+    func transcribe(_ audio: URL, language: String?) async throws -> Transcript {
+        seen.mutate { $0.append(language) }
+        return Transcript(provider: name, source: "MIC.wav", text: "", words: [])
+    }
+}
+
+@Test func languageIsASettingAndCanBeAuto() async throws {
+    let mac = Locale.current.language.languageCode?.identifier ?? "en"
+    var s = TranscriptionSettings()
+    #expect(s.languageCode == mac)
+    s.language = "auto"; #expect(s.languageCode == nil)
+    s.language = " FR "; #expect(s.languageCode == "fr")
+    // Settings saved before the language existed still load.
+    let old = try JSONDecoder().decode(TranscriptionSettings.self, from: Data(#"{"models":{},"summaryModels":{},"transcription":"deepgram"}"#.utf8))
+    #expect(old.language == nil && old.transcription == "deepgram")
+
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let take = try testTake(lib)
+    let pipeline = PostTakePipeline(library: lib), seen = Locked<[String?]>([])
+    pipeline.providers = (LanguageSpy(seen: seen), nil)
+    _ = try await pipeline.process(take)
+    s.language = "auto"; try lib.saveTranscriptionSettings(s)
+    _ = try await pipeline.process(take)
+    s.language = "de"; try lib.saveTranscriptionSettings(s)
+    _ = try await pipeline.process(take)
+    pipeline.language = "auto"
+    _ = try await pipeline.process(take)
+    #expect(seen.value == [mac, nil, "de", nil])
 }

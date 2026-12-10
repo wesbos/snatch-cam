@@ -19,8 +19,15 @@ public enum PipelineStatus {
 /// xAI is used when a key is configured (PLAN decision); otherwise Apple's on-device models, so it always works offline.
 public final class PostTakePipeline: @unchecked Sendable {
     let library: Library
-    /// Language code for transcription; defaults to the Mac's language.
-    public var language: String? = Locale.current.language.languageCode?.identifier ?? "en"
+    /// Overrides Settings › Transcription › Language for this pipeline: a language code, or "auto" to detect.
+    public var language: String?
+
+    /// What the provider is given: a code, or nil to detect the language.
+    var languageCode: String? {
+        var s = library.transcriptionSettings
+        if let language { s.language = language }
+        return s.languageCode
+    }
 
     /// Stand-ins for the configured providers (tests: no Keychain, no network).
     var providers: (transcriber: any TranscriptionProvider, summarizer: (any Summarizer)?)?
@@ -131,7 +138,7 @@ public final class PostTakePipeline: @unchecked Sendable {
             let audio = try Self.speechAudio(in: folder)
             let transcriber = try providers?.transcriber ?? Self.transcriber(provider, library: library)
             let summarizer = { [self] in providers.map(\.summarizer) ?? Self.summarizer(summaryPref, library: library) }
-            let transcript = try await transcriber.transcribe(audio, language: language)
+            let transcript = try await transcriber.transcribe(audio, language: languageCode).withCoarseWords(duration: take.durationSeconds)
             try Task.checkCancellation()
             try transcript.write(to: folder)
             var out = Output(take: take.number, provider: transcript.provider, words: transcript.words.count)
@@ -280,7 +287,8 @@ extension PostTakePipeline {
             samples.withUnsafeBufferPointer { if let base = $0.baseAddress { b.floatChannelData![0].update(from: base, count: samples.count) } }
             try f.write(from: b)
         }
-        var t = try await Self.transcriber(nil, library: library).transcribe(wav, language: language)
+        var t = try await Self.transcriber(nil, library: library).transcribe(wav, language: languageCode)
+        t = t.withCoarseWords(duration: Double(samples.count) / 16_000)
         t.source = clip.lastPathComponent
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
         let base = clip.deletingPathExtension()
