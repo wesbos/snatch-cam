@@ -25,7 +25,7 @@ open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + 
 **Main window:**
 - Sources are listed on the left. Click the circle to arm one. Right-click an input to hide it; "+ N hidden" under a group shows them again. Hover an armed source and click **⋯** for its settings: name, codec, bitrate, fps, size, bit depth.
 - Previews are live before you record. Record reuses the open devices, so a take starts in under a second. The camera tile has overlays: thirds, centre, title safe, and 16:9 or 9:16 crop frames (the outside is dimmed).
-- A mic that hears nothing (peak below −60 dBFS) for 3 s gets a banner over the previews: amber before recording, red after 5 s while recording. The mic's row and footer meter say so too. On a real Volt take the longest quiet stretch was 0.5 s, so normal pauses don't trigger it.
+- A mic stays "not heard yet" until something reaches it at voice level (above −40 dBFS); after that, silence never triggers a warning. Its row says "Not heard yet: say something". If a take is 10 s in and the mic still hasn't heard anything (the wrong mic, or muted), a red banner says so.
 - The footer has labelled meters, Record, a timer, the size of 10 minutes with the current outputs (hover for each file, and time left on the disk), and health. While recording it shows the disk time left at the real data rate.
 
 **Shortcuts:**

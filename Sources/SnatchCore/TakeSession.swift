@@ -236,11 +236,14 @@ public final class TakeSession: @unchecked Sendable {
     /// Starts writing the take (into `folder`, or the configured folder). Captures must be running.
     /// When frame zero of the current take is (wall clock), once a take has begun.
     public var originWall: Date? { origin?.wall }
+    /// Mics that have peaked above −40 dBFS during this take (health() only runs on one thread at a time).
+    private var heardMics: Set<String> = []
 
     public func beginTake(folder: URL? = nil, lead: Double? = nil) async throws {
         guard capturing else { throw SnatchError.capture("captures are not running") }
         guard origin == nil else { throw SnatchError.capture("already recording") }
         if let folder { config.folder = folder }
+        heardMics = []
         try FileManager.default.createDirectory(at: config.folder, withIntermediateDirectories: true)
         power = PowerAssertion(reason: "Recording a take")
         _ = health()  // reset rate counters
@@ -431,9 +434,10 @@ public final class TakeSession: @unchecked Sendable {
             if let d = drift, m.delta("\(name).disc", d.discontinuities) > 0 {
                 h.warnings.append("\(name): audio dropped out (device glitch); the gap was filled with silence")
             }
-            // Below −60 dBFS peak is quieter than any live mic's room noise: muted, gain at zero, or the wrong input.
-            if m.sustained("\(name).silent", (a.peakDBFS.max() ?? -120) < -60, 8) {
-                h.warnings.append("\(name): no sound for 8 s. Wrong mic, muted, or gain down?")
+            // Quiet stretches are normal; a mic that hasn't picked up anything voice-loud 10 s into the take is not.
+            if (a.peakDBFS.max() ?? -120) > -40 { heardMics.insert(name) }
+            if !heardMics.contains(name), h.elapsedSeconds >= 10 {
+                h.warnings.append("\(name): hasn't heard anything since the take started. Wrong mic, muted, or gain down?")
             }
         }
         for a in config.audios {

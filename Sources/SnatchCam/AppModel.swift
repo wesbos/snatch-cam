@@ -38,31 +38,22 @@ final class AppModel {
     var countdownSetting: Int = UserDefaults.standard.integer(forKey: "recordCountdown") {
         didSet { UserDefaults.standard.set(countdownSetting, forKey: "recordCountdown") }
     }
-    /// Mics (output names) that have been silent long enough to warn about, with how long. Updated once a second.
-    var silentMics: [(name: String, device: String, seconds: Double)] = []
-    @ObservationIgnored private var lastSignal: [String: Date] = [:]
-    /// Peak level that counts as "something is coming in" (room noise on a live mic is well above this).
-    static let signalFloor = -60.0
+    /// Armed mics that haven't heard anything yet (no peak above `heardLevel` since they started). Quiet stretches
+    /// are normal; a mic that has never picked up a voice is the wrong one, muted, or has no gain.
+    var unheardMics: [(name: String, device: String)] = []
+    /// Mic output names that have heard something since monitoring (re)started.
+    @ObservationIgnored private var heard: Set<String> = []
+    @ObservationIgnored private var heardSession: ObjectIdentifier?
+    /// A voice near a mic peaks well above this; room noise and a far-off voice stay below it.
+    static let heardLevel = -40.0
 
-    /// Called every tick with fresh meters: remembers when each mic last had signal.
-    private func trackSignal() {
-        let now = Date()
-        for a in connectedScene.audios where a.kind == .microphone {
-            if lastSignal[a.name] == nil || (meters[a.name] ?? -120) > Self.signalFloor { lastSignal[a.name] = now }
-        }
-    }
-
-    private func updateSilentMics() {
-        guard controller.liveSession != nil else { if !silentMics.isEmpty { silentMics = [] }; lastSignal = [:]; return }
-        let now = Date(), limit: Double = recording ? 5 : 3
-        let list = connectedScene.audios.filter { $0.kind == .microphone }.compactMap { a -> (String, String, Double)? in
-            guard let t = lastSignal[a.name] else { return nil }
-            let s = now.timeIntervalSince(t)
-            return s >= limit ? (a.name, SourceRow.shortName(resolved[a.key]?.source ?? a.source), s) : nil
-        }
-        if list.map(\.0) != silentMics.map(\.name) || list.contains(where: { l in silentMics.contains { $0.name == l.0 && Int($0.seconds) != Int(l.2) } }) {
-            silentMics = list.map { (name: $0.0, device: $0.1, seconds: $0.2) }
-        }
+    private func updateUnheardMics() {
+        guard let session = controller.liveSession else { if !unheardMics.isEmpty { unheardMics = [] }; return }
+        // New devices (scene change, restart): start over.
+        if heardSession != ObjectIdentifier(session) { heardSession = ObjectIdentifier(session); heard = [] }
+        let list = connectedScene.audios.filter { $0.kind == .microphone && !heard.contains($0.name) }
+            .map { (name: $0.name, device: SourceRow.shortName(resolved[$0.key]?.source ?? $0.source)) }
+        if list.map(\.name) != unheardMics.map(\.name) { unheardMics = list }
     }
 
     /// Between pressing Record and the engine having frame zero (opening devices, waiting for every source).
@@ -518,10 +509,9 @@ final class AppModel {
         // Meters: fast, with a ~20 dB/s fall so peaks stay readable.
         if let peaks = controller.liveSession?.meterPeaks() {
             for (k, v) in peaks { meters[k] = max(v, (meters[k] ?? -120) - 20.0 / 12) }
-            for (k, v) in peaks where v > Self.signalFloor { lastSignal[k] = Date() }
-            trackSignal()
+            for (k, v) in peaks where v > Self.heardLevel { heard.insert(k) }
         } else { meters = [:] }
-        if tick % 12 == 0 { updateSilentMics() }
+        if tick % 6 == 0 { updateUnheardMics() }
         // Health is cumulative-delta based: read it once a second.
         if tick % 12 == 0 {
             let missing = !Permission.requiredGranted

@@ -171,8 +171,8 @@ struct SourceRow: View {
                     if let why = source.unavailable {
                         Text(why).font(Theme.ui(10)).foregroundStyle(armed ? Theme.amber : Theme.faint).lineLimit(1)
                     }
-                    if let o = output, let silent = model.silentMics.first(where: { $0.name == o.name }) {
-                        Label("No signal for \(Int(silent.seconds)) s", systemImage: "mic.slash").font(Theme.ui(10)).foregroundStyle(Theme.amber).lineLimit(1)
+                    if let o = output, model.unheardMics.contains(where: { $0.name == o.name }) {
+                        Label("Not heard yet: say something", systemImage: "mic.badge.xmark").font(Theme.ui(10)).foregroundStyle(Theme.amber).lineLimit(1)
                     }
                     // The file it records to, once armed (several of a kind are told apart by this).
                     if let o = output {
@@ -291,20 +291,18 @@ struct Previews: View {
     var body: some View {
         grid
             .overlay(alignment: .top) {
-                // A silent mic is the easiest way to lose a take: say so loudly, before and during recording.
-                if let m = model.silentMics.first {
+                // Only while recording, and only for a mic that hasn't heard a thing 10 s in: the wrong mic, or muted.
+                if model.live, model.elapsed >= 10, let m = model.unheardMics.first {
                     HStack(spacing: 10) {
                         Image(systemName: "mic.slash.fill").font(.system(size: 16, weight: .semibold))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("No sound from \(m.device) (\(m.name)) for \(Int(m.seconds)) s").font(Theme.ui(13, .semibold))
-                            Text(model.silentMics.count > 1 ? "\(model.silentMics.count) mics are silent. Wrong mic, muted, or gain down?"
-                                                            : "Wrong mic, muted, or gain down? Talk and watch its meter.")
-                                .font(Theme.ui(11))
+                            Text("\(m.device) (\(m.name)) hasn't heard anything since this take started").font(Theme.ui(13, .semibold))
+                            Text("Wrong mic, muted, or gain down?").font(Theme.ui(11))
                         }
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(model.live ? Theme.red : Theme.amber.opacity(0.9)))
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Theme.red))
                     .padding(.top, 12)
                     .allowsHitTesting(false)
                 }
@@ -581,7 +579,7 @@ struct Footer: View {
     @ViewBuilder func meter(_ symbol: String, label: String, _ name: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Theme.muted).frame(width: 14)
-            Text(label).font(Theme.ui(11)).foregroundStyle(model.silentMics.contains { $0.name == name } ? Theme.amber : Theme.chipText)
+            Text(label).font(Theme.ui(11)).foregroundStyle(model.unheardMics.contains { $0.name == name } ? Theme.amber : Theme.chipText)
                 .lineLimit(1).truncationMode(.tail).frame(width: 96, alignment: .leading)
             LevelBar(dbfs: model.meters[name])
         }
