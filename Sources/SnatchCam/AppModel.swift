@@ -519,6 +519,15 @@ final class AppModel {
         do { let m = try controller.addMarker(); message = "Marker at \(duration(m.seconds))"; lastProblems = [] } catch { fail(error, "marker") }
     }
 
+    /// A take queued or being transcribed by this app (not by a `snatch` CLI, which is stopped from its terminal).
+    func canCancelTranscription(_ t: TakeRecord) -> Bool { controller.pipeline.isBusy(folder: t.folder) }
+
+    /// Takes it out of the queue or stops it; it becomes "interrupted" and can be run again.
+    func cancelTranscription(_ t: TakeRecord) {
+        if controller.pipeline.cancel(folder: t.folder) { message = String(format: "Transcription of take %03d cancelled", t.number); lastProblems = [] }
+        reload()
+    }
+
     /// Stop and mark the take bad in one go (⌥⌘B).
     func stopAsBad() {
         guard recording, !busy else { return }
@@ -573,9 +582,13 @@ final class AppModel {
                     message = s.problems.isEmpty ? String(format: "Take %03d saved · %@", s.take, duration(s.durationSeconds ?? 0))
                                                  : "Take \(s.take) saved with \(s.problems.count) problem\(s.problems.count == 1 ? "" : "s")"
                     if !s.problems.isEmpty { Telemetry.capture(message: message ?? "", problems: s.problems, "take") }
-                    // Rated before it is queued: the pipeline and the rating both rewrite the take's record.
-                    if badOnStop, let t = try? library.take(folder: s.folder) { setRating(t, .bad) }
-                    controller.processInBackground(folder: s.folder)
+                    if badOnStop {
+                        // Rejected as it was stopped: not uploaded and paid for. It can still be transcribed from the
+                        // Takes list. Indexed here if that failed at stop, so the rating is not lost with it.
+                        if let t = (try? library.take(folder: s.folder)) ?? (try? library.indexTake(at: s.folder)) { setRating(t, .bad) }
+                    } else {
+                        controller.processInBackground(folder: s.folder)
+                    }
                 } catch SnatchError.cancelled {
                     // Stopped during the countdown. The engine decides this from the take's own clock (was frame zero
                     // reached?), never from what the window happened to be showing, and it has already removed the take.

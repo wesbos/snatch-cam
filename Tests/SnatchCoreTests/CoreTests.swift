@@ -1389,6 +1389,27 @@ func waitUntil(_ what: @autoclosure () -> Bool) async throws {
     #expect(try lib.take(id: b.id)?.pipeline == PipelineStatus.noSpeech)
 }
 
+/// A summarizer that ignores cancellation, as a provider stuck in a blocking call would.
+struct StubbornSummarizer: Summarizer {
+    let name = "stubborn"
+    func complete(system: String, user: String) async throws -> String { usleep(600_000); return "# A title\n\nWhat was said." }
+}
+
+@Test func aJobPastItsDeadlineWritesNothingMore() async throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let t = try testTake(lib)
+    let pipeline = PostTakePipeline(library: lib)
+    pipeline.providers = (FakeTranscriber(), StubbornSummarizer())
+    pipeline.deadline = { _ in 0.2 }
+    pipeline.enqueue(folder: t.folder)
+    await pipeline.waitForQueue()
+    try await Task.sleep(for: .seconds(1))   // the abandoned worker has come back from its summarizer by now
+    let folder = URL(fileURLWithPath: t.folder)
+    #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("summary.md").path))
+    #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("segments.json").path))
+    #expect(try lib.take(id: t.id)?.pipeline?.contains("took longer") == true)
+}
+
 @Test func queuedAndRunningTakesCanBeCancelled() async throws {
     let lib = try Library(home: tempDir(), root: tempDir())
     let a = try testTake(lib), b = try testTake(lib), c = try testTake(lib)

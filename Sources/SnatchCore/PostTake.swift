@@ -153,8 +153,11 @@ public final class PostTakePipeline: @unchecked Sendable {
                 let context = String(format: "Project: %@. Take %03d, %.0f seconds.", project, take.number, take.durationSeconds ?? 0)
                 do {
                     summary = SummaryPrompt.markdown(fromReply: try await s.summarize(transcript, context: context))
+                    try Task.checkCancellation()
                     try summary!.write(to: folder.appendingPathComponent("summary.md"), atomically: true, encoding: .utf8)
                     out.summaryProvider = s.name
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     out.summaryError = Redact.describe(error)
                     // The background path drops `Output`: without this the take ends "done", untitled, with no reason.
@@ -162,12 +165,16 @@ public final class PostTakePipeline: @unchecked Sendable {
                 }
             }
             // A summary left from an earlier run describes the old transcript.
+            try Task.checkCancellation()
             if summary == nil { try? FileManager.default.removeItem(at: folder.appendingPathComponent("summary.md")) }
             try library.saveTranscript(transcript, summary: summary, take: take.id)
 
             // Attempts, flubs and chatter for the scrub bar (never fatal: a take without segments is still fine).
             try status(PipelineStatus.segmenting)
             let segs = await Segmenter.segment(transcript, duration: take.durationSeconds, model: summarizer())
+            // A job stopped by its deadline or by Cancel is abandoned, not awaited: it must not write into a take
+            // that may already be queued again.
+            try Task.checkCancellation()
             try? segs.write(to: folder)
             out.segments = segs.segments.count
             let silent = transcript.words.isEmpty && transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

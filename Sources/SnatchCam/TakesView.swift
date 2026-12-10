@@ -279,6 +279,9 @@ struct TakeRowMenu: View {
             Divider()
             Button(take.pipeline == nil ? "Transcribe" : "Re-transcribe") { model.transcribe([take]) }
                 .disabled(PipelineStatus.running.contains(take.pipeline ?? "") || model.isRecording(take))
+            if PipelineStatus.running.contains(take.pipeline ?? ""), model.canCancelTranscription(take) {
+                Button("Cancel Transcription") { model.cancelTranscription(take) }
+            }
             Divider()
             Button("Move to Trash…", role: .destructive) { model.pendingTrash = take }.disabled(model.isRecording(take))
     }
@@ -485,6 +488,11 @@ struct TakeDetail: View {
                 if running { ProgressView().controlSize(.mini) }
                 Text(statusLine).font(Theme.ui(11)).foregroundStyle(failed ? Theme.amber : Theme.muted)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            if running && model.canCancelTranscription(take) {
+                Button { model.cancelTranscription(take) } label: { Label("Cancel", systemImage: "xmark.circle") }
+                    .controlSize(.small)
+                    .tooltip("Stops this take's transcription; it can be run again later")
             }
             if !running && !active {
                 Button { model.transcribe([take]) } label: {
