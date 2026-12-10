@@ -36,6 +36,21 @@ extension TakeManifest {
     public func save(to folder: URL) throws {
         try Self.encoder.encode(self).write(to: folder.appendingPathComponent("take.json"), options: .atomic)
     }
+
+    private static let updateLock = NSLock()
+
+    /// Reads take.json, changes it and writes it back as one step, so two changes at once (a rating while an import
+    /// lines up a clip) can't overwrite each other. Not for a take that is being recorded: the recorder keeps its own
+    /// copy and writes that (see Library.isBeingRecorded).
+    @discardableResult
+    public static func update(_ folder: URL, _ change: (inout TakeManifest) throws -> Void) throws -> TakeManifest {
+        try updateLock.withLock {
+            var m = try load(folder)
+            try change(&m)
+            try m.save(to: folder)
+            return m
+        }
+    }
 }
 
 /// Finishes takes that were interrupted (crash, kill -9, power loss). Their take.json still says "recording".
@@ -111,7 +126,7 @@ public enum Recovery {
         let claim = try Claim(folder)
         defer { claim.release() }
         // Read after claiming: another process may have just finished this take.
-        var manifest = try TakeManifest.load(folder)
+        let manifest = try TakeManifest.load(folder)
         guard manifest.status == "recording" else { throw SnatchError.capture("\(folder.lastPathComponent) is not interrupted (status \(manifest.status))") }
         guard force || !isAlive(manifest.pid, since: manifest.startedAt) else {
             throw SnatchError.capture("\(folder.lastPathComponent) is still being recorded by process \(manifest.pid!) (`snatch recover --force` if it is not)")
@@ -159,8 +174,7 @@ public enum Recovery {
             // Not "recovered": that would be final, with the movies still unfinished. The reason goes on the take,
             // where the list shows it; the next launch or `snatch recover` tries again.
             report.problems.append(failedPrefix + failed.joined(separator: "; ") + ". It will be tried again at the next launch.")
-            manifest.report = report
-            try? manifest.save(to: folder)
+            _ = try? TakeManifest.update(folder) { $0.report = report }
             throw SnatchError.writer("\(folder.lastPathComponent) is not recovered yet: \(failed.joined(separator: "; "))")
         }
 
@@ -168,10 +182,8 @@ public enum Recovery {
         result.durationSeconds = result.files.values.min() ?? 0
         report.problems.append(String(format: "Recovered after an interruption: %.1f s kept; up to the last 2 s before the interruption may be missing.", result.durationSeconds))
         report.problems += result.notes
-        manifest.report = report
-        manifest.status = "recovered"
-        manifest.durationSeconds = result.durationSeconds
-        try manifest.save(to: folder)
+        // Changed in one step: a rating given while the movies were being copied stays.
+        try TakeManifest.update(folder) { $0.report = report; $0.status = "recovered"; $0.durationSeconds = result.durationSeconds }
         try? fm.removeItem(at: progressFile)
         claim.finish()
         return result

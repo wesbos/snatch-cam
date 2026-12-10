@@ -756,3 +756,42 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     try m.save(to: dir)
     #expect(Recovery.findInterrupted(under: dir).isEmpty && Recovery.findInterrupted(under: dir, includingLive: true) == [dir])
 }
+
+// MARK: - The take being recorded
+
+@Test func takeBeingRecordedKeepsItsRatingAndCannotBeTrashed() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    // What a running TakeSession has on disk, and keeps in memory: no rating in it.
+    var session = TakeManifest(status: "recording", startedAt: Date(), startTimecode: "", originHostSeconds: 0, files: [])
+    session.pid = getpid()
+    try session.save(to: folder)
+    let t = try lib.indexTake(folder: folder, project: p)
+    #expect(lib.isBeingRecorded(folder))
+
+    // B is pressed on it in the Takes list (or an agent calls rate_take).
+    #expect(try lib.rate(take: t, .bad, note: "coughed").rating == .bad)
+    #expect(try TakeManifest.load(folder).rating == nil)   // take.json is the recorder's until it stops
+    #expect(throws: (any Error).self) { try lib.trash(take: t) }
+    #expect(FileManager.default.fileExists(atPath: folder.path))
+    #expect(try lib.take(id: t.id) != nil)
+
+    // A marker rewrites take.json from the session's copy; a re-index in between keeps the rating.
+    session.markers = [.init(seconds: 3, label: nil)]
+    try session.save(to: folder)
+    #expect(try lib.indexTake(folder: folder, project: p).rating == .bad)
+
+    // Stop: the session writes its final manifest (still without a rating), then the take is indexed again.
+    session.status = "complete"; session.durationSeconds = 9
+    try session.save(to: folder)
+    let done = try lib.indexTake(folder: folder, project: p)
+    #expect(done.status == "complete" && done.rating == .bad && done.note == "coughed")
+    let saved = try TakeManifest.load(folder)
+    #expect(saved.rating == .bad && saved.note == "coughed" && saved.markers?.count == 1)   // and it is in the sidecar now
+
+    // From here take.json is the truth again: clearing the rating sticks.
+    #expect(try lib.rate(take: done, nil).rating == nil)
+    #expect(try lib.indexTake(folder: folder, project: p).rating == nil)
+}

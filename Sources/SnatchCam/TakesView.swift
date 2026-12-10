@@ -185,7 +185,12 @@ struct TakeRow: View {
                     Text(title).font(Theme.ui(12)).foregroundStyle(Theme.muted).lineLimit(1)
                 }
                 HStack(spacing: 6) {
-                    Text(model.duration(take.durationSeconds ?? 0)).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                    if model.isRecording(take) {
+                        Circle().fill(Theme.red).frame(width: 6, height: 6)
+                        Text("Recording").font(Theme.ui(11)).foregroundStyle(Theme.red)
+                    } else {
+                        Text(model.duration(take.durationSeconds ?? 0)).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                    }
                     if take.problems > 0 { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(Theme.amber) }
                     if take.status == "recovered" { Image(systemName: "bandage").font(.system(size: 10)).foregroundStyle(Theme.amber).tooltip("Recovered after a crash") }
                     if PipelineStatus.running.contains(take.pipeline ?? "") {
@@ -211,9 +216,9 @@ struct TakeRow: View {
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: take.folder)]) }
             Divider()
             Button(take.pipeline == nil ? "Transcribe" : "Re-transcribe") { model.transcribe([take]) }
-                .disabled(PipelineStatus.running.contains(take.pipeline ?? ""))
+                .disabled(PipelineStatus.running.contains(take.pipeline ?? "") || model.isRecording(take))
             Divider()
-            Button("Move to Trash…", role: .destructive) { model.pendingTrash = take }
+            Button("Move to Trash…", role: .destructive) { model.pendingTrash = take }.disabled(model.isRecording(take))
         }
     }
 }
@@ -262,6 +267,10 @@ struct TakeDetail: View {
                 ZStack(alignment: .topLeading) {
                     if snapshotting {
                         Color.black.overlay { if let poster { Image(decorative: poster, scale: 1).resizable().aspectRatio(contentMode: .fit) } }
+                    } else if active {
+                        // Its movies are still being written: nothing to play yet.
+                        Color.black.overlay { Label("Recording — it can be played once it is saved", systemImage: "record.circle").font(Theme.ui(12)).foregroundStyle(Theme.muted) }
+                            .frame(minHeight: 160)
                     } else if multi && videos.count > 1 {
                         angleGrid
                     } else {
@@ -308,7 +317,8 @@ struct TakeDetail: View {
                     Spacer()
                     IconButton(symbol: "checkmark", label: "Good · G", tint: take.rating == .good ? Theme.green : Theme.muted) { model.rate(take, .good) }
                     IconButton(symbol: "xmark", label: "Bad · B", tint: take.rating == .bad ? Theme.red : Theme.muted) { model.rate(take, .bad) }
-                    IconButton(symbol: "trash", label: "Move to Trash…") { model.pendingTrash = take }
+                    IconButton(symbol: "trash", label: active ? "Stop recording before moving it to the Trash" : "Move to Trash…") { model.pendingTrash = take }
+                        .disabled(active)
                     Theme.line.frame(width: 1, height: 16)
                     IconButton(symbol: "folder", label: "Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
                 }
@@ -328,6 +338,8 @@ struct TakeDetail: View {
                 }
             }
         }
+        // Saved (it was being recorded when it was opened): now there is something to play.
+        .onChange(of: take.status) { loadAll() }
         .onChange(of: take.pipeline) { old, new in
             // Finished (or failed) while open: pick up the new transcript and summary.
             if PipelineStatus.running.contains(old ?? ""), !PipelineStatus.running.contains(new ?? "") {
@@ -404,6 +416,8 @@ struct TakeDetail: View {
     }
 
     var running: Bool { PipelineStatus.running.contains(take.pipeline ?? "") }
+    /// This take is being recorded right now.
+    var active: Bool { model.isRecording(take) }
 
     /// What happened with this take's transcript and summary, and a way to (re)run it.
     @ViewBuilder var transcriptStatus: some View {
@@ -415,7 +429,7 @@ struct TakeDetail: View {
                 Text(statusLine).font(Theme.ui(11)).foregroundStyle(failed ? Theme.amber : Theme.muted)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
-            if !running {
+            if !running && !active {
                 Button { model.transcribe([take]) } label: {
                     Label(failed ? "Retry" : p == nil ? "Transcribe" : "Re-transcribe", systemImage: "text.bubble")
                 }
@@ -575,16 +589,21 @@ struct TakeDetail: View {
 
     func loadAll() {
         segments = TakeSegments.load(folder)
-        defer { loadThumbs() }
         manifest = try? TakeManifest.load(folder)
         transcript = try? Transcript.load(folder)
         summary = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8)
+        // Half-written movies are not opened: no player, no frame grabs. It loads when the take is saved.
+        guard !active else { return }
+        defer { loadThumbs() }
         if let v = videos.first(where: { $0.source?.kind == .camera }) ?? videos.first {
             load(v.name)
-            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: folder.appendingPathComponent(v.name)))
-            gen.maximumSize = CGSize(width: 1280, height: 1280)
-            gen.appliesPreferredTrackTransform = true
-            poster = try? gen.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600), actualTime: nil)
+            // Only snapshots show the poster, and grabbing it blocks the main thread.
+            if snapshotting {
+                let gen = AVAssetImageGenerator(asset: AVURLAsset(url: folder.appendingPathComponent(v.name)))
+                gen.maximumSize = CGSize(width: 1280, height: 1280)
+                gen.appliesPreferredTrackTransform = true
+                poster = try? gen.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600), actualTime: nil)
+            }
         }
     }
 

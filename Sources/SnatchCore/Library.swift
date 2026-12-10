@@ -290,7 +290,13 @@ public final class Library: @unchecked Sendable {
     /// Indexes (or re-indexes) one take folder from its take.json. Rating and note live in take.json too.
     @discardableResult
     public func indexTake(folder: URL, project p: Project) throws -> TakeRecord {
-        let m = try TakeManifest.load(folder)
+        var m = try TakeManifest.load(folder)
+        // Rated while it was being recorded: the rating is only in the index (see `rate`), and the manifest its
+        // recorder wrote doesn't have it. Keep it, and once the take is finished put it in take.json.
+        if m.rating == nil, m.note == nil, let row = try take(folder: folder.path), row.status == "recording", row.rating != nil || row.note != nil {
+            if m.status == "recording" { m.rating = row.rating; m.note = row.note }
+            else { m = try TakeManifest.update(folder) { $0.rating = row.rating; $0.note = row.note } }
+        }
         let number = Self.takeNumber(folder.lastPathComponent) ?? 0
         let files = (try? JSONEncoder().encode(m.files.map(\.name))).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
         try db.run("""
@@ -320,18 +326,34 @@ public final class Library: @unchecked Sendable {
         try db.query("SELECT * FROM takes WHERE project_id = ? AND number = ?", [id, number]).first.map(takeFrom)
     }
 
+    /// Whether a live recorder (this process or another) owns the take: it holds the manifest in memory and rewrites
+    /// take.json at stop and on every marker, and its files are open.
+    public func isBeingRecorded(_ folder: URL) -> Bool {
+        guard let m = try? TakeManifest.load(folder) else { return false }
+        return m.status == "recording" && Recovery.isAlive(m.pid, since: m.startedAt)
+    }
+
     public func rate(take t: TakeRecord, _ rating: TakeRating?, note: String? = nil) throws -> TakeRecord {
         let folder = URL(fileURLWithPath: t.folder)
-        var m = try TakeManifest.load(folder)
-        m.rating = rating
-        if let note { m.note = note.isEmpty ? nil : note }
-        try m.save(to: folder)
-        try db.run("UPDATE takes SET rating = ?, note = ? WHERE id = ?", [rating?.rawValue, m.note, t.id])
+        if isBeingRecorded(folder) {
+            // Written to take.json now, the recorder would write over it when it stops. It waits in the index, and
+            // `indexTake` moves it into take.json when the finished take is indexed.
+            let kept: String? = note.map { $0.isEmpty ? nil : $0 } ?? t.note
+            try db.run("UPDATE takes SET rating = ?, note = ? WHERE id = ?", [rating?.rawValue, kept, t.id])
+        } else {
+            let m = try TakeManifest.update(folder) { m in
+                m.rating = rating
+                if let note { m.note = note.isEmpty ? nil : note }
+            }
+            try db.run("UPDATE takes SET rating = ?, note = ? WHERE id = ?", [rating?.rawValue, m.note, t.id])
+        }
         return try take(id: t.id)!
     }
 
     /// Moves the take folder to the macOS Trash (never deletes) and drops it from the index.
     public func trash(take t: TakeRecord) throws -> URL? {
+        // Its files are open and still growing: in the Trash it would be a broken take that can't be stopped properly.
+        if isBeingRecorded(URL(fileURLWithPath: t.folder)) { throw SnatchError.capture("take \(t.number) is being recorded; stop it first") }
         var trashed: NSURL?
         try FileManager.default.trashItem(at: URL(fileURLWithPath: t.folder), resultingItemURL: &trashed)
         try deleteTakeRow(t.id)

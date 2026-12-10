@@ -190,23 +190,26 @@ public enum ExternalMedia {
         // Matched clips become another angle of the take.
         if let t = s.take {
             let folder = URL(fileURLWithPath: t.folder)
-            var m = try TakeManifest.load(folder)
             let rel = "\(sub)/\(placed.url.lastPathComponent)"
-            // By full path: a clip with the same file name from another camera or shot folder is a different file.
-            m.files.removeAll { $0.external != nil && ($0.name == rel || $0.name == replaced) }
             var f = TakeManifest.File(name: rel, kind: "video")
             f.external = card.camera
             f.shot = shot.rawValue
             // The cameras' clocks get within a second or two; the take's mic pins it to the sample.
-            let mic = m.files.first { $0.kind == "audio" && $0.source?.kind == .microphone }?.name ?? m.files.first { $0.kind == "audio" }?.name
+            let files = try TakeManifest.load(folder).files
+            let mic = files.first { $0.kind == "audio" && $0.source?.kind == .microphone }?.name ?? files.first { $0.kind == "audio" }?.name
             if let mic, let clock = s.offset {
                 let r = ExternalSync.align(clip: placed.url, takeAudio: folder.appendingPathComponent(mic), clockOffset: clock, window: clockTolerance)
                 f.offset = r.offset; f.syncMethod = r.method
             } else {
                 f.offset = s.offset; f.syncMethod = "clock"
             }
-            m.files.append(f)
-            try m.save(to: folder)
+            // Lining up takes seconds. The manifest is read again and changed in one step, so a rating given
+            // meanwhile is not written over.
+            try TakeManifest.update(folder) { m in
+                // By full path: a clip with the same file name from another camera or shot folder is a different file.
+                m.files.removeAll { $0.external != nil && ($0.name == rel || $0.name == replaced) }
+                m.files.append(f)
+            }
             _ = try library.indexTake(folder: folder, project: project)
         }
         try library.recordImport(volume: card.volumeUUID, key: key(s.clip), destination: placed.url.path, sha256: placed.sha256)

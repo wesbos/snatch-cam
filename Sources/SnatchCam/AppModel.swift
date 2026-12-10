@@ -583,6 +583,7 @@ final class AppModel {
     /// Takes in this project with no transcript: never run, failed, or interrupted.
     var untranscribed: [TakeRecord] {
         takes.filter { t in
+            if isRecording(t) { return false }
             guard let p = t.pipeline else { return true }
             return p == PipelineStatus.interrupted || p.hasPrefix(PipelineStatus.failedPrefix)
         }
@@ -592,7 +593,7 @@ final class AppModel {
 
     /// Queues takes (one at a time, in order) with the provider from Settings, or `provider`.
     func transcribe(_ ts: [TakeRecord], provider: String? = nil) {
-        for t in ts where !PipelineStatus.running.contains(t.pipeline ?? "") {
+        for t in ts where !PipelineStatus.running.contains(t.pipeline ?? "") && !isRecording(t) {
             controller.processInBackground(folder: t.folder, provider: provider)
         }
         refreshTakes()
@@ -621,7 +622,12 @@ final class AppModel {
         takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
     }
 
+    /// The take in the list that is being recorded now: its files are open, so it can't be played, transcribed or
+    /// trashed yet. (It can be rated: the rating is kept until the take is saved.)
+    func isRecording(_ t: TakeRecord) -> Bool { recording && t.status == "recording" }
+
     func trash(_ t: TakeRecord) {
+        guard !isRecording(t) else { message = String(format: "Take %03d is being recorded — stop first", t.number); lastProblems = []; return }
         _ = try? library.trash(take: t)
         takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
     }
