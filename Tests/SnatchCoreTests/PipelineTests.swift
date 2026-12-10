@@ -206,8 +206,8 @@ private func grayFrame(_ w: Int, _ h: Int) -> CVPixelBuffer {
 @Test func stopIsAtomicAndKeepsARatingSavedMidTake() async throws {
     let dir = tempDir().appendingPathComponent("002")
     let s = TakeSession(config: TakeConfig(folder: dir))
-    try await s.start(lead: 0.05)
-    try await Task.sleep(for: .milliseconds(120))
+    try await s.start()   // the default lead, which is retried if this machine is busy
+    while let o = s.origin, HostClock.now() < o.host + CMTime(value: 1, timescale: 10) { try await Task.sleep(for: .milliseconds(20)) }
     try s.addMarker("here")
     // Rated from the Takes list while recording: written straight to take.json.
     var onDisk = try TakeManifest.load(dir)
