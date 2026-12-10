@@ -28,6 +28,7 @@ snatch — multi-source recorder
   snatch transcribe N|--missing|--all [--provider ID]
                                               (re)run transcript + summary: take N, takes without a transcript,
                                               or every take in the project
+  snatch segments N [--redo] [--provider ID]   attempts, flubs and chatter found in take N (re-detect with --redo)
   snatch preview screen|camera|NAME [--out F]  JPEG of what a source sees now
   snatch search QUERY [--project NAME]         search what was said across takes
   snatch config                                show providers, keys and models
@@ -242,6 +243,25 @@ case "transcribe":
         let folder = URL(fileURLWithPath: t.folder)
         if let s = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8) { print(s) }
     } catch { fail("\(error)") }
+
+case "segments":
+    // snatch segments N [--redo] [--provider ID]
+    let lib = openLibrary()
+    let p = projectArg(lib)
+    let redo = flag("--redo"), provider = option("--provider")
+    guard let n = args.first.flatMap(Int.init), let t = try lib.take(number: n, project: p.id) else { fail("snatch segments N [--redo]") }
+    let folder = URL(fileURLWithPath: t.folder)
+    var segs = TakeSegments.load(folder)
+    if segs == nil || redo {
+        do { segs = try await PostTakePipeline(library: lib).segment(t, model: provider) } catch { fail("\(error)") }
+    }
+    guard let segs else { fail("no segments") }
+    let mark: [TakeSegments.Segment.Kind: String] = [.good: "✓", .alt: "↺", .chatter: "…", .silence: " "]
+    print("take \(n) · \(segs.method)")
+    for s in segs.segments {
+        print(String(format: "  %@ %3d:%05.2f–%3d:%05.2f  %-7@ %@", mark[s.kind]!, Int(s.start) / 60, s.start.truncatingRemainder(dividingBy: 60),
+                     Int(s.end) / 60, s.end.truncatingRemainder(dividingBy: 60), s.kind.rawValue, s.label))
+    }
 
 case "search":
     let lib = openLibrary()

@@ -344,7 +344,7 @@ public final class MCPServer: @unchecked Sendable {
             return s
         },
 
-        Tool(name: "get_transcript", description: "A take's transcript text and summary; with words=true also word-level timings (seconds from take start).",
+        Tool(name: "get_transcript", description: "A take's transcript text, title and segments (attempts, flubs, chatter, silence); with words=true also word-level timings (seconds from take start).",
              properties: ["project": Self.projectProp, "take": Self.takeProp, "words": ["type": "boolean"]], required: ["take"]) { [unowned self] a in
             let t = try take(a)
             let folder = URL(fileURLWithPath: t.folder)
@@ -352,8 +352,17 @@ public final class MCPServer: @unchecked Sendable {
                 throw SnatchError.notFound("no transcript yet (pipeline: \(t.pipeline ?? "not started"))")
             }
             if (a["words"] as? Bool) != true { tr.words = [] }
-            struct Out: Encodable { var transcript: Transcript; var summary: String? }
-            return Out(transcript: tr, summary: try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8))
+            struct Out: Encodable { var transcript: Transcript; var title: String?; var segments: TakeSegments? }
+            let md = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8)
+            return Out(transcript: tr, title: md.flatMap(SummaryText.title), segments: TakeSegments.load(folder))
+        },
+
+        Tool(name: "segment_take",
+             description: "Re-detects a take's segments (good attempts, earlier attempts/flubs, chatter, no dialogue) from its existing transcript, with the title provider from Settings (or a word-timing heuristic when none is available). Segments are navigation only: files are never cut.",
+             properties: ["project": Self.projectProp, "take": Self.takeProp,
+                          "provider": ["type": "string", "enum": Providers.summary.map(\.id)]],
+             required: ["take"]) { [unowned self] a in
+            try await controller.pipeline.segment(try take(a), model: a["provider"] as? String)
         },
 
         Tool(name: "search_transcripts", description: "Full-text search over what was said in every take (FTS5: words, \"exact phrase\", OR, prefix*).",

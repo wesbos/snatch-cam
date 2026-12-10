@@ -146,6 +146,23 @@ In the app:
 - **Transcribe / Re-transcribe** is in the side panel and the right-click menu. Takes without a transcript can be queued in one click.
 - Takes run one at a time. Takes cut off by quitting are marked *interrupted*, with Retry.
 
+### Takes inside a take
+
+A recording often holds several attempts. After the title, the transcript is split into segments:
+- **Good:** the last clean attempt at a line.
+- **Earlier attempt / flub:** false starts and broken endings.
+- **Chatter:** setup talk, "let me do that again".
+- **No dialogue:** long silences.
+
+The title provider does this from the word timings. Without a model, a heuristic uses pauses, repeated openings and restart phrases. Nothing is cut: `segments.json` sits next to the files.
+
+In Takes:
+- A colored strip under the player shows the segments: green, amber, grey, and faint for no dialogue. Hover for the label; click to jump.
+- `[` / `]` step between segments, and `⇧]` jumps to the next good one.
+- The side panel lists them.
+
+`snatch segments N [--redo]` prints them; MCP has `segment_take`, and `get_transcript` includes them.
+
 ## MCP (Claude Code and other agents)
 
 ```sh
@@ -156,7 +173,7 @@ Tools:
 - **Sources and projects:** `list_sources`, `list_projects`, `create_project`, `switch_project`, `get_scene`, `update_scene`.
 - **Recording:** `start_recording` (with `max_seconds` as a safety stop), `stop_recording`, `get_status`, `add_marker`, `get_preview_frame` (a JPEG of the screen or camera).
 - **Takes:** `list_takes`, `get_take`, `rate_take`, `trash_take`.
-- **Transcripts:** `transcribe_take`, `get_transcript`, `search_transcripts`.
+- **Transcripts:** `transcribe_take`, `transcribe_takes`, `get_transcript` (with title and segments), `segment_take`, `search_transcripts`, `get_transcription_settings`, `update_transcription_settings`.
 - **Maintenance:** `rescan_project`, `recover_takes`.
 
 Interrupted takes are recovered automatically when the server starts.

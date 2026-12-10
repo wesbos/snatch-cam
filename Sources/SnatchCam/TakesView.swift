@@ -209,7 +209,8 @@ enum PipelineLabel {
         case nil: "Not transcribed"
         case PipelineStatus.queued?: "Queued for transcription"
         case PipelineStatus.transcribing?: "Transcribing…"
-        case PipelineStatus.summarizing?: "Summarizing…"
+        case PipelineStatus.summarizing?: "Writing a title…"
+        case PipelineStatus.segmenting?: "Finding takes…"
         case PipelineStatus.done?: "Transcribed"
         case PipelineStatus.noSpeech?: "No speech detected"
         case PipelineStatus.interrupted?: "Transcription was interrupted (the app quit)"
@@ -227,6 +228,9 @@ struct TakeDetail: View {
     @State private var summary: String?
     @State private var manifest: TakeManifest?
     @State private var poster: CGImage?
+    @State private var segments: TakeSegments?
+    @State private var now: Double = 0
+    @State private var timeObserver: Any?
     @Environment(\.snapshotting) private var snapshotting
 
     var folder: URL { URL(fileURLWithPath: take.folder) }
@@ -255,9 +259,24 @@ struct TakeDetail: View {
                         .padding(2).background(RoundedRectangle(cornerRadius: 7).fill(Color(hex: 0x0B0B0D, opacity: 0.72))).padding(10)
                     }
                 }
+                if let segs = segments?.segments, !segs.isEmpty {
+                    SegmentBar(segments: segs, duration: take.durationSeconds ?? segs.last?.end ?? 1, now: now) { seek($0) }
+                }
                 HStack(spacing: 8) {
                     Text(String(format: "%03d", take.number)).font(Theme.mono(13, .medium))
                     Text(model.duration(take.durationSeconds ?? 0)).font(Theme.mono(12)).foregroundStyle(Theme.muted)
+                    if let segs = segments?.segments, segs.contains(where: { $0.kind != .silence }) {
+                        Theme.line.frame(width: 1, height: 16)
+                        Group {
+                            Button { jump(-1) } label: { Image(systemName: "backward.end").frame(width: 24, height: 24) }
+                                .keyboardShortcut("[", modifiers: []).help("Previous segment  [")
+                            Button { jump(1) } label: { Image(systemName: "forward.end").frame(width: 24, height: 24) }
+                                .keyboardShortcut("]", modifiers: []).help("Next segment  ]")
+                            Button { jump(1, goodOnly: true) } label: { Image(systemName: "forward.end.fill").foregroundStyle(Theme.green).frame(width: 24, height: 24) }
+                                .keyboardShortcut("]", modifiers: .shift).help("Next good take  ⇧]")
+                        }
+                        .buttonStyle(.plain).foregroundStyle(Theme.muted).font(.system(size: 12, weight: .medium)).contentShape(Rectangle())
+                    }
                     Spacer()
                     IconButton(symbol: "checkmark", label: "Good · G", tint: take.rating == .good ? Theme.green : Theme.muted) { model.rate(take, .good) }
                     IconButton(symbol: "xmark", label: "Bad · B", tint: take.rating == .bad ? Theme.red : Theme.muted) { model.rate(take, .bad) }
@@ -276,6 +295,7 @@ struct TakeDetail: View {
             if PipelineStatus.running.contains(old ?? ""), !PipelineStatus.running.contains(new ?? "") {
                 transcript = try? Transcript.load(folder)
                 summary = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8)
+                segments = TakeSegments.load(folder)
             }
         }
         .onDisappear { player.pause() }
@@ -294,6 +314,27 @@ struct TakeDetail: View {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(problems, id: \.self) { p in
                             Label(p, systemImage: "exclamationmark.triangle").font(Theme.ui(11)).foregroundStyle(Theme.amber)
+                        }
+                    }
+                }
+                if let segs = segments?.segments.filter({ $0.kind != .silence }), !segs.isEmpty {
+                    Theme.line.frame(height: 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(segs.enumerated()), id: \.offset) { _, seg in
+                            let current = now >= seg.start && now < seg.end
+                            Button { seek(seg.start); player.play() } label: {
+                                HStack(spacing: 8) {
+                                    RoundedRectangle(cornerRadius: 2).fill(SegmentBar.color(seg.kind)).frame(width: 4, height: 14)
+                                    Text(String(format: "%d:%02d", Int(seg.start) / 60, Int(seg.start) % 60)).font(Theme.mono(10)).foregroundStyle(Theme.muted)
+                                    Text(seg.label).font(Theme.ui(11)).lineLimit(1)
+                                        .foregroundStyle(seg.kind == .good ? Theme.text : Theme.muted)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 6).padding(.vertical, 3)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(current ? Theme.hover : .clear))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -354,7 +395,20 @@ struct TakeDetail: View {
         }
     }
 
+    func seek(_ t: Double) {
+        player.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        now = t
+    }
+
+    /// Previous / next segment start from the playhead (skipping silence), or the next good one.
+    func jump(_ dir: Int, goodOnly: Bool = false) {
+        let segs = (segments?.segments ?? []).filter { $0.kind != .silence && (!goodOnly || $0.kind == .good) }
+        if dir > 0, let next = segs.first(where: { $0.start > now + 0.3 }) { seek(next.start) }
+        if dir < 0, let prev = segs.last(where: { $0.start < now - 1 }) { seek(prev.start) }
+    }
+
     func loadAll() {
+        segments = TakeSegments.load(folder)
         manifest = try? TakeManifest.load(folder)
         transcript = try? Transcript.load(folder)
         summary = try? String(contentsOf: folder.appendingPathComponent("summary.md"), encoding: .utf8)
@@ -461,5 +515,65 @@ enum TakeTitle {
         guard t.count > n else { return t }
         let cut = t.prefix(n)
         return String(cut[..<(cut.lastIndex(of: " ") ?? cut.endIndex)]) + "…"
+    }
+}
+
+/// The take's segments as a colored strip under the player: green = good attempt, amber = earlier attempt / flub,
+/// grey = chatter, faint = no dialogue. Hover for the label, click to jump there.
+struct SegmentBar: View {
+    let segments: [TakeSegments.Segment]
+    let duration: Double
+    let now: Double
+    let seek: (Double) -> Void
+    @State private var hover: Int?
+
+    static func color(_ k: TakeSegments.Segment.Kind) -> Color {
+        switch k {
+        case .good: Theme.green
+        case .alt: Theme.amber
+        case .chatter: Color(hex: 0x6E6E76)
+        case .silence: Theme.line
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let x = { (t: Double) in CGFloat(t / max(duration, 0.001)) * w }
+            ZStack(alignment: .topLeading) {
+                Theme.bg
+                ForEach(Array(segments.enumerated()), id: \.offset) { i, s in
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Self.color(s.kind).opacity(hover == i ? 1 : (s.kind == .silence ? 0.6 : 0.75)))
+                        .frame(width: max(2, x(s.end) - x(s.start) - 1), height: hover == i ? 12 : 8)
+                        .offset(x: x(s.start), y: hover == i ? 3 : 5)
+                }
+                Rectangle().fill(Theme.text).frame(width: 2, height: 18).offset(x: min(max(0, x(now) - 1), w - 2))
+                if let i = hover, segments.indices.contains(i) {
+                    let s = segments[i]
+                    Text("\(String(format: "%d:%02d", Int(s.start) / 60, Int(s.start) % 60))  \(s.label)")
+                        .font(Theme.ui(11)).foregroundStyle(Theme.text).lineLimit(1)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Theme.hover))
+                        .fixedSize()
+                        .offset(x: min(max(0, x(s.start)), max(0, w - 260)), y: -22)
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                if case .active(let p) = phase {
+                    let t = Double(p.x / max(w, 1)) * duration
+                    hover = segments.firstIndex { t >= $0.start && t < $0.end }
+                } else { hover = nil }
+            }
+            .onTapGesture { p in
+                let t = Double(p.x / max(w, 1)) * duration
+                if let s = segments.first(where: { t >= $0.start && t < $0.end }), s.kind != .silence { seek(s.start) } else { seek(t) }
+            }
+        }
+        .frame(height: 18)
+        .padding(.horizontal, 12).padding(.top, 6)
+        .background(Theme.panel)
+        .zIndex(1)
     }
 }

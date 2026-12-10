@@ -5,12 +5,13 @@ public enum PipelineStatus {
     public static let queued = "queued"
     public static let transcribing = "transcribing"
     public static let summarizing = "summarizing"
+    public static let segmenting = "segmenting"
     public static let done = "done"
     public static let noSpeech = "no speech"
     /// Was running when the app or process quit.
     public static let interrupted = "interrupted"
     public static let failedPrefix = "failed: "
-    public static let running: Set<String> = [queued, transcribing, summarizing]
+    public static let running: Set<String> = [queued, transcribing, summarizing, segmenting]
 }
 
 /// After a take: transcribe the mic (word level), write transcript.json/.srt/.txt, write a short title to summary.md, index for search.
@@ -49,6 +50,7 @@ public final class PostTakePipeline: @unchecked Sendable {
         public var words: Int
         public var summaryProvider: String?
         public var summaryError: String?
+        public var segments: Int?
     }
 
     @discardableResult
@@ -77,6 +79,12 @@ public final class PostTakePipeline: @unchecked Sendable {
             // A summary left from an earlier run describes the old transcript.
             if summary == nil { try? FileManager.default.removeItem(at: folder.appendingPathComponent("summary.md")) }
             try library.saveTranscript(transcript, summary: summary, take: take.id)
+
+            // Attempts, flubs and chatter for the scrub bar (never fatal: a take without segments is still fine).
+            try library.setPipeline(PipelineStatus.segmenting, take: take.id)
+            let segs = await Segmenter.segment(transcript, duration: take.durationSeconds, model: Self.summarizer(summaryPref, library: library))
+            try? segs.write(to: folder)
+            out.segments = segs.segments.count
             let silent = transcript.words.isEmpty && transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             try library.setPipeline(silent ? PipelineStatus.noSpeech : PipelineStatus.done, take: take.id)
             return out
@@ -84,6 +92,18 @@ public final class PostTakePipeline: @unchecked Sendable {
             try? library.setPipeline("failed: \(error)", take: take.id)
             throw error
         }
+    }
+}
+
+extension PostTakePipeline {
+    /// Re-detects segments from the existing transcript (no new transcription).
+    @discardableResult
+    public func segment(_ take: TakeRecord, model preference: String? = nil) async throws -> TakeSegments {
+        let folder = URL(fileURLWithPath: take.folder)
+        let transcript = try Transcript.load(folder)
+        let segs = await Segmenter.segment(transcript, duration: take.durationSeconds, model: Self.summarizer(preference, library: library))
+        try segs.write(to: folder)
+        return segs
     }
 }
 

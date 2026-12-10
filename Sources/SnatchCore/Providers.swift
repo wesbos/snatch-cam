@@ -453,14 +453,14 @@ public struct OpenAICompatibleSummarizer: Summarizer {
     let key: String?
     let model: String
 
-    public func summarize(_ transcript: Transcript, context: String) async throws -> String {
+    public func complete(system: String, user: String) async throws -> String {
         var req = URLRequest(url: URL(string: baseURL + "/chat/completions")!)
         req.httpMethod = "POST"; req.timeoutInterval = 180
         if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["model": model, "messages": [
-            ["role": "system", "content": SummaryPrompt.instructions],
-            ["role": "user", "content": SummaryPrompt.prompt(transcript, context: context)],
+            ["role": "system", "content": system],
+            ["role": "user", "content": user],
         ]])
         let o = try HTTP.json(try await HTTP.send(req, "\(name) chat"))
         guard let msg = ((o["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any])?["content"] as? String else {
@@ -479,7 +479,7 @@ public struct AnthropicSummarizer: Summarizer {
     let key: String
     let model: String
 
-    public func summarize(_ transcript: Transcript, context: String) async throws -> String {
+    public func complete(system: String, user: String) async throws -> String {
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
         req.httpMethod = "POST"; req.timeoutInterval = 300
         req.setValue(key, forHTTPHeaderField: "x-api-key")
@@ -490,12 +490,12 @@ public struct AnthropicSummarizer: Summarizer {
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "model": model,
             "max_tokens": 16000,
-            "system": SummaryPrompt.instructions,
-            "messages": [["role": "user", "content": SummaryPrompt.prompt(transcript, context: context)]],
+            "system": system,
+            "messages": [["role": "user", "content": user]],
             "fallbacks": "default",
         ])
         let o = try HTTP.json(try await HTTP.send(req, "Anthropic"))
-        if (o["stop_reason"] as? String) == "refusal" { throw SnatchError.writer("Anthropic declined to summarise this take") }
+        if (o["stop_reason"] as? String) == "refusal" { throw SnatchError.writer("Anthropic declined this request") }
         let text = (o["content"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined()
         guard !text.isEmpty else { throw SnatchError.writer("Anthropic: empty response") }
         return text

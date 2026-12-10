@@ -26,9 +26,16 @@ public protocol TranscriptionProvider: Sendable {
     func transcribe(_ audio: URL, language: String?) async throws -> Transcript
 }
 
+/// A text model used after a take: titles now, take segmentation too. `complete` is one system + user prompt → text.
 public protocol Summarizer: Sendable {
     var name: String { get }
-    func summarize(_ transcript: Transcript, context: String) async throws -> String
+    func complete(system: String, user: String) async throws -> String
+}
+
+extension Summarizer {
+    public func summarize(_ transcript: Transcript, context: String) async throws -> String {
+        try await complete(system: SummaryPrompt.instructions, user: SummaryPrompt.prompt(transcript, context: context))
+    }
 }
 
 // MARK: - xAI
@@ -126,13 +133,12 @@ public struct AppleSummarizer: Summarizer {
     public init() {}
     public static var isAvailable: Bool { SystemLanguageModel.default.availability == .available }
 
-    public func summarize(_ transcript: Transcript, context: String) async throws -> String {
+    public func complete(system: String, user: String) async throws -> String {
         guard Self.isAvailable else { throw SnatchError.notFound("Apple Intelligence is not available") }
-        let session = LanguageModelSession(instructions: SummaryPrompt.instructions)
-        // The on-device model has a small context window: keep the transcript to roughly 12k characters.
-        var t = transcript
-        if t.text.count > 12_000 { t.text = String(t.text.prefix(6_000)) + "\n…\n" + String(t.text.suffix(6_000)) }
-        return try await session.respond(to: SummaryPrompt.prompt(t, context: context)).content
+        let session = LanguageModelSession(instructions: system)
+        // The on-device model has a small context window: keep the prompt to roughly 12k characters.
+        let u = user.count > 12_000 ? String(user.prefix(6_000)) + "\n…\n" + String(user.suffix(6_000)) : user
+        return try await session.respond(to: u).content
     }
 }
 

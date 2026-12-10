@@ -269,8 +269,8 @@ public final class Library: @unchecked Sendable {
     /// Takes left queued/transcribing/summarizing by a process that quit: nothing is working on them now.
     @discardableResult
     public func markInterruptedPipelines() throws -> Int {
-        let stuck = try db.query("SELECT id FROM takes WHERE pipeline IN ('queued', 'transcribing', 'summarizing')").count
-        try db.run("UPDATE takes SET pipeline = 'interrupted' WHERE pipeline IN ('queued', 'transcribing', 'summarizing')")
+        let stuck = try db.query("SELECT id FROM takes WHERE pipeline IN ('queued', 'transcribing', 'summarizing', 'segmenting')").count
+        try db.run("UPDATE takes SET pipeline = 'interrupted' WHERE pipeline IN ('queued', 'transcribing', 'summarizing', 'segmenting')")
         return stuck
     }
 

@@ -307,3 +307,47 @@ private func fakeCatalog() -> [SourceInfo] {
     #expect(try lib.markInterruptedPipelines() == 1)
     #expect(try lib.take(id: t.id)?.pipeline == PipelineStatus.interrupted)
 }
+
+private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
+    phrases.flatMap { start, text in
+        text.split(separator: " ").enumerated().map { i, w in Transcript.Word(text: String(w), start: start + Double(i) * 0.4, end: start + Double(i) * 0.4 + 0.3) }
+    }
+}
+
+@Test func heuristicFindsRepeatedAttemptsAndRestarts() async {
+    let words = spoken([
+        (1, "Hey everyone welcome to the course today we"),
+        (10, "let me do that again"),
+        (16, "Hey everyone welcome to the course today we are building a recorder"),
+        (40, "Thank you."),   // filler in silence: dropped
+    ])
+    let t = Transcript(provider: "test", source: "MIC.wav", text: "", words: words)
+    let segs = await Segmenter.segment(t, duration: 60, model: nil)
+    #expect(segs.method == "heuristic")
+    let spoken = segs.segments.filter { $0.kind != .silence }
+    #expect(spoken.map(\.kind) == [.alt, .chatter, .good])
+    #expect(spoken[0].beat != nil && spoken[0].beat == spoken[2].beat)
+    // Padded, and the long tail after the last attempt is "No dialogue".
+    #expect(spoken[0].start == 0.75)
+    #expect(segs.segments.last?.kind == .silence && segs.segments.last?.end == 60)
+}
+
+@Test func modelSegmentsParseAndGetCleanedUp() {
+    let raw = """
+    Here you go:
+    {"segments":[{"start":10,"end":20,"kind":"good","label":"Intro","beat":1},{"start":2,"end":11,"kind":"alt","label":"False start"},{"start":5,"end":4,"kind":"good"}]}
+    """
+    let parsed = Segmenter.parse(raw)!
+    #expect(parsed.count == 2)   // the backwards one is dropped
+    let words = spoken([(2, "a b c"), (10, "d e f")])
+    let done = Segmenter.finish(parsed, words: words, total: 30)
+    // Sorted, overlap split at the midpoint, gaps over 3 s filled.
+    #expect(done.map(\.kind) == [.alt, .good, .silence])
+    #expect(done[0].end == done[1].start)
+}
+
+@Test func silentTakeIsOneNoDialogueSegment() async {
+    let t = Transcript(provider: "test", source: "MIC.wav", text: "", words: [])
+    let segs = await Segmenter.segment(t, duration: 12, model: nil)
+    #expect(segs.segments.count == 1 && segs.segments[0].kind == .silence)
+}
