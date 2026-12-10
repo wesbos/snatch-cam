@@ -303,8 +303,11 @@ public final class MCPServer: @unchecked Sendable {
                 // ended some other way (the window's Stop, a crash recovery), whatever is recording when the timer
                 // fires is a different folder and is left alone, so a timer can never outlive its take's effect.
                 let folder = started.folder
+                // Counted from frame zero, which is a moment after start returns (the lead time), as `snatch record
+                // --seconds` does: counted from here, a 12 s take came out 11.8 s long.
+                let wait = max + Swift.max(0, started.startsAt?.timeIntervalSinceNow ?? 0)
                 let timer = Task { [controller] in
-                    try? await Task.sleep(for: .seconds(max))
+                    try? await Task.sleep(for: .seconds(wait))
                     guard !Task.isCancelled, let s = try? await controller.stop(ifFolder: folder) else { return }
                     controller.processInBackground(folder: s.folder)
                 }
