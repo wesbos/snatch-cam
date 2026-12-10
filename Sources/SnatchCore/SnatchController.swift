@@ -303,15 +303,18 @@ public final class SnatchController: @unchecked Sendable {
         }
     }
 
-    /// Finishes interrupted takes in every project and re-indexes them. Run at launch.
-    public func recoverAll() async -> [Recovery.Result] {
-        var out: [Recovery.Result] = []
-        for p in (try? library.projects()) ?? [] {
-            for t in Recovery.findInterrupted(under: p.takesFolder, depth: 1) {
-                if let r = try? await Recovery.recover(t) { out.append(r) }
-                _ = try? library.indexTake(folder: t, project: p)
-            }
-        }
-        return out
+    /// Interrupted takes in every project, with their project.
+    public func interruptedTakes() -> [(folder: URL, project: Project)] {
+        ((try? library.projects()) ?? []).flatMap { p in Recovery.findInterrupted(under: p.takesFolder, depth: 1).map { ($0, p) } }
+    }
+
+    /// Finishes interrupted takes in every project and re-indexes them. Run at launch. Failures are reported, not
+    /// swallowed: those takes stay interrupted, with the reason in their problems, and are retried next time.
+    public func recoverAll() async -> Recovery.Summary {
+        let takes = interruptedTakes()
+        let projects = Dictionary(takes.map { ($0.folder, $0.project) }, uniquingKeysWith: { a, _ in a })
+        return await Recovery.recover(takes.map(\.folder), after: { [library] t in
+            if let p = projects[t] { _ = try? library.indexTake(folder: t, project: p) }
+        })
     }
 }

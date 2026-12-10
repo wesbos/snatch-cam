@@ -983,7 +983,7 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     // Another process is recovering it right now: hands off.
     let fd = open(dir.appendingPathComponent(".recovery.lock").path, O_CREAT | O_RDWR, 0o644)
     #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
-    await #expect(throws: (any Error).self) { try await Recovery.recover(dir, force: false) { _ in 12 } }
+    await #expect(throws: Recovery.Busy.self) { try await Recovery.recover(dir, force: false) { _ in 12 } }
     #expect(try TakeManifest.load(dir).status == "recording")
     flock(fd, LOCK_UN); close(fd)
 
@@ -995,7 +995,23 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     #expect(m.report?.problems.contains { $0.hasPrefix(Recovery.failedPrefix) } == false)
     #expect(m.report?.problems.contains { $0.hasPrefix("SYSTEM.wav") } == true)
     #expect(try fm.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix(".") }.isEmpty)   // no lock, progress or temp files
-    await #expect(throws: (any Error).self) { try await Recovery.recover(dir) }   // not interrupted any more
+    await #expect(throws: Recovery.Busy.self) { try await Recovery.recover(dir) }   // not interrupted any more
+}
+
+@Test func recoveryPassReportsFailuresAndKeepsGoing() async throws {
+    struct DiskFull: Error {}
+    let a = URL(fileURLWithPath: "/x/001"), b = URL(fileURLWithPath: "/x/002"), c = URL(fileURLWithPath: "/x/003")
+    var indexed: [URL] = []
+    let s = await Recovery.recover([a, b, c], with: { t in
+        switch t {
+        case a: throw DiskFull()
+        case b: throw Recovery.Busy(description: "being recovered by another process")
+        default: return Recovery.Result(folder: t.path, durationSeconds: 5)
+        }
+    }, after: { indexed.append($0) })
+    #expect(s.recovered.map(\.folder) == [c.path])
+    #expect(s.failed.count == 1 && s.failed[0].hasPrefix("001: "))   // the busy one is nobody's failure
+    #expect(indexed == [a, b, c])   // every take is re-indexed, whatever happened to it
 }
 
 @Test func reusedPidsDoNotBlockRecovery() throws {

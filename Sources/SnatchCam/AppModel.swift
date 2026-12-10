@@ -206,8 +206,6 @@ final class AppModel {
         // Keys saved by an earlier build trust only that program: re-save them so the app and CLI share them (once).
         if !snapshotting { Credentials.shareExistingKeys() }
         if !snapshotting { watchCards(); watchSleep() }
-        let recovered = await controller.recoverAll()
-        if !recovered.isEmpty { message = "Recovered \(recovered.count) interrupted take\(recovered.count == 1 ? "" : "s")" }
         reload()
         // Ask for permissions in one place first; starting the captures would fire the prompts in random order.
         let firstRun = !UserDefaults.standard.bool(forKey: "onboarded")
@@ -218,6 +216,31 @@ final class AppModel {
         if !missing { await restartMonitoring() }
         startTicker()
         applyMCPSetting()
+        // Last, and in the background: after a crash in a long take this copies gigabytes, and the window,
+        // monitoring and the MCP endpoint must not wait for it.
+        Task { await recoverInterruptedTakes() }
+    }
+
+    /// Finishes takes a crash or power loss cut off, saying so while it works and what could not be finished.
+    private func recoverInterruptedTakes() async {
+        let count = controller.interruptedTakes().count
+        guard count > 0 else { return }
+        message = "Recovering \(count) interrupted take\(count == 1 ? "" : "s")…"
+        let summary = await controller.recoverAll()
+        reload()
+        message = Self.recoveryMessage(summary)
+        lastProblems = summary.failed
+    }
+
+    /// nil when there was nothing to say (every take was someone else's to recover).
+    static func recoveryMessage(_ s: Recovery.Summary) -> String? {
+        func takes(_ n: Int) -> String { "\(n) interrupted take\(n == 1 ? "" : "s")" }
+        switch (s.recovered.count, s.failed.count) {
+        case (0, 0): return nil
+        case (let ok, 0): return "Recovered \(takes(ok))"
+        case (0, let bad): return "Could not recover \(takes(bad)) (tried again at next launch)"
+        case (let ok, let bad): return "Recovered \(takes(ok)); \(bad) could not be finished (tried again at next launch)"
+        }
     }
 
     func shutdown() { mcpHTTP?.stop() }

@@ -118,6 +118,30 @@ public enum Recovery {
 
     /// A file with no media in it: there is nothing to recover, now or later.
     struct NothingRecorded: Error {}
+    /// Not this process's to recover: another one is recovering it or still recording it, or it was finished
+    /// meanwhile. Not a failure.
+    public struct Busy: Error, CustomStringConvertible { public var description: String }
+
+    /// What a recovery pass did. `failed` holds takes whose files could not be finished ("TAKE: reason"); they stay
+    /// interrupted and are tried again next time.
+    public struct Summary: Encodable, Sendable {
+        public var recovered: [Result] = []
+        public var failed: [String] = []
+    }
+
+    /// Recovers each folder, keeping going past failures, and says which ones failed. Takes that are not ours to
+    /// recover (`Busy`) are left out of both lists.
+    public static func recover(_ folders: [URL], with recover: (URL) async throws -> Result = { try await Recovery.recover($0) },
+                               after: (URL) -> Void = { _ in }) async -> Summary {
+        var out = Summary()
+        for t in folders {
+            do { out.recovered.append(try await recover(t)) }
+            catch is Busy {}
+            catch { out.failed.append("\(t.lastPathComponent): \(Redact.describe(error))") }
+            after(t)
+        }
+        return out
+    }
     static let failedPrefix = "Recovery failed: "
 
     static func recover(_ folder: URL, force: Bool, finalize: (URL) async throws -> Double) async throws -> Result {
@@ -127,9 +151,9 @@ public enum Recovery {
         defer { claim.release() }
         // Read after claiming: another process may have just finished this take.
         let manifest = try TakeManifest.load(folder)
-        guard manifest.status == "recording" else { throw SnatchError.capture("\(folder.lastPathComponent) is not interrupted (status \(manifest.status))") }
+        guard manifest.status == "recording" else { throw Busy(description: "\(folder.lastPathComponent) is not interrupted (status \(manifest.status))") }
         guard force || !isAlive(manifest.pid, since: manifest.startedAt) else {
-            throw SnatchError.capture("\(folder.lastPathComponent) is still being recorded by process \(manifest.pid!) (`snatch recover --force` if it is not)")
+            throw Busy(description: "\(folder.lastPathComponent) is still being recorded by process \(manifest.pid!) (`snatch recover --force` if it is not)")
         }
         // The take is ours now, so temporary copies in it are from a recovery that died.
         for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(".recovering-") {
@@ -202,7 +226,7 @@ public enum Recovery {
             // Only "someone else holds it" refuses. A volume that can't lock at all is recovered without one.
             if flock(fd, LOCK_EX | LOCK_NB) != 0, errno == EWOULDBLOCK {
                 close(fd)
-                throw SnatchError.capture("\(folder.lastPathComponent) is being recovered by another process")
+                throw Busy(description: "\(folder.lastPathComponent) is being recovered by another process")
             }
         }
 
