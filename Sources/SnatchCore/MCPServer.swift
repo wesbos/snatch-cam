@@ -399,6 +399,7 @@ public final class MCPServer: @unchecked Sendable {
              properties: ["transcription": ["type": "string", "enum": ["auto"] + Providers.transcription.map(\.id)],
                           "summary": ["type": "string", "enum": ["auto"] + Providers.summary.map(\.id)],
                           "model": ["type": "object", "description": "{\"provider\": \"openai\", \"transcription\": \"whisper-1\", \"summary\": \"gpt-5-mini\"}; empty string resets to the default."],
+                          "language": ["type": "string", "description": "Spoken language as a code (\"en\", \"fr\"), \"auto\" to let the provider detect it, or \"\" for this Mac's language."],
                           "custom_base_url": ["type": "string", "description": "http://localhost:PORT/v1 only; \"\" clears it."]]) { [unowned self] a in
             var s = library.transcriptionSettings
             // A known provider without the capability (transcription: anthropic) would make every take fail later.
@@ -414,6 +415,7 @@ public final class MCPServer: @unchecked Sendable {
                 if let v = m["transcription"] as? String { s.models[id] = v.isEmpty ? nil : v }
                 if let v = m["summary"] as? String { s.summaryModels[id] = v.isEmpty ? nil : v }
             }
+            if let l = a["language"] as? String { s.language = l.isEmpty ? nil : l }
             if let u = a["custom_base_url"] as? String, u != s.customBaseURL ?? "" { s.customBaseURL = u.isEmpty ? nil : try Self.loopbackBaseURL(u) }
             try library.saveTranscriptionSettings(s)
             return s
