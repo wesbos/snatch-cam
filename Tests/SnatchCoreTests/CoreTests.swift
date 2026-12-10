@@ -526,3 +526,55 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     for _ in 0..<2 { try lib.rewriteFolders(from: "/Users/w_b/Movies/Recorder", to: "/Users/w_b/Movies/Snatch Cam") }
     #expect(try lib.projects().map(\.folder).sorted() == ["/Users/w_b/Movies/Snatch Cam/A", "/Users/wxb/Movies/Recorder/B"])
 }
+
+// MARK: - Rescan
+
+@Test func rescanFollowsRenamesReportsCopiesAndRefusesAMissingDrive() throws {
+    let fm = FileManager.default
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    func take(_ name: String, started: Date) throws -> URL {
+        let folder = p.takesFolder.appendingPathComponent(name)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try TakeManifest(status: "complete", startedAt: started, startTimecode: "", originHostSeconds: 0, durationSeconds: 5, files: []).save(to: folder)
+        return folder
+    }
+    let six = try take("006 2026-12-08 14.00.00", started: Date(timeIntervalSince1970: 1_000))
+    let seven = try take("007 2026-12-08 14.22.10", started: Date(timeIntervalSince1970: 2_000))
+    _ = try lib.indexTake(folder: six, project: p)
+    let t7 = try lib.indexTake(folder: seven, project: p)
+    let said = Transcript(provider: "test", source: "MIC.wav", text: "the intro take", words: [])
+    try said.write(to: seven)
+    try lib.saveTranscript(said, summary: nil, take: t7.id)
+    try lib.setPipeline(PipelineStatus.noSpeech, take: t7.id)
+
+    // Renamed by hand: still take 7, with the same row (so its status and transcript stay), in one rescan.
+    let renamed = p.takesFolder.appendingPathComponent("007 intro")
+    try fm.moveItem(at: seven, to: renamed)
+    var r = try lib.rescan(project: p)
+    #expect(r.indexed == 2 && r.removed == 0 && r.skipped.isEmpty)
+    let after = try #require(try lib.take(number: 7, project: p.id))
+    #expect(after.id == t7.id && after.folder == renamed.path && after.pipeline == PipelineStatus.noSpeech)
+    #expect(try lib.search("intro").map(\.id) == [t7.id])
+
+    // A copy has the same number: it is reported, not silently dropped, and the original stays.
+    try fm.copyItem(at: renamed, to: p.takesFolder.appendingPathComponent("007 intro copy"))
+    r = try lib.rescan(project: p)
+    #expect(r.indexed == 2 && r.skipped.count == 1 && r.skipped[0].hasPrefix("007 intro copy"))
+    #expect(try lib.take(number: 7, project: p.id)?.folder == renamed.path)
+    try fm.removeItem(at: p.takesFolder.appendingPathComponent("007 intro copy"))
+
+    // The drive is unplugged: an error, and the index is untouched.
+    let away = URL(fileURLWithPath: p.folder + " (ejected)")
+    try fm.moveItem(at: URL(fileURLWithPath: p.folder), to: away)
+    #expect(throws: (any Error).self) { try lib.rescan(project: p) }
+    #expect(try lib.takes(project: p.id).count == 2)
+    try fm.moveItem(at: away, to: URL(fileURLWithPath: p.folder))
+
+    // A deleted folder is removed; an index rebuilt from nothing knows which takes have a transcript.
+    try fm.removeItem(at: six)
+    #expect(try lib.rescan(project: p).removed == 1)
+    try lib.db.run("DELETE FROM takes")
+    #expect(try lib.rescan(project: p).indexed == 1)
+    #expect(try lib.take(number: 7, project: p.id)?.pipeline == PipelineStatus.done)
+}

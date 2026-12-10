@@ -380,8 +380,10 @@ case "preview":
 case "rescan":
     let lib = openLibrary()
     let p = projectArg(lib)
-    let r = try lib.rescan(project: p)
+    let r: Library.RescanResult
+    do { r = try lib.rescan(project: p) } catch { fail("\(error)") }
     print("● \(p.name): \(r.indexed) takes indexed, \(r.removed) missing removed")
+    for s in r.skipped { print("  ! skipped \(s)") }
 
 case "recover":
     var takes: [URL] = []

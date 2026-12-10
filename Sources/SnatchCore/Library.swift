@@ -338,25 +338,64 @@ public final class Library: @unchecked Sendable {
         return trashed as URL?
     }
 
-    /// Rebuilds the project's take index from the take.json files on disk.
-    public func rescan(project p: Project) throws -> (indexed: Int, removed: Int) {
+    public struct RescanResult: Codable, Sendable {
+        public var indexed = 0
+        public var removed = 0
+        /// Folders with a take.json that were left out of the index, each with the reason.
+        public var skipped: [String] = []
+    }
+
+    /// Rebuilds the project's take index from the take.json files on disk (after moving, renaming or copying folders).
+    public func rescan(project p: Project) throws -> RescanResult {
         let fm = FileManager.default
-        let dirs = ((try? fm.contentsOfDirectory(at: p.takesFolder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [])
-            .filter { fm.fileExists(atPath: $0.appendingPathComponent("take.json").path) }
-        var indexed = 0
-        for d in dirs {
-            guard let t = try? indexTake(folder: d, project: p) else { continue }
-            indexed += 1
-            // Sidecars rebuild the search index too.
-            if let tr = try? Transcript.load(d) {
-                let summary = try? String(contentsOf: d.appendingPathComponent("summary.md"), encoding: .utf8)
-                try? saveTranscript(tr, summary: summary, take: t.id)
+        // A drive that is unplugged must not look like an empty folder: that would drop every take and its transcript.
+        let listed: [URL]
+        do { listed = try fm.contentsOfDirectory(at: p.takesFolder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) } catch {
+            throw SnatchError.notFound("can't read \(p.takesFolder.path) (is its drive connected?); the take list was left as it is")
+        }
+        // Paths are built from the project's folder as stored, so they compare equal to the indexed ones (the listing
+        // can spell the same folder differently, e.g. through /private).
+        let dirs = listed.map { p.takesFolder.appendingPathComponent($0.lastPathComponent) }
+            .filter { fm.fileExists(atPath: $0.appendingPathComponent("take.json").path) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var out = RescanResult()
+        try db.transaction {
+            let rows = try takes(project: p.id)
+            let present = Set(dirs.map(\.path)), known = Set(rows.map(\.folder))
+            var gone = rows.filter { !present.contains($0.folder) }
+            // A renamed folder is still the same take (same start time): its row follows it, so the take keeps its
+            // transcript and status.
+            for d in dirs where !known.contains(d.path) {
+                guard let started = (try? TakeManifest.load(d))?.startedAt,
+                      let i = gone.firstIndex(where: { $0.startedAt.map { abs($0.timeIntervalSince(started)) < 0.001 } ?? false }) else { continue }
+                try db.run("UPDATE takes SET folder = ? WHERE id = ?", [d.path, gone[i].id])
+                gone.remove(at: i)
+            }
+            // Rows for folders that are gone leave before anything is added: one of them may hold a number a folder needs.
+            for t in gone { try deleteTakeRow(t.id) }
+            out.removed = gone.count
+            for d in dirs {
+                let number = Self.takeNumber(d.lastPathComponent) ?? 0
+                // Two folders can't be the same take number (a copy, or two folders with no number in their names).
+                if let other = try take(number: number, project: p.id), other.folder != d.path {
+                    out.skipped.append("\(d.lastPathComponent): take \(number) is already \"\(URL(fileURLWithPath: other.folder).lastPathComponent)\"; start the folder name with a number of its own")
+                    continue
+                }
+                let t: TakeRecord
+                do { t = try indexTake(folder: d, project: p) } catch { out.skipped.append("\(d.lastPathComponent): \(error)"); continue }
+                out.indexed += 1
+                // Sidecars rebuild the search index too.
+                if let tr = try? Transcript.load(d) {
+                    let summary = try? String(contentsOf: d.appendingPathComponent("summary.md"), encoding: .utf8)
+                    try? saveTranscript(tr, summary: summary, take: t.id)
+                    // take.json doesn't carry the pipeline status; without one a rebuilt take looks untranscribed.
+                    if t.pipeline == nil {
+                        let silent = tr.words.isEmpty && tr.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        try? setPipeline(silent ? PipelineStatus.noSpeech : PipelineStatus.done, take: t.id)
+                    }
+                }
             }
         }
-        let present = Set(dirs.map(\.path))
-        let gone = try takes(project: p.id).filter { !present.contains($0.folder) }
-        for t in gone { try deleteTakeRow(t.id) }
-        return (indexed, gone.count)
+        return out
     }
 
     private func deleteTakeRow(_ id: Int) throws {

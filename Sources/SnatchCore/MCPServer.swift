@@ -283,10 +283,9 @@ public final class MCPServer: @unchecked Sendable {
             return ["trashed": t.folder, "trashLocation": url?.path ?? ""]
         },
 
-        Tool(name: "rescan_project", description: "Rebuilds the project's take list from the take.json files on disk (after moving or copying folders by hand).",
+        Tool(name: "rescan_project", description: "Rebuilds the project's take list from the take.json files on disk (after moving, renaming or copying folders by hand). `skipped` lists folders that were left out and why.",
              properties: ["project": Self.projectProp]) { [unowned self] a in
-            let r = try library.rescan(project: try project(a))
-            return ["indexed": r.indexed, "removed": r.removed]
+            try library.rescan(project: try project(a))
         },
 
         Tool(name: "transcribe_take",
