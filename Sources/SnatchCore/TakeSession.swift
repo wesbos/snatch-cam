@@ -171,6 +171,9 @@ public final class TakeSession: @unchecked Sendable {
     private var baseline = Baseline()
     /// Bumped for each take, so a baseline scheduled for an abandoned take does nothing.
     private var takeID = 0
+    /// Reads health once a second from frame zero to stop (`lock`). Warnings are only recorded when health is read,
+    /// so without it a stall that recovered before the stop went unreported in a take nobody polled (MCP, scripts).
+    private var watchdog: DispatchSourceTimer?
     private var power: PowerAssertion?
 
     public var config: TakeConfig { lock.withLock { _config } }
@@ -416,6 +419,14 @@ public final class TakeSession: @unchecked Sendable {
                 guard let self, self.lock.withLock({ self.takeID == id && self._origin != nil }) else { return }
                 self.snapshotBaseline()
                 self.seenWarnings.mutate { $0 = [] }
+                let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                t.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
+                t.setEventHandler { [weak self] in
+                    guard let self, self.lock.withLock({ self.takeID == id && self._origin != nil }) else { return }
+                    _ = self.health()
+                }
+                self.lock.withLock { self.watchdog?.cancel(); self.watchdog = t }
+                t.resume()
             }
         } catch {
             discardTake(c, w, folder: config.folder)
@@ -426,6 +437,7 @@ public final class TakeSession: @unchecked Sendable {
 
     /// Undoes a take that never started: sinks off, files gone, back to monitoring. The captures stay open.
     private func discardTake(_ c: Captures, _ w: Writers, folder: URL) {
+        lock.withLock { watchdog?.cancel(); watchdog = nil }
         for s in c.screens { s.capture.detach() }
         for d in c.cameras.values { d.setSinks(video: nil, audio: nil) }
         for d in c.mics.values { d.setSinks(video: nil, audio: nil) }
@@ -490,7 +502,8 @@ public final class TakeSession: @unchecked Sendable {
         }
         let duration = (end - origin.host).seconds
 
-        // A last reading, so problems are in the report even when nobody was polling health (MCP, scripts).
+        lock.withLock { watchdog?.cancel(); watchdog = nil }
+        // A last reading, so problems still active at the stop are in the report.
         healthLock.withLock { _ = computeHealth() }
 
         for s in c.screens { await s.capture.stop(at: end) }
@@ -561,7 +574,9 @@ public final class TakeSession: @unchecked Sendable {
                 r.clock = sum.clock
                 if !sum.wroteFile {
                     missing.insert("\(a.name).wav")
-                    report.problems.append("\(a.name).wav: no audio arrived during the take; there is no file")
+                    // A file that could not even be created (folder unwritable, disk full) is that, not silence.
+                    report.problems.append("\(a.name).wav: " + (sum.failure.map { "could not be written (\($0)); there is no file" }
+                                                                ?? "no audio arrived during the take; there is no file"))
                 } else {
                     if let why = sum.failure { report.problems.append("\(a.name).wav: stopped being written (\(why))") }
                     let ms = Double(sum.paddedFrames) / sum.sampleRate * 1000

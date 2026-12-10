@@ -180,7 +180,9 @@ public final class SnatchController: @unchecked Sendable {
     /// Stops the take only if it is the one in `folder`; nil when another take (or none) is running. For timers
     /// set for one take: checked and acted on in one step, so a timer can never stop the take after its own.
     public func stop(ifFolder folder: String?) async throws -> Stopped? {
-        while lock.withLock({ phase == .starting }) { try? await Task.sleep(for: .milliseconds(20)) }
+        // A stop must still happen when its caller is cancelled (the stop itself runs in its own task). The pause is
+        // in a task of its own too: Task.sleep in a cancelled task returns at once, and this loop would spin.
+        while lock.withLock({ phase == .starting }) { await Task.detached { try? await Task.sleep(for: .milliseconds(20)) }.value }
         let task: Task<Stopped, Error>? = try lock.withLock {
             if let folder, activeTake?.folder.path != folder { return nil }
             if phase == .stopping, let t = stopTask { return t }
