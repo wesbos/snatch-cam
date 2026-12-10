@@ -416,3 +416,107 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     let t = OpenAICompatibleSummarizer(name: "custom", baseURL: "http://exa mple.com/v1", key: nil, model: "m")
     await #expect(throws: SnatchError.self) { try await t.complete(system: "s", user: "u") }
 }
+
+let fakeKey = "FAKE-key-0123456789abcdef"
+
+/// A take with a manifest (one mic file) in a throwaway library.
+func testTake(_ lib: Library, duration: Double = 12) throws -> TakeRecord {
+    let p = try lib.currentProject() ?? lib.createProject(name: "P")
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, durationSeconds: duration,
+                     files: [.init(name: "MIC.wav", kind: "audio")]).save(to: folder)
+    return try lib.indexTake(folder: folder, project: p)
+}
+
+struct FakeTranscriber: TranscriptionProvider {
+    let name = "fake"
+    var run: @Sendable () async throws -> Transcript = { Transcript(provider: "fake", source: "MIC.wav", text: "one two three four five six", words: []) }
+    func transcribe(_ audio: URL, language: String?) async throws -> Transcript { try await run() }
+}
+
+/// What URLSession throws when offline: "\(error)" prints the failing URL, query and all.
+func offlineError(url: String) -> URLError {
+    URLError(.notConnectedToInternet, userInfo: ["NSErrorFailingURLStringKey": url, NSURLErrorFailingURLErrorKey: URL(string: url)!,
+                                                 NSLocalizedDescriptionKey: "The Internet connection appears to be offline."])
+}
+
+func response(_ req: URLRequest, _ code: Int, headers: [String: String] = [:]) -> URLResponse {
+    HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: headers)!
+}
+
+@Test func googleKeyTravelsInAHeaderNotTheURL() throws {
+    for req in [GoogleSpeechTranscriber.request("speech:longrunningrecognize", key: fakeKey), try #require(try ProviderCheck.request("google", key: fakeKey))] {
+        #expect(!req.url!.absoluteString.contains(fakeKey))
+        #expect(!(req.url!.query ?? "").contains("key="))
+        #expect(req.value(forHTTPHeaderField: "X-Goog-Api-Key") == fakeKey)
+    }
+    // No provider's key check puts the key in its URL.
+    for p in Providers.all where p.needsKey {
+        let req = try ProviderCheck.request(p.id, key: fakeKey, baseURL: "http://localhost:1/v1")
+        #expect(req?.url?.absoluteString.contains(fakeKey) == false)
+    }
+}
+
+@Test func redactRemovesKeysAndURLQueries() {
+    let dump = "Error Domain=NSURLErrorDomain Code=-1009 \"offline\" UserInfo={NSErrorFailingURLStringKey=https://speech.googleapis.com/v1/operations?key=\(fakeKey)&pageSize=1, NSErrorFailingURLKey=https://speech.googleapis.com/v1/operations?key=\(fakeKey)&pageSize=1}"
+    let clean = Redact.text(dump, secrets: [])
+    #expect(!clean.contains(fakeKey) && !clean.contains("key="))
+    #expect(clean.contains("https://speech.googleapis.com/v1/operations"))
+    // A known key is removed wherever it is, percent-encoded too; key-shaped strings and auth headers without knowing them.
+    #expect(Redact.text("rejected \(fakeKey).", secrets: [fakeKey]) == "rejected [redacted].")
+    #expect(!Redact.text("k=a%2Fb%2Bsecret99", secrets: ["a/b+secret99"]).contains("secret99"))
+    for leak in ["Incorrect API key provided: sk-proj-abcdefghijklmnop1234", "Authorization: Bearer abcdef0123456789", "{\"x-api-key\": \"abcdef0123456789\"}",
+                 "api_key=abcdef0123456789&x=1", "xi-api-key=abcdef0123456789", "AIzaSyA-abcdefghijklmnop_1234567890 is invalid"] {
+        let out = Redact.text(leak, secrets: [])
+        #expect(!out.contains("abcdef0123456789") && !out.contains("abcdefghijklmnop"), "\(out)")
+    }
+    // Ordinary error text is left alone.
+    #expect(Redact.text("writer: Deepgram HTTP 402: out of credit", secrets: [fakeKey]) == "writer: Deepgram HTTP 402: out of credit")
+    // NSErrors give their description, not their userInfo.
+    let e = offlineError(url: "https://example.com/v1/x?key=\(fakeKey)")
+    #expect("\(e)".contains(fakeKey))  // the leak this guards against
+    #expect(Redact.describe(e, secrets: []) == "The Internet connection appears to be offline. [NSURLErrorDomain -1009]")
+    #expect(!"\(Redact.sanitized(e, secrets: []))".contains(fakeKey))
+    #expect(!Redact.sanitized(e, secrets: []).localizedDescription.contains(fakeKey))
+}
+
+@Test func transportAndServerErrorsNeverCarryTheKey() async throws {
+    var req = URLRequest(url: URL(string: "https://example.com/v1/thing?key=\(fakeKey)")!)
+    req.setValue("Bearer \(fakeKey)", forHTTPHeaderField: "Authorization")
+    // Offline: the NSError names the failing URL.
+    let offline: HTTP.Transport = { r, _ in throw offlineError(url: r.url!.absoluteString) }
+    // A server (or proxy) that quotes the key and the request back.
+    let echo: HTTP.Transport = { r, _ in (Data("bad key \(fakeKey) for \(r.url!.absoluteString), Authorization: Bearer \(fakeKey)".utf8), response(r, 401)) }
+    for t in [offline, echo] {
+        await HTTP.$transport.withValue(t) {
+            do { _ = try await HTTP.send(req, "Example"); Issue.record("should throw") } catch {
+                #expect(error is SnatchError)
+                #expect(!"\(error)".contains(fakeKey) && !error.localizedDescription.contains(fakeKey), "\(error)")
+                #expect("\(error)".contains("Example"))
+            }
+            // The Settings "Test" button.
+            guard case .failure(let e) = await ProviderCheck.test("google", key: fakeKey) else { Issue.record("should fail"); return }
+            #expect(!"\(e)".contains(fakeKey) && !Redact.describe(e).contains(fakeKey), "\(e)")
+        }
+    }
+}
+
+@Test func failedTakeStatusAndThrownErrorAreScrubbed() async throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let take = try testTake(lib)
+    let pipeline = PostTakePipeline(library: lib)
+    // A provider that leaks the way URLSession does: the raw NSError with ?key= in its failing URL.
+    pipeline.providers = (FakeTranscriber(run: { throw offlineError(url: "https://speech.googleapis.com/v1/speech:longrunningrecognize?key=\(fakeKey)") }), nil)
+    do { _ = try await pipeline.process(take); Issue.record("should throw") } catch {
+        #expect(!"\(error)".contains(fakeKey) && !error.localizedDescription.contains(fakeKey), "\(error)")  // what MCP returns and the CLI prints
+    }
+    let status = try #require(try lib.take(id: take.id)?.pipeline)
+    #expect(status.hasPrefix(PipelineStatus.failedPrefix) && status.contains("offline"))
+    #expect(!status.contains(fakeKey) && !status.contains("key="))
+    // A status stored by an older build is cleaned when the library is next opened by a pipeline.
+    try lib.setPipeline("failed: Error Domain=NSURLErrorDomain Code=-1009 UserInfo={NSErrorFailingURLStringKey=https://speech.googleapis.com/v1/operations/1?key=\(fakeKey)}", take: take.id)
+    _ = PostTakePipeline(library: lib)
+    let cleaned = try #require(try lib.take(id: take.id)?.pipeline)
+    #expect(cleaned.hasPrefix("failed: ") && !cleaned.contains(fakeKey))
+}

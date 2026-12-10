@@ -241,7 +241,7 @@ private struct ProviderRow: View {
         Task {
             switch await ProviderCheck.test(id, key: k, baseURL: base) {
             case .success(let s): check = .ok(s)
-            case .failure(let e): check = .failed("\(e)")
+            case .failure(let e): check = .failed(Redact.describe(e))
             }
         }
     }

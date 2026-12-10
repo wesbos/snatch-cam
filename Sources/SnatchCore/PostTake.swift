@@ -22,7 +22,13 @@ public final class PostTakePipeline: @unchecked Sendable {
     /// Language code for transcription; defaults to the Mac's language.
     public var language: String? = Locale.current.language.languageCode?.identifier ?? "en"
 
-    public init(library: Library) { self.library = library }
+    /// Stand-ins for the configured providers (tests: no Keychain, no network).
+    var providers: (transcriber: any TranscriptionProvider, summarizer: (any Summarizer)?)?
+
+    public init(library: Library) {
+        self.library = library
+        library.scrubStoredFailures()
+    }
 
     /// The provider for a take: `preference` (an id) or the configured one from Settings.
     public static func transcriber(_ preference: String? = nil, library: Library? = nil) throws -> any TranscriptionProvider {
@@ -60,14 +66,16 @@ public final class PostTakePipeline: @unchecked Sendable {
         do {
             try library.setPipeline(PipelineStatus.transcribing, take: take.id)
             let audio = try Self.speechAudio(in: folder)
-            let transcript = try await Self.transcriber(provider, library: library).transcribe(audio, language: language)
+            let transcriber = try providers?.transcriber ?? Self.transcriber(provider, library: library)
+            let summarizer = { [self] in providers.map(\.summarizer) ?? Self.summarizer(summaryPref, library: library) }
+            let transcript = try await transcriber.transcribe(audio, language: language)
             try transcript.write(to: folder)
             var out = Output(take: take.number, provider: transcript.provider, words: transcript.words.count)
 
             var summary: String?
             // A near-silent take (room tone, a stray "you") has nothing to summarise.
             if transcript.words.count >= 5 || (transcript.words.isEmpty && transcript.text.split(separator: " ").count >= 5),
-               let s = Self.summarizer(summaryPref, library: library) {
+               let s = summarizer() {
                 try library.setPipeline(PipelineStatus.summarizing, take: take.id)
                 let project = (try? library.project(id: take.projectID))?.name ?? ""
                 let context = String(format: "Project: %@. Take %03d, %.0f seconds.", project, take.number, take.durationSeconds ?? 0)
@@ -75,7 +83,7 @@ public final class PostTakePipeline: @unchecked Sendable {
                     summary = SummaryPrompt.markdown(fromReply: try await s.summarize(transcript, context: context))
                     try summary!.write(to: folder.appendingPathComponent("summary.md"), atomically: true, encoding: .utf8)
                     out.summaryProvider = s.name
-                } catch { out.summaryError = "\(error)" }
+                } catch { out.summaryError = Redact.describe(error) }
             }
             // A summary left from an earlier run describes the old transcript.
             if summary == nil { try? FileManager.default.removeItem(at: folder.appendingPathComponent("summary.md")) }
@@ -83,15 +91,17 @@ public final class PostTakePipeline: @unchecked Sendable {
 
             // Attempts, flubs and chatter for the scrub bar (never fatal: a take without segments is still fine).
             try library.setPipeline(PipelineStatus.segmenting, take: take.id)
-            let segs = await Segmenter.segment(transcript, duration: take.durationSeconds, model: Self.summarizer(summaryPref, library: library))
+            let segs = await Segmenter.segment(transcript, duration: take.durationSeconds, model: summarizer())
             try? segs.write(to: folder)
             out.segments = segs.segments.count
             let silent = transcript.words.isEmpty && transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             try library.setPipeline(silent ? PipelineStatus.noSpeech : PipelineStatus.done, take: take.id)
             return out
         } catch {
-            try? library.setPipeline("failed: \(error)", take: take.id)
-            throw error
+            // The status is shown in the app and returned by MCP's list_takes, and callers print what is thrown:
+            // neither may carry a key or a request URL.
+            try? library.setPipeline(PipelineStatus.failedPrefix + Redact.describe(error), take: take.id)
+            throw Redact.sanitized(error)
         }
     }
 }
@@ -136,5 +146,16 @@ extension Transcript {
     public static func load(_ folder: URL) throws -> Transcript {
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         return try dec.decode(Transcript.self, from: Data(contentsOf: folder.appendingPathComponent("transcript.json")))
+    }
+}
+
+extension Library {
+    /// Builds before the Google key moved to a header stored "failed: …?key=…" as a take's status: clean those rows.
+    func scrubStoredFailures() {
+        for row in (try? db.query("SELECT id, pipeline FROM takes WHERE pipeline LIKE 'failed:%'")) ?? [] {
+            guard let id = row["id"]?.int, let old = row["pipeline"]?.text else { continue }
+            let new = Redact.text(old)
+            if new != old { try? setPipeline(new, take: id) }
+        }
     }
 }

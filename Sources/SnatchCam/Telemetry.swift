@@ -20,6 +20,11 @@ enum Telemetry {
             o.sendDefaultPii = false
             o.tracesSampleRate = 0
             o.enableAppHangTracking = true
+            // Off: breadcrumbs record the URL (query included) of every provider request, and failed-request
+            // capture reports 5xx responses from them, a self-hosted custom endpoint included.
+            o.enableNetworkBreadcrumbs = false
+            o.enableCaptureFailedRequests = false
+            o.enableNetworkTracking = false
         }
     }
 

@@ -95,6 +95,13 @@ public enum Credentials {
         return k
     }
 
+    /// Every key this process holds (environment and those already read from the Keychain; never reads one):
+    /// what `Redact` removes from error text.
+    public static var loadedSecrets: [String] {
+        let env = ProcessInfo.processInfo.environment
+        return Providers.all.compactMap { $0.envKey.flatMap { env[$0] } }.filter { !$0.isEmpty } + lock.withLock { cache.values.compactMap { $0 } }
+    }
+
     /// Whether a key is set, without reading the secret (no Keychain prompt).
     public static func hasKey(_ provider: String) -> Bool {
         if keyFromEnvironment(provider) { return true }
@@ -331,15 +338,16 @@ enum ProviderFactory {
 // MARK: - Key check
 
 public enum ProviderCheck {
-    /// A cheap authenticated request (listing models or projects): proves the key and endpoint work, costs nothing.
-    public static func test(_ id: String, key: String?, baseURL: String? = nil) async -> Result<String, Error> {
+    /// The request `test` sends, or nil when the provider needs no key. Keys travel in headers only: a URL ends up
+    /// in error text, logs and breadcrumbs.
+    static func request(_ id: String, key: String?, baseURL: String? = nil) throws -> URLRequest? {
         var settings = TranscriptionSettings(); settings.customBaseURL = baseURL
-        guard let p = Providers.info(id) else { return .failure(SnatchError.notFound(id)) }
+        guard let p = Providers.info(id) else { throw SnatchError.notFound(id) }
         var req: URLRequest
         switch id {
         case "xai", "openai", "groq", "custom":
-            guard let base = p.baseURL(settings) else { return .failure(SnatchError.capture("set the base URL first")) }
-            do { req = URLRequest(url: try ProviderInfo.endpoint(base, "/models")) } catch { return .failure(error) }
+            guard let base = p.baseURL(settings) else { throw SnatchError.capture("set the base URL first") }
+            req = URLRequest(url: try ProviderInfo.endpoint(base, "/models"))
             if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         case "deepgram":
             req = URLRequest(url: URL(string: "https://api.deepgram.com/v1/projects")!)
@@ -351,23 +359,29 @@ public enum ProviderCheck {
             req = URLRequest(url: URL(string: "https://api.elevenlabs.io/v1/models")!)
             req.setValue(key ?? "", forHTTPHeaderField: "xi-api-key")
         case "google":
-            var c = URLComponents(string: "https://speech.googleapis.com/v1/operations")!
-            c.queryItems = [URLQueryItem(name: "key", value: key ?? ""), URLQueryItem(name: "pageSize", value: "1")]
-            req = URLRequest(url: c.url!)
+            req = GoogleSpeechTranscriber.request("operations?pageSize=1", key: key ?? "")
         case "anthropic":
             req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models?limit=1")!)
             req.setValue(key ?? "", forHTTPHeaderField: "x-api-key")
             req.setValue(AnthropicSummarizer.apiVersion, forHTTPHeaderField: "anthropic-version")
         default:
-            return .success("No key needed")
+            return nil
         }
         req.timeoutInterval = 15
+        return req
+    }
+
+    /// A cheap authenticated request (listing models or projects): proves the key and endpoint work, costs nothing.
+    /// A failure's text never contains the key.
+    public static func test(_ id: String, key: String?, baseURL: String? = nil) async -> Result<String, Error> {
+        let secrets = Credentials.loadedSecrets + [key].compactMap { $0 }
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let req = try request(id, key: key, baseURL: baseURL) else { return .success("No key needed") }
+            let (data, resp) = try await HTTP.transport(req, .none)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200..<300).contains(code) { return .success("Key works") }
-            return .failure(SnatchError.permission("HTTP \(code): \(String(decoding: data.prefix(200), as: UTF8.self))"))
-        } catch { return .failure(error) }
+            return .failure(SnatchError.permission(Redact.text("HTTP \(code): \(String(decoding: data.prefix(200), as: UTF8.self))", secrets: secrets)))
+        } catch { return .failure(Redact.sanitized(error, secrets: secrets)) }
     }
 }
 
@@ -389,12 +403,37 @@ enum HTTP {
         var contentType: String { "multipart/form-data; boundary=\(boundary)" }
     }
 
+    enum Body: Sendable { case none, data(Data) }
+    typealias Transport = @Sendable (URLRequest, Body) async throws -> (Data, URLResponse)
+
+    /// How requests reach the network: URLSession, or a stand-in bound by a test (`HTTP.$transport.withValue`).
+    @TaskLocal static var transport: Transport = { req, body in
+        switch body {
+        case .none: try await URLSession.shared.data(for: req)
+        case .data(let d): try await URLSession.shared.upload(for: req, from: d)
+        }
+    }
+
+    /// The secrets a request carries in its headers: scrubbed from any error it produces, even if the Keychain
+    /// cache no longer holds them.
+    static func secrets(in req: URLRequest) -> [String] {
+        (req.allHTTPHeaderFields ?? [:]).filter { ["authorization", "x-api-key", "xi-api-key", "x-goog-api-key"].contains($0.key.lowercased()) }
+            .flatMap { [$0.value] + $0.value.split(separator: " ").dropFirst().map(String.init) } + Credentials.loadedSecrets
+    }
+
     /// Sends a request and returns the body, throwing with the provider's name and error text on a non-2xx status.
+    /// Whatever is thrown is safe to store and show: no key, no URL query, no NSError dump.
     static func send(_ req: URLRequest, body: Data? = nil, _ who: String) async throws -> Data {
-        let (data, resp) = if let body { try await URLSession.shared.upload(for: req, from: body) } else { try await URLSession.shared.data(for: req) }
+        let secrets = secrets(in: req)
+        let data: Data, resp: URLResponse
+        do { (data, resp) = try await transport(req, body.map { .data($0) } ?? .none) } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            throw SnatchError.writer("\(who): \(Redact.describe(error, secrets: secrets))")
+        }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
-            throw SnatchError.writer("\(who) HTTP \(code): \(String(decoding: data.prefix(500), as: UTF8.self))")
+            // Some servers quote the request (or the key they rejected) back in the error body.
+            throw SnatchError.writer("\(who) HTTP \(code): \(Redact.text(String(decoding: data.prefix(500), as: UTF8.self), secrets: secrets))")
         }
         return data
     }
@@ -655,6 +694,14 @@ public struct GoogleSpeechTranscriber: TranscriptionProvider {
     let key: String
     let model: String
 
+    /// The key goes in a header, never in the URL (?key=…): a failed request's URL is printed in NSError text,
+    /// which is stored as the take's status and returned over MCP.
+    static func request(_ path: String, key: String) -> URLRequest {
+        var req = URLRequest(url: URL(string: "https://speech.googleapis.com/v1/" + path)!)
+        req.setValue(key, forHTTPHeaderField: "X-Goog-Api-Key")
+        return req
+    }
+
     public func transcribe(_ audio: URL, language: String?) async throws -> Transcript {
         // Google wants a full BCP-47 tag: "en" → this Mac's region ("en-CA").
         let current = Locale.current
@@ -663,9 +710,7 @@ public struct GoogleSpeechTranscriber: TranscriptionProvider {
         if !tag.contains("-") { tag += tag == "en" ? "-US" : "" }
         let lang = tag
         return try await Chunked.transcribe(audio, chunkSeconds: 240, name: name) { chunk in
-            var c = URLComponents(string: "https://speech.googleapis.com/v1/speech:longrunningrecognize")!
-            c.queryItems = [URLQueryItem(name: "key", value: key)]
-            var req = URLRequest(url: c.url!)
+            var req = Self.request("speech:longrunningrecognize", key: key)
             req.httpMethod = "POST"; req.timeoutInterval = 300
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: [
@@ -676,11 +721,11 @@ public struct GoogleSpeechTranscriber: TranscriptionProvider {
             guard let op = try HTTP.json(try await HTTP.send(req, "Google Speech"))["name"] as? String else {
                 throw SnatchError.writer("Google Speech: no operation")
             }
-            var oc = URLComponents(string: "https://speech.googleapis.com/v1/operations/\(op)")!
-            oc.queryItems = [URLQueryItem(name: "key", value: key)]
+            // The operation name comes from the server: keep it one path component.
+            let poll = Self.request("operations/" + (op.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? "-"), key: key)
             while true {
                 try await Task.sleep(for: .seconds(2))
-                let o = try HTTP.json(try await HTTP.send(URLRequest(url: oc.url!), "Google Speech"))
+                let o = try HTTP.json(try await HTTP.send(poll, "Google Speech"))
                 if let err = o["error"] as? [String: Any] { throw SnatchError.writer("Google Speech: \(err["message"] as? String ?? "failed")") }
                 guard o["done"] as? Bool == true else { continue }
                 let results = (o["response"] as? [String: Any])?["results"] as? [[String: Any]] ?? []

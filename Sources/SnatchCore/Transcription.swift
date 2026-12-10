@@ -72,10 +72,7 @@ public struct XAITranscriber: TranscriptionProvider {
         req.timeoutInterval = 600
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        let (data, resp) = try await URLSession.shared.upload(for: req, from: body)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            throw SnatchError.writer("xAI stt HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0): \(String(decoding: data.prefix(500), as: UTF8.self))")
-        }
+        let data = try await HTTP.send(req, body: body, "xAI stt")
         struct R: Decodable {
             struct W: Decodable { var text: String; var start: Double; var end: Double; var speaker: Int? }
             var text: String; var language: String?; var duration: Double?; var words: [W]?
