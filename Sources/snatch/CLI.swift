@@ -17,6 +17,20 @@ func fail(_ msg: String) -> Never {
     FileHandle.standardError.write(Data("error: \(msg)\n".utf8)); exit(1)
 }
 
+/// A secret from standard input: one line when piped (`pbpaste | snatch config key openai --stdin`), else typed
+/// at a prompt with echo off. Never an argument, which would sit in the shell history and in `ps`.
+func readSecret(prompt: String) -> String {
+    guard isatty(STDIN_FILENO) != 0 else { return readLine() ?? "" }
+    FileHandle.standardError.write(Data(prompt.utf8))
+    var old = termios()
+    tcgetattr(STDIN_FILENO, &old)
+    var quiet = old
+    quiet.c_lflag &= ~tcflag_t(ECHO)
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet)
+    defer { tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); FileHandle.standardError.write(Data("\n".utf8)) }
+    return readLine() ?? ""
+}
+
 func require<T>(_ v: T?, _ msg: String) -> T { guard let v else { fail(msg) }; return v }
 
 func printJSON<T: Encodable>(_ v: T) {

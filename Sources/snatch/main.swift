@@ -34,7 +34,7 @@ snatch — multi-source recorder
   snatch preview screen|camera|NAME [--out F]  JPEG of what a source sees now
   snatch search QUERY [--project NAME]         search what was said across takes
   snatch config                                show providers, keys and models
-  snatch config key PROVIDER KEY | --clear     store an API key in the Keychain (xai, openai, groq, deepgram,
+  snatch config key PROVIDER --stdin | --clear store an API key in the Keychain: typed at a prompt, or piped in (xai, openai, groq, deepgram,
                                               assemblyai, elevenlabs, google, anthropic, custom)
   snatch config transcription PROVIDER|auto    which service transcribes takes (auto: first with a key, else apple)
   snatch config summary PROVIDER|auto          which service writes summaries
@@ -325,16 +325,23 @@ case "config":
             let models = [settings.transcriptionModel(p.id).map { "stt \($0)" }, settings.summaryModel(p.id).map { "summary \($0)" }].compactMap { $0 }
             print(String(format: "  %-11@ %-16@ %@", p.id, key, models.joined(separator: ", ")))
         }
-    case "xai-key"?:   // older spelling
-        if clear { try Credentials.setKey(nil, for: "xai"); print("xAI key removed") }
-        else if args.count >= 2 { try Credentials.setKey(args[1], for: "xai"); print("xAI key saved to the Keychain") }
-        else { print(Credentials.hasKey("xai") ? "xAI key is set" : "no xAI key set") }
-    case "key"?:
-        guard args.count >= 2 else { fail("snatch config key PROVIDER KEY | --clear") }
-        let id = known(args[1])
-        if clear { try Credentials.setKey(nil, for: id); print("\(id) key removed") }
-        else if args.count >= 3 { try Credentials.setKey(args[2], for: id); print("\(id) key saved to the Keychain") }
-        else { print(Credentials.hasKey(id) ? "\(id) key is set" : "no \(id) key set") }
+    case "xai-key"?, "key"?:   // "xai-key": older spelling of "key xai"
+        let stdin = flag("--stdin")
+        let rest = args[0] == "xai-key" ? ["xai"] + args.dropFirst() : Array(args.dropFirst())
+        guard let first = rest.first else { fail("snatch config key PROVIDER [--stdin | --clear]") }
+        let id = known(first)
+        do {
+            if clear { try Credentials.setKey(nil, for: id); print("\(id) key removed") }
+            else if stdin || rest.count >= 2 {
+                // An argument is in the shell history and in `ps` for as long as this runs: prefer --stdin.
+                if !stdin { FileHandle.standardError.write(Data("warning: a key given as an argument stays in your shell history; use `snatch config key \(id) --stdin`\n".utf8)) }
+                let key = (stdin ? readSecret(prompt: "\(Providers.info(id)?.name ?? id) API key (not shown): ") : rest[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty else { fail("no key given") }
+                try Credentials.setKey(key, for: id)
+                print("\(id) key saved to the Keychain")
+            }
+            else { print(Credentials.hasKey(id) ? "\(id) key is set" : "no \(id) key set") }
+        } catch { fail("\(error)") }
     case "transcription"?, "summary"?:
         guard args.count >= 2 else { fail("snatch config \(args[0]) PROVIDER|auto") }
         let v = args[1] == "auto" ? nil : known(args[1])

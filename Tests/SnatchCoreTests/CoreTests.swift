@@ -698,3 +698,102 @@ func waitUntil(_ what: @autoclosure () -> Bool) async throws {
     #expect(pipeline.enqueue(folder: live.folder) == false)
     #expect(try lib.take(id: live.id)?.pipeline == PipelineStatus.transcribing)
 }
+
+/// A Keychain in memory. `stamp` stands for the item's modification date.
+final class FakeStore: SecretStore, @unchecked Sendable {
+    struct Item { var secret: String; var stamp: Date }
+    let items = Locked<[String: Item]>([:])
+    let failSaves = Locked(false), denyReads = Locked(false), reads = Locked(0)
+    private let clock = Locked(Date(timeIntervalSince1970: 1_000_000))
+    private func tick() -> Date { clock.mutate { $0 += 1; return $0 } }
+
+    func modified(_ service: String) -> Date? { items.value[service]?.stamp }
+    func read(_ service: String) -> SecretRead {
+        reads.mutate { $0 += 1 }
+        if denyReads.value { return .denied(-128) }
+        return items.value[service].map { .found($0.secret) } ?? .missing
+    }
+    func save(_ secret: String, service: String) throws {
+        if failSaves.value { throw SnatchError.permission("keychain -25308") }
+        let stamp = tick()
+        items.mutate { $0[service] = Item(secret: secret, stamp: stamp) }
+    }
+    func delete(_ service: String) throws { items.mutate { $0[service] = nil } }
+}
+
+@Test func aFailedKeySaveKeepsTheOldKey() throws {
+    let store = FakeStore(), vault = Credentials.Vault(store: store, env: [:])
+    try Credentials.$vault.withValue(vault) {
+        try Credentials.setKey("old-key-111111", for: "deepgram")
+        #expect(Credentials.key("deepgram") == "old-key-111111")
+        store.failSaves.mutate { $0 = true }
+        #expect(throws: SnatchError.self) { try Credentials.setKey("new-key-222222", for: "deepgram") }
+        // Still in the store, and memory does not claim the new one.
+        #expect(store.items.value[Credentials.service("deepgram")]?.secret == "old-key-111111")
+        #expect(Credentials.key("deepgram") == "old-key-111111" && Credentials.hasKey("deepgram"))
+        store.failSaves.mutate { $0 = false }
+        try Credentials.setKey(nil, for: "deepgram")
+        #expect(Credentials.key("deepgram") == nil && !Credentials.hasKey("deepgram"))
+        try Credentials.setKey(nil, for: "deepgram")  // removing nothing is fine
+    }
+}
+
+@Test func keyCacheFollowsTheKeychain() throws {
+    let store = FakeStore(), vault = Credentials.Vault(store: store, env: [:], deniedFor: 0)
+    let service = Credentials.service("openai")
+    try Credentials.$vault.withValue(vault) {
+        // "No key" is not remembered: one saved by the CLI while the app runs is found.
+        #expect(Credentials.key("openai") == nil)
+        try store.save("first-key-111111", service: service)
+        #expect(Credentials.key("openai") == "first-key-111111")
+        // The secret is read once while the item is unchanged (each read by an unlisted program is a prompt).
+        let reads = store.reads.value
+        for _ in 0..<5 { #expect(Credentials.key("openai") == "first-key-111111") }
+        #expect(store.reads.value == reads)
+        // Replaced or removed by the other program: seen at the next use.
+        try store.save("second-key-222222", service: service)
+        #expect(Credentials.key("openai") == "second-key-222222")
+        try store.delete(service)
+        #expect(Credentials.key("openai") == nil && !Credentials.hasKey("openai"))
+        // A refused prompt is not "no key" for the rest of the session.
+        try store.save("third-key-333333", service: service)
+        store.denyReads.mutate { $0 = true }
+        #expect(Credentials.key("openai") == nil && Credentials.hasKey("openai"))
+        store.denyReads.mutate { $0 = false }
+        #expect(Credentials.key("openai") == "third-key-333333")
+        // Keys held in memory are what error text is scrubbed of.
+        #expect(Credentials.loadedSecrets == ["third-key-333333"])
+        #expect(Redact.text("HTTP 401: bad key third-key-333333") == "HTTP 401: bad key [redacted]")
+    }
+    // The environment wins, and an empty variable is not a key.
+    let env = Credentials.Vault(store: store, env: ["OPENAI_API_KEY": "env-key-444444", "DEEPGRAM_API_KEY": ""])
+    Credentials.$vault.withValue(env) {
+        #expect(Credentials.key("openai") == "env-key-444444" && Credentials.keyFromEnvironment("openai"))
+        #expect(Credentials.key("deepgram") == nil && !Credentials.keyFromEnvironment("deepgram"))
+    }
+}
+
+@Test func legacyKeyIsOnlyRemovedOnceMoved() throws {
+    let store = FakeStore(), vault = Credentials.Vault(store: store, env: [:])
+    try store.save("legacy-key-555555", service: Credentials.legacyService)
+    try Credentials.$vault.withValue(vault) {
+        store.failSaves.mutate { $0 = true }
+        #expect(Credentials.key("xai") == "legacy-key-555555")
+        #expect(store.items.value[Credentials.legacyService] != nil)  // the move failed: the only copy stays
+        store.failSaves.mutate { $0 = false }
+        #expect(Credentials.key("xai") == "legacy-key-555555")
+        #expect(store.items.value[Credentials.legacyService] == nil)
+        #expect(store.items.value[Credentials.service("xai")]?.secret == "legacy-key-555555")
+    }
+}
+
+@Test func throwawayLibrariesCannotChangeSavedKeys() throws {
+    let store = FakeStore()
+    try store.save("real-key-666666", service: Credentials.service("groq"))
+    try Credentials.$vault.withValue(Credentials.Vault(store: store, env: ["SNATCH_HOME": "/tmp/x"])) {
+        #expect(Credentials.key("groq") == "real-key-666666")
+        #expect(throws: SnatchError.self) { try Credentials.setKey("other-key-777777", for: "groq") }
+        #expect(throws: SnatchError.self) { try Credentials.setKey(nil, for: "groq") }
+        #expect(store.items.value[Credentials.service("groq")]?.secret == "real-key-666666")
+    }
+}

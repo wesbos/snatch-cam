@@ -128,12 +128,12 @@ Choose the services in **Settings (⌘,)**, with `snatch config`, or over MCP (`
 | Custom | ✓ | ✓ | Any OpenAI-compatible base URL (self-hosted Whisper, proxies) |
 
 - **Automatic** (the default) uses the first provider with a key, else Apple on-device.
-- Keys live in the login Keychain, one item per provider, readable by the app and the CLI. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
+- Keys live in the login Keychain, one item per provider, readable by the app and the CLI. A key saved or removed by one is seen by the other without a relaunch. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
 - Every model can be overridden per provider.
 
 ```sh
 snatch config                                   # what's chosen, which keys are set
-snatch config key deepgram KEY                  # or --clear
+snatch config key deepgram --stdin              # asks for the key (or pipe it in: pbpaste | snatch config key deepgram --stdin); --clear removes it
 snatch config transcription deepgram            # or auto
 snatch config summary anthropic
 snatch config model openai gpt-4o-transcribe    # --summary for the summary model
@@ -222,7 +222,7 @@ When Snatch Cam.app is running, `snatch mcp` relays to it over 127.0.0.1. The en
 - `scripts/verify-take.sh DIR`: checks per-file duration, frames, gaps and timecode.
 - `scripts/crash-test.sh DIR SECS -- …`: runs a take and `kill -9`s it after SECS seconds.
 - `scripts/unique-frames.sh FILE`: counts frames whose content actually changed (true content fps).
-- `SNATCH_HOME=/tmp/x snatch …`: uses a throwaway library.
+- `SNATCH_HOME=/tmp/x snatch …`: uses a throwaway library. API keys still come from the login Keychain, read-only: such a run cannot replace or remove a saved key (set the provider's environment variable to use another).
 
 ## Error reporting (Sentry)
 
