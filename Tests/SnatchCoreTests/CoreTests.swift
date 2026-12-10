@@ -383,7 +383,7 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     #expect(segs.segments.count == 1 && segs.segments[0].kind == .silence)
 }
 
-@Test func externalClipSyncsByAudioNotClock() throws {
+@Test func externalClipSyncsByAudioNotClock() async throws {
     // A "speech-like" signal: random bursts of noise. The mic hears all of it; the clip starts 4.0 s in, quieter, with its own hiss.
     var rng = SeededRNG(seed: 4)
     let rate = 48_000, total = 40 * rate
@@ -407,9 +407,31 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     let mic = dir.appendingPathComponent("MIC.wav"), clip = dir.appendingPathComponent("clip.wav")
     try write(signal.map { $0 + Float.random(in: -0.01...0.01, using: &rng) }, mic)
     try write(signal[(4 * rate)...].map { $0 * 0.5 + Float.random(in: -0.02...0.02, using: &rng) }, clip)
-    let r = ExternalSync.align(clip: clip, takeAudio: mic, clockOffset: 6.5)
+    let r = await ExternalSync.align(clip: clip, takeAudio: mic, clockOffset: 6.5)
     #expect(r.method == "audio")
     #expect(abs(r.offset - 4.0) < 0.005)
+}
+
+@Test func clipAudioIsStreamedInBuffersNotLoadedWhole() async throws {
+    let rate = 16_000.0, seconds = 30
+    let fmt = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+    let url = tempDir().appendingPathComponent("long.wav")
+    do {
+        let f = try AVAudioFile(forWriting: url, settings: fmt.settings)
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(rate))!
+        b.frameLength = b.frameCapacity
+        for i in 0..<Int(rate) { b.floatChannelData![0][i] = sin(Float(i) * 0.05) * 0.3 }
+        for _ in 0..<seconds { try f.write(from: b) }
+    }
+    var buffers = 0, total = 0, biggest = 0
+    try await ExternalSync.readMono(url, rate: rate) { buffers += 1; total += $0.count; biggest = max(biggest, $0.count) }
+    #expect(total == seconds * Int(rate))
+    #expect(buffers > 1 && biggest < total / 4)   // never more than a fraction of the file at once
+    #expect(try await ExternalSync.monoSamples(url, rate: rate, start: 10, duration: 5).count == 5 * Int(rate))
+    // A file without sound is an error, not an empty success.
+    let silent = tempDir().appendingPathComponent("not-media.wav")
+    try Data("not audio".utf8).write(to: silent)
+    await #expect(throws: (any Error).self) { try await ExternalSync.readMono(silent, rate: rate) { _ in } }
 }
 
 @Test func sceneFingerprintIsStable() throws {
@@ -870,7 +892,7 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
 
 // MARK: - Import
 
-@Test func importNeverReplacesADifferentClipWithTheSameName() throws {
+@Test func importNeverReplacesADifferentClipWithTheSameName() async throws {
     let fm = FileManager.default
     let lib = try Library(home: tempDir(), root: tempDir())
     let p = try lib.createProject(name: "P")
@@ -883,29 +905,30 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
         let c = ExternalMedia.Clip(path: file.path, name: "C0001.MP4", size: Int64(content.utf8.count))
         return (ExternalMedia.Suggestion(clip: c, imported: false), ExternalMedia.Card(volume: volume, volumeName: "Untitled", volumeUUID: uuid, camera: "Camera", clips: [c]))
     }
-    func bring(_ c: (ExternalMedia.Suggestion, ExternalMedia.Card), _ shot: ExternalSync.ShotType = .broll) throws -> URL {
-        try ExternalMedia.importClip(c.0, shot: shot, card: c.1, project: p, library: lib, progress: nil)
+    func bring(_ c: (ExternalMedia.Suggestion, ExternalMedia.Card), _ shot: ExternalSync.ShotType = .broll) async throws -> URL {
+        try await ExternalMedia.importClip(c.0, shot: shot, card: c.1, project: p, library: lib, progress: nil)
     }
     func text(_ u: URL) -> String? { try? String(contentsOf: u, encoding: .utf8) }
     let lastWeek = try clip("last week", card: "A"), today = try clip("today, longer", card: "B"), sameSize = try clip("LAST WEEK", card: "C")
     let dir = URL(fileURLWithPath: p.folder).appendingPathComponent("external/Camera/b-roll")
 
-    let first = try bring(lastWeek), second = try bring(today), third = try bring(sameSize)
+    let first = try await bring(lastWeek), second = try await bring(today), third = try await bring(sameSize)
     #expect(Set([first, second, third].map(\.lastPathComponent)) == ["C0001.MP4", "C0001 2.MP4", "C0001 3.MP4"])
     #expect(text(first) == "last week" && text(second) == "today, longer" && text(third) == "LAST WEEK")
     // The same clip again is the copy that is already there, not a fourth file.
-    #expect(try bring(lastWeek) == first && bring(sameSize) == third)
+    let again = try await bring(lastWeek), againSame = try await bring(sameSize)
+    #expect(again == first && againSame == third)
     #expect(try fm.contentsOfDirectory(atPath: dir.path).sorted() == ["C0001 2.MP4", "C0001 3.MP4", "C0001.MP4"])   // and no temp files
     #expect(try lib.importedClips(volume: "A") == ["C0001.MP4|9"])
 
     // Filed under another shot type: the copy moves there instead of leaving the old one behind; other clips stay.
-    let moved = try bring(today, .angle)
+    let moved = try await bring(today, .angle)
     #expect(moved.path.hasSuffix("external/Camera/angle/C0001.MP4") && text(moved) == "today, longer")
     #expect(try fm.contentsOfDirectory(atPath: dir.path).sorted() == ["C0001 3.MP4", "C0001.MP4"])
 
     // A copy that fails (card pulled) leaves nothing behind.
     try fm.removeItem(atPath: today.0.clip.path)
-    #expect(throws: (any Error).self) { try bring(today, .talkingHead) }
+    await #expect(throws: (any Error).self) { try await bring(today, .talkingHead) }
     #expect(try fm.contentsOfDirectory(atPath: URL(fileURLWithPath: p.folder).appendingPathComponent("external/Camera/talking-head").path).isEmpty)
 
     // In a take, both clips become angles; the second doesn't push the first out of take.json.
@@ -914,7 +937,7 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, durationSeconds: 60, files: []).save(to: folder)
     var a = lastWeek, b = sameSize
     a.0.take = try lib.indexTake(folder: folder, project: p); b.0.take = a.0.take
-    _ = try bring(a, .angle); _ = try bring(b, .angle); _ = try bring(a, .angle)
+    _ = try await bring(a, .angle); _ = try await bring(b, .angle); _ = try await bring(a, .angle)
     #expect(try TakeManifest.load(folder).files.map(\.name) == ["external/Camera/angle/C0001 2.MP4", "external/Camera/angle/C0001.MP4"])
 }
 
@@ -951,7 +974,7 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     #expect(suggest([clip("yesterday", 10_000 - 86_400, 30)])["yesterday"]?.take == nil)
 }
 
-@Test func externalClipSyncsWhenTheClockIsFarOffAndItStartsSilent() throws {
+@Test func externalClipSyncsWhenTheClockIsFarOffAndItStartsSilent() async throws {
     var rng = SeededRNG(seed: 4)
     let rate = 48_000, total = 60 * rate
     var signal = [Float](repeating: 0, count: total)
@@ -978,7 +1001,7 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     for j in 0..<(12 * rate) { heard[j] = Float.random(in: -0.02...0.02, using: &rng) }
     try write(heard, clip)
     // The camera's clock is 100 s out: inside the matching tolerance, far outside the old ±15 s search.
-    let r = ExternalSync.align(clip: clip, takeAudio: mic, clockOffset: 104, window: ExternalMedia.clockTolerance)
+    let r = await ExternalSync.align(clip: clip, takeAudio: mic, clockOffset: 104, window: ExternalMedia.clockTolerance)
     #expect(r.method == "audio")
     #expect(abs(r.offset - 4.0) < 0.005, "offset \(r.offset)")
 }

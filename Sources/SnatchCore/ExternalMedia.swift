@@ -164,12 +164,12 @@ public enum ExternalMedia {
                                   progress: (@Sendable (Double) -> Void)? = nil) async throws -> URL {
         let shot: ExternalSync.ShotType
         if let chosen = s.shot { shot = chosen } else { shot = await ExternalSync.classify(s.clip, matchedTake: s.take != nil) }
-        return try importClip(s, shot: shot, card: card, project: project, library: library, progress: progress)
+        return try await importClip(s, shot: shot, card: card, project: project, library: library, progress: progress)
     }
 
     /// Copies into `…/external/<camera>/<shot>/`; for a take, then lines the clip up by sound.
     static func importClip(_ s: Suggestion, shot: ExternalSync.ShotType, card: Card, project: Project, library: Library,
-                           progress: (@Sendable (Double) -> Void)?) throws -> URL {
+                           progress: (@Sendable (Double) -> Void)?) async throws -> URL {
         let fm = FileManager.default
         let base = s.take.map { URL(fileURLWithPath: $0.folder) } ?? URL(fileURLWithPath: project.folder)
         let sub = "external/\(card.camera)/\(shot.rawValue)"
@@ -198,7 +198,7 @@ public enum ExternalMedia {
             let files = try TakeManifest.load(folder).files
             let mic = files.first { $0.kind == "audio" && $0.source?.kind == .microphone }?.name ?? files.first { $0.kind == "audio" }?.name
             if let mic, let clock = s.offset {
-                let r = ExternalSync.align(clip: placed.url, takeAudio: folder.appendingPathComponent(mic), clockOffset: clock, window: clockTolerance)
+                let r = await ExternalSync.align(clip: placed.url, takeAudio: folder.appendingPathComponent(mic), clockOffset: clock, window: clockTolerance)
                 f.offset = r.offset; f.syncMethod = r.method
             } else {
                 f.offset = s.offset; f.syncMethod = "clock"

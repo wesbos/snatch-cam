@@ -290,17 +290,24 @@ extension PostTakePipeline {
     public func transcribeClip(_ clip: URL) async throws -> Transcript {
         let wav = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-clip-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: wav) }
-        let samples = try ExternalSync.monoSamples(clip, rate: 16_000)
+        // Streamed to the WAV a buffer at a time: an hour-long clip is 230 MB of floats, which never needs to be in memory.
         let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        var frames = 0
         do {
             let f = try AVAudioFile(forWriting: wav, settings: fmt.settings)
-            let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(max(1, samples.count)))!
-            b.frameLength = AVAudioFrameCount(samples.count)
-            samples.withUnsafeBufferPointer { if let base = $0.baseAddress { b.floatChannelData![0].update(from: base, count: samples.count) } }
-            try f.write(from: b)
+            var b: AVAudioPCMBuffer?
+            try await ExternalSync.readMono(clip, rate: 16_000) { chunk in
+                guard let base = chunk.baseAddress, !chunk.isEmpty else { return }
+                if b == nil || b!.frameCapacity < chunk.count { b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(chunk.count)) }
+                guard let b else { throw SnatchError.writer("out of memory converting \(clip.lastPathComponent)") }
+                b.frameLength = AVAudioFrameCount(chunk.count)
+                b.floatChannelData![0].update(from: base, count: chunk.count)
+                try f.write(from: b)
+                frames += chunk.count
+            }
         }
         var t = try await Self.transcriber(nil, library: library).transcribe(wav, language: languageCode)
-        t = t.withCoarseWords(duration: Double(samples.count) / 16_000)
+        t = t.withCoarseWords(duration: Double(frames) / 16_000)
         t.source = clip.lastPathComponent
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
         let base = clip.deletingPathExtension()

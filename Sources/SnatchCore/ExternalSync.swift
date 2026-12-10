@@ -7,14 +7,13 @@ import Vision
 public enum ExternalSync {
     // MARK: Audio
 
-    /// Mono float samples at `rate` from any media file's first audio track (video files included).
-    static func monoSamples(_ url: URL, rate: Double, start: Double = 0, duration: Double? = nil) throws -> [Float] {
+    /// Mono float samples at `rate` from any media file's first audio track (video files included), handed to `body`
+    /// a buffer at a time, so a long clip never has to fit in memory. Throws if reading fails part way: a short read
+    /// must not pass for the whole file.
+    static func readMono(_ url: URL, rate: Double, start: Double = 0, duration: Double? = nil,
+                         _ body: (UnsafeBufferPointer<Float>) throws -> Void) async throws {
         let asset = AVURLAsset(url: url)
-        let sem = DispatchSemaphore(value: 0)
-        var track: AVAssetTrack?
-        Task { track = try? await asset.loadTracks(withMediaType: .audio).first; sem.signal() }
-        sem.wait()
-        guard let track else { throw SnatchError.notFound("no audio in \(url.lastPathComponent)") }
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw SnatchError.notFound("no audio in \(url.lastPathComponent)") }
         let reader = try AVAssetReader(asset: asset)
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1,
@@ -26,13 +25,23 @@ public enum ExternalSync {
                                            duration: duration.map { CMTime(seconds: $0, preferredTimescale: 48_000) } ?? .positiveInfinity)
         }
         guard reader.startReading() else { throw reader.error ?? SnatchError.writer("can't read \(url.lastPathComponent)") }
-        var samples: [Float] = []
-        while let sb = out.copyNextSampleBuffer(), let block = CMSampleBufferGetDataBuffer(sb) {
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        var chunk: [Float] = []
+        while let sb = out.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
             let n = CMBlockBufferGetDataLength(block) / 4
-            var chunk = [Float](repeating: 0, count: n)
+            if chunk.count != n { chunk = [Float](repeating: 0, count: n) }
             chunk.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: n * 4, destination: $0.baseAddress!) }
-            samples += chunk
+            try chunk.withUnsafeBufferPointer(body)
         }
+        if reader.status == .failed { throw reader.error ?? SnatchError.writer("reading \(url.lastPathComponent) failed part way") }
+    }
+
+    /// All of `readMono` in one array: for the short excerpts sync works on.
+    static func monoSamples(_ url: URL, rate: Double, start: Double = 0, duration: Double? = nil) async throws -> [Float] {
+        var samples: [Float] = []
+        try await readMono(url, rate: rate, start: start, duration: duration) { samples.append(contentsOf: $0) }
         return samples
     }
 
@@ -81,13 +90,13 @@ public enum ExternalSync {
     /// Finds where `clip` sits in the take by matching its sound to the take's mic, searching ±`window` seconds around
     /// the clocks' guess. Falls back to the clock offset when the match isn't clear.
     /// `window` must cover how wrong the clocks can be (ExternalMedia.clockTolerance when matching by clock).
-    public static func align(clip: URL, takeAudio: URL, clockOffset: Double, window: Double = 15) -> SyncResult {
+    public static func align(clip: URL, takeAudio: URL, clockOffset: Double, window: Double = 15) async -> SyncResult {
         let fallback = SyncResult(offset: clockOffset, method: "clock", confidence: 0)
         let rate = 8_000.0, hop = 40                       // 200 envelope frames per second (5 ms)
         // Up to 3 minutes of the overlap is plenty to lock on.
         let overlapStart = max(0, -clockOffset)            // clip time where the take begins
-        guard let c = try? monoSamples(clip, rate: rate, start: overlapStart, duration: 180),
-              let m = try? monoSamples(takeAudio, rate: rate, start: max(0, clockOffset + overlapStart - window), duration: 180 + 2 * window),
+        guard let c = try? await monoSamples(clip, rate: rate, start: overlapStart, duration: 180),
+              let m = try? await monoSamples(takeAudio, rate: rate, start: max(0, clockOffset + overlapStart - window), duration: 180 + 2 * window),
               c.count > Int(rate) * 3, m.count > Int(rate) * 3 else { return fallback }
         let ec = onsets(c, hop: hop), em = onsets(m, hop: hop)
         // lag (frames) of clip within the mic excerpt; the clock guess is at `window` seconds into the excerpt.
