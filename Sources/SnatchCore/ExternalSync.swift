@@ -10,6 +10,11 @@ public enum ExternalSync {
     /// Mono float samples at `rate` from any media file's first audio track (video files included), handed to `body`
     /// a buffer at a time, so a long clip never has to fit in memory. Throws if reading fails part way: a short read
     /// must not pass for the whole file.
+    ///
+    /// `copyNextSampleBuffer` blocks until CoreMedia has decoded the next buffer, so the reading is done on `readQueue`
+    /// and never on a Swift concurrency thread: there are only as many of those as cores, and a few readers waiting
+    /// there starved everything else (on a 3-core CI runner the whole test suite stopped). `body` runs on that queue
+    /// while the caller is suspended, one buffer at a time.
     static func readMono(_ url: URL, rate: Double, start: Double = 0, duration: Double? = nil,
                          _ body: (UnsafeBufferPointer<Float>) throws -> Void) async throws {
         let asset = AVURLAsset(url: url)
@@ -25,18 +30,35 @@ public enum ExternalSync {
                                            duration: duration.map { CMTime(seconds: $0, preferredTimescale: 48_000) } ?? .positiveInfinity)
         }
         guard reader.startReading() else { throw reader.error ?? SnatchError.writer("can't read \(url.lastPathComponent)") }
-        defer { if reader.status == .reading { reader.cancelReading() } }
-        var chunk: [Float] = []
-        while let sb = out.copyNextSampleBuffer() {
-            try Task.checkCancellation()
-            guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
-            let n = CMBlockBufferGetDataLength(block) / 4
-            if chunk.count != n { chunk = [Float](repeating: 0, count: n) }
-            chunk.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: n * 4, destination: $0.baseAddress!) }
-            try chunk.withUnsafeBufferPointer(body)
+        let cancelled = Locked(false)
+        try await withoutActuallyEscaping(body) { body in
+            // Only touched on readQueue, while this function waits for it.
+            nonisolated(unsafe) let (reader, out, body) = (reader, out, body)
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                    readQueue.async {
+                        done.resume(with: Result {
+                            defer { if reader.status == .reading { reader.cancelReading() } }
+                            var chunk: [Float] = []
+                            while let sb = out.copyNextSampleBuffer() {
+                                if cancelled.value { throw CancellationError() }
+                                guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
+                                let n = CMBlockBufferGetDataLength(block) / 4
+                                if chunk.count != n { chunk = [Float](repeating: 0, count: n) }
+                                chunk.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: n * 4, destination: $0.baseAddress!) }
+                                try chunk.withUnsafeBufferPointer(body)
+                            }
+                            if cancelled.value { throw CancellationError() }
+                            if reader.status == .failed { throw reader.error ?? SnatchError.writer("reading \(url.lastPathComponent) failed part way") }
+                        })
+                    }
+                }
+            } onCancel: { cancelled.mutate { $0 = true } }
         }
-        if reader.status == .failed { throw reader.error ?? SnatchError.writer("reading \(url.lastPathComponent) failed part way") }
     }
+
+    /// Where `readMono` blocks on CoreMedia: a thread per reader, outside the Swift concurrency pool.
+    private static let readQueue = DispatchQueue(label: "snatch.audio-read", qos: .userInitiated, attributes: .concurrent)
 
     /// All of `readMono` in one array: for the short excerpts sync works on.
     static func monoSamples(_ url: URL, rate: Double, start: Double = 0, duration: Double? = nil) async throws -> [Float] {

@@ -491,10 +491,17 @@ private func httpHead(_ auth: String?, _ extra: String...) -> Data {
 }
 
 /// Sends raw bytes to the loopback port and returns everything the server answers before closing.
-private func rawHTTP(_ port: UInt16, _ bytes: Data) -> String {
+/// The socket calls block, so they run on a GCD thread: the server answers from a Swift task, and a test that held a
+/// concurrency thread while it waited could starve it on a runner with few cores.
+private func rawHTTP(_ port: UInt16, _ bytes: Data) async -> String {
+    await withCheckedContinuation { c in DispatchQueue.global().async { c.resume(returning: rawHTTPBlocking(port, bytes)) } }
+}
+
+private func rawHTTPBlocking(_ port: UInt16, _ bytes: Data) -> String {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     defer { close(fd) }
-    var tv = timeval(tv_sec: 5, tv_usec: 0), on: Int32 = 1
+    // Generous: a busy runner can take seconds to schedule the server's task. A hang still ends.
+    var tv = timeval(tv_sec: 30, tv_usec: 0), on: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))   // the server may close mid-upload
     var addr = sockaddr_in()
@@ -511,20 +518,20 @@ private func rawHTTP(_ port: UInt16, _ bytes: Data) -> String {
     return String(decoding: out, as: UTF8.self)
 }
 
-@Test func mcpHTTPServerSurvivesHostileRequests() throws {
+@Test func mcpHTTPServerSurvivesHostileRequests() async throws {
     let server = MCPHTTPServer(mcp: MCPServer(controller: SnatchController(library: try Library(home: tempDir(), root: tempDir()))))
     try server.start(advertise: false)
     defer { server.stop() }
     let ping = Data(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.utf8)
-    func call(_ token: String?) -> String { rawHTTP(server.port, httpHead(token, "Content-Length: \(ping.count)") + ping) }
-    #expect(call(server.token).hasPrefix("HTTP/1.1 200"))
+    func call(_ token: String?) async -> String { await rawHTTP(server.port, httpHead(token, "Content-Length: \(ping.count)") + ping) }
+    #expect(await call(server.token).hasPrefix("HTTP/1.1 200"))
     // The reported crash, with and without the token: this test process is the "app".
-    #expect(rawHTTP(server.port, httpHead(nil, "Content-Length: -1")).hasPrefix("HTTP/1.1 401"))
-    #expect(rawHTTP(server.port, httpHead(server.token, "Content-Length: -1")).hasPrefix("HTTP/1.1 400"))
-    #expect(rawHTTP(server.port, httpHead(server.token, "Content-Length: 99999999999")).hasPrefix("HTTP/1.1 413"))
-    #expect(rawHTTP(server.port, Data(repeating: 0x41, count: 60_000)).hasPrefix("HTTP/1.1 431"))
-    #expect(call(nil).hasPrefix("HTTP/1.1 401"))
-    #expect(call(server.token).contains(#""result":{}"#))
+    #expect(await rawHTTP(server.port, httpHead(nil, "Content-Length: -1")).hasPrefix("HTTP/1.1 401"))
+    #expect(await rawHTTP(server.port, httpHead(server.token, "Content-Length: -1")).hasPrefix("HTTP/1.1 400"))
+    #expect(await rawHTTP(server.port, httpHead(server.token, "Content-Length: 99999999999")).hasPrefix("HTTP/1.1 413"))
+    #expect(await rawHTTP(server.port, Data(repeating: 0x41, count: 60_000)).hasPrefix("HTTP/1.1 431"))
+    #expect(await call(nil).hasPrefix("HTTP/1.1 401"))
+    #expect(await call(server.token).contains(#""result":{}"#))
 }
 
 /// Calls an MCP tool the way an agent does; returns isError and the text content.
@@ -1402,14 +1409,15 @@ func shortWav(_ dir: URL = tempDir(), seconds: Double = 1) throws -> URL {
     do { _ = try await Deadline.run(seconds: 0.1, "job") { try await Task.sleep(for: .seconds(60)); return 1 }; Issue.record("should throw") }
     catch { #expect("\(error)".contains("took longer")) }
     // Work that ignores cancellation is abandoned, not awaited.
-    await #expect(throws: SnatchError.self) { _ = try await Deadline.run(seconds: 0.1, "job") { usleep(3_000_000); return 1 } }
-    #expect(Date().timeIntervalSince(started) < 2)
+    await #expect(throws: SnatchError.self) { _ = try await Deadline.run(seconds: 0.1, "job") { await blockedCall(seconds: 30); return 1 } }
+    // Far below the work's 30 s and the sleeps' 60 s, with room for a busy runner to schedule the test.
+    #expect(Date().timeIntervalSince(started) < 20)
     #expect(try await Deadline.run(seconds: 5, "job") { 42 } == 42)
     // Cancelling the caller cancels the work and returns at once.
     let outer = Task { try await Deadline.run(seconds: 60, "job") { try await Task.sleep(for: .seconds(60)); return 1 } }
     outer.cancel()
     await #expect(throws: CancellationError.self) { _ = try await outer.value }
-    #expect(Date().timeIntervalSince(started) < 2)
+    #expect(Date().timeIntervalSince(started) < 20)
 }
 
 /// Holds transcriptions until released, and counts them.
@@ -1481,10 +1489,16 @@ func waitUntil(_ what: @autoclosure () -> Bool) async throws {
     #expect(try lib.take(id: b.id)?.pipeline == PipelineStatus.noSpeech)
 }
 
+/// Work that ignores cancellation, as a provider stuck in a blocking call would. It blocks a GCD thread, not a Swift
+/// concurrency one: with only a few of those (a 3-core CI runner), a test holding one starves the code it tests.
+func blockedCall(seconds: Double) async {
+    await withCheckedContinuation { c in DispatchQueue.global().async { usleep(useconds_t(seconds * 1_000_000)); c.resume() } }
+}
+
 /// A summarizer that ignores cancellation, as a provider stuck in a blocking call would.
 struct StubbornSummarizer: Summarizer {
     let name = "stubborn"
-    func complete(system: String, user: String) async throws -> String { usleep(600_000); return "# A title\n\nWhat was said." }
+    func complete(system: String, user: String) async throws -> String { await blockedCall(seconds: 0.6); return "# A title\n\nWhat was said." }
 }
 
 @Test func aJobPastItsDeadlineWritesNothingMore() async throws {
