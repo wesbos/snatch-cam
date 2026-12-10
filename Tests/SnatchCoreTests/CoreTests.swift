@@ -380,3 +380,12 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     #expect(r.method == "audio")
     #expect(abs(r.offset - 4.0) < 0.005)
 }
+
+@Test func sceneFingerprintIsStable() throws {
+    var s = Scene()
+    try s.apply(["display": ["1", "2"], "camera": "CAP 4K, Insta360", "mic": "Volt", "system_audio": true], catalog: fakeCatalog())
+    let copy = try JSONDecoder().decode(Scene.self, from: JSONEncoder().encode(s))
+    // Plain JSONEncoder output can order keys differently call to call; the fingerprint must not.
+    for _ in 0..<50 { #expect(s.fingerprint == copy.fingerprint) }
+    #expect(s.outputs == copy.outputs)
+}

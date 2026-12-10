@@ -68,7 +68,8 @@ public struct SceneOutput: Codable, Sendable, Identifiable, Equatable {
     }
 
     public static func == (a: SceneOutput, b: SceneOutput) -> Bool {
-        (try? JSONEncoder().encode(a)) == (try? JSONEncoder().encode(b))
+        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]   // unsorted key order varies between calls
+        return (try? enc.encode(a)) == (try? enc.encode(b))
     }
 
     public var isProRes: Bool { codec == .proresProxy || codec == .proresLT }
@@ -209,6 +210,13 @@ public struct Scene: Codable, Sendable {
     public static func formatBytes(_ b: Double) -> String {
         let f = ByteCountFormatter(); f.countStyle = .file; f.allowedUnits = [.useMB, .useGB, .useTB]
         return f.string(fromByteCount: Int64(b))
+    }
+
+    /// The scene as JSON with sorted keys: identical bytes for identical scenes. Plain JSONEncoder output can order
+    /// keys differently from one call to the next, which made equal scenes look changed.
+    public var fingerprint: Data {
+        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
+        return (try? enc.encode(self)) ?? Data()
     }
 
     /// Removes an output and every link to it.

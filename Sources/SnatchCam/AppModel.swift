@@ -543,7 +543,7 @@ final class AppModel {
                 if !recording {
                     takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
                     // An agent switched project or edited the scene: follow it.
-                    if let p = try? library.currentProject(), p.id != project?.id || (try? JSONEncoder().encode(p.scene)) != (try? JSONEncoder().encode(scene)) {
+                    if let p = try? library.currentProject(), p.id != project?.id || p.scene.fingerprint != scene.fingerprint {
                         reload(); frames = [:]
                         Task { await restartMonitoring() }
                     }

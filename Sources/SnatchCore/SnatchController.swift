@@ -81,7 +81,7 @@ public final class SnatchController: @unchecked Sendable {
         let (number, folder) = try library.newTakeFolder(in: project)
         let (config, resolutions) = try scene.makeConfig(folder: folder)
         // Reuse the monitoring captures if they are for this exact scene: recording starts with no device reopen.
-        let key = try JSONEncoder().encode(scene)
+        let key = scene.fingerprint
         let reused: TakeSession? = lock.withLock {
             guard let m = monitor, m.scene == key, m.project == project.id else { return nil }
             monitor = nil
@@ -130,7 +130,7 @@ public final class SnatchController: @unchecked Sendable {
     public func startMonitoring() async throws {
         guard !isRecording else { return }
         guard let project = try library.currentProject(), !project.scene.isEmpty else { await stopMonitoring(); return }
-        let key = try JSONEncoder().encode(project.scene)
+        let key = project.scene.fingerprint
         if let m = lock.withLock({ monitor }), m.scene == key, m.project == project.id { return }
         await stopMonitoring()
         let (config, _) = try project.scene.makeConfig(folder: project.takesFolder)
