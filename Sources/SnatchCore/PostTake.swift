@@ -16,7 +16,7 @@ public enum PipelineStatus {
 }
 
 /// After a take: transcribe the mic (word level), write transcript.json/.srt/.txt, write a short title to summary.md, index for search.
-/// xAI is used when a key is configured (PLAN decision); otherwise Apple's on-device models, so it always works offline.
+/// The provider is the one chosen in Settings, or the first with a key; otherwise Apple's on-device models, so it always works offline.
 public final class PostTakePipeline: @unchecked Sendable {
     let library: Library
     /// Overrides Settings › Transcription › Language for this pipeline: a language code, or "auto" to detect.

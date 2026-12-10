@@ -161,7 +161,7 @@ func describe(_ scene: Scene) -> String {
     for o in scene.outputs {
         switch o.kind {
         case .display:
-            let size = o.size.map { "\($0[0])×\($0[1])" } ?? (o.maxLongEdge.map { "≤\($0) wide" } ?? "native")
+            let size = o.size.map { "\($0[0])×\($0[1])" } ?? (o.maxLongEdge.map { "long edge ≤\($0)" } ?? "native")
             let rate = o.isProRes ? "" : ", \(o.bitrate / 1_000_000) Mb/s"
             lines.append("  \(o.name).mov  ← \(o.source.name)  \(size) @ \(o.fps) fps, \(o.codec.rawValue)\(rate)\(o.tenBit ? " 10-bit" : "")")
         case .camera:

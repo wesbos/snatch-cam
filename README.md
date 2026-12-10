@@ -7,8 +7,8 @@ A multi-source video recorder for macOS, for people who make videos and can't af
 - Record any number of displays, cameras, microphones and system audio at once. Each source goes to its own file, all on one clock, with a shared timecode.
 - Choose which audio is embedded in which movie. Every mic also gets its own WAV.
 - Files are playable at every moment, even after a crash or power cut (fragmented MOV). Audio drift is corrected onto the host clock.
-- Projects and takes with ratings and markers; transcripts and summaries (xAI / Grok or Apple on-device); search by what was said.
-- Everything is scriptable: the `snatch` CLI and an MCP server expose every feature to agents.
+- Projects and takes with ratings and markers; transcripts and summaries (ten providers, see below, or Apple on-device); search by what was said.
+- Scriptable: the `snatch` CLI and an MCP server cover recording, takes, scenes, transcription and search. A few things are in one place only: markers are in the app and MCP (`add_marker`), camera-card import in the app and CLI (`snatch import`), and the projects folder in the app.
 - Built for editing in DaVinci Resolve.
 
 Requires macOS 26 or later, on Apple silicon. Status: early, works on the author's machine.
@@ -61,6 +61,9 @@ swift build -c release          # use release for real recordings (debug uses ~2
 .build/release/snatch permissions --request   # once; grants go to the terminal app running it
 ```
 
+The examples below write `snatch`: nothing installs it on your `PATH`, so either use `.build/release/snatch` or link it
+once, e.g. `ln -s "$PWD/.build/release/snatch" /usr/local/bin/snatch`.
+
 ## Everyday use
 
 ```sh
@@ -101,10 +104,10 @@ MCP: `update_scene` with `"display": ["RD280U", "RD320UA"]` and `"audio_in_video
 **Encoder limit.** The footer's chip icon shows the estimated video encoder load. On the M1 Max, two
 3840-wide screens with a 4K camera is too much (frames queue up and motion stutters); one screen at 3840 plus one at
 2560 plus the 4K camera ran clean (≈93%). A display added past the limit starts at 2560. ProRes screens use separate
-engines and always keep up, at about 150 GB/h each.
+engines and always keep up; at 3840×2160 30 fps expect about 80 GB/h each for ProRes Proxy and 185 GB/h for ProRes LT (the app's own estimate, from Apple's published ProRes rates).
 
 Defaults:
-- **Screen:** 30 fps, scaled to ≤ 3840 wide (`--screen-size native` for full 5K, which may stutter on M1 Max alongside a 4K camera).
+- **Screen:** 30 fps, scaled so its long edge is ≤ 3840 (a portrait display is limited by its height) (`--screen-size native` for full 5K, which may stutter on M1 Max alongside a 4K camera).
 - **Camera:** HEVC 45 Mb/s.
 - **Audio:** 48 kHz 24-bit.
 
@@ -128,7 +131,7 @@ Choose the services in **Settings (⌘,)**, with `snatch config`, or over MCP (`
 | Custom | ✓ | ✓ | Any OpenAI-compatible base URL (self-hosted Whisper, proxies) |
 
 - **Automatic** (the default) uses the first provider with a key, else Apple on-device.
-- Keys live in the login Keychain, one item per provider, readable by the app and the CLI. A key saved or removed by one is seen by the other without a relaunch. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
+- Keys live in the login Keychain, one item per provider, readable by the app and the CLI (a key saved by a `snatch` built somewhere else, such as `.build/release/snatch`, can make the bundled app ask for Keychain access once). A key saved or removed by one is seen by the other without a relaunch. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
 - Every model can be overridden per provider.
 - **Language:** this Mac's language by default; pick another, or "Detect automatically", in Settings › Transcription (`snatch config language fr|auto|default`).
 - Uploads are streamed from disk, and a rate limit, server error or dropped connection is retried three times before a take fails.
@@ -185,7 +188,7 @@ Plug in a camera or its card. A banner names the camera (an Insta360 card says w
 - Copies are verified with SHA-256 and the camera's `.lrv` proxy comes along.
 - **The card is only read**: nothing on it is renamed, marked or deleted. What's been imported is remembered in the library.
 
-`snatch import` lists the clips; `snatch import --matched` copies the ones that match takes, and `snatch import NAME…` copies named clips.
+`snatch import` lists the newest 12 clips on each card (`--all` for every clip); `snatch import --matched` copies the ones that match takes, and `snatch import NAME…` copies named clips.
 
 ## MCP (Claude Code and other agents)
 
@@ -219,7 +222,7 @@ When Snatch Cam.app is running, `snatch mcp` relays to it over 127.0.0.1. The en
 
 ## Dev tools
 
-- `snatch selftest-drift [--clicks] [--ppm -68]`: runs the resampler against a simulated drifting device.
+- `snatch selftest-drift [--clicks] [--ppm -68] [--jitter-ms 0.3] [--no-dropout]`: runs the resampler against a simulated drifting device; prints PASS or FAIL and exits 1 outside its limits.
 - `snatch tap-probe`: counts system-audio callbacks per 250 ms.
 - `scripts/verify-take.sh DIR`: checks per-file duration, frames, gaps and timecode.
 - `scripts/crash-test.sh DIR SECS -- …`: runs a take and `kill -9`s it after SECS seconds, then verifies it.

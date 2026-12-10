@@ -14,7 +14,7 @@ snatch — multi-source recorder
   snatch project new NAME [--folder PATH]      create and switch to a project
   snatch project list | use NAME | show        NAME can be a unique prefix
   snatch project open PATH                     add back a project folder that is already on disk (reads its project.json)
-  snatch scene [show]                          the current project's sources and settings
+  snatch scene [show] [--json]                 the current project's sources and settings
   snatch scene set [SOURCE/ENCODING OPTIONS]   change them (devices are remembered by fingerprint)
 
   snatch record [--seconds N] [--project NAME] [OPTIONS] [--status-json] [--json] [--no-post]
@@ -46,13 +46,16 @@ snatch — multi-source recorder
   snatch config summary PROVIDER|auto          which service writes summaries
   snatch config model PROVIDER MODEL|default [--summary]   override a provider's model
   snatch config language CODE|auto|default     language spoken in takes (auto: the provider detects it; default: this Mac's)
-  snatch config custom-url URL                 base URL of an OpenAI-compatible server (…/v1)
+  snatch config custom-url URL|none            base URL of an OpenAI-compatible server (…/v1)
   snatch mcp [--standalone]                    MCP server on stdio (for Claude Code and other agents). Relays to the
                                               app when it is running; --standalone always runs its own recorder.
 
   snatch selftest-drift [--clicks] [--ppm N]   dev: run the resampler against a simulated drifting device
   snatch tap-probe                             dev: count system-audio callbacks per 250 ms
   snatch monitor-test                          dev: monitor the scene, then record a 5 s take reusing the captures
+
+  Snatch Cam.app --open takes|permissions|settings    dev: open that window at launch
+  Snatch Cam.app --permissions                        dev: open the Permissions sheet
 
 EXIT STATUS
   0 done · 1 failed · 3 done, with something to report (a take saved with problems, part of a batch failed)
@@ -376,6 +379,7 @@ case "search":
     for h in hits { print(String(format: "%@ %@ take %03d  %@", h.rating == .good ? "✓" : h.rating == .bad ? "✗" : "·", h.project, h.take, h.snippet)) }
 
 case "config":
+    allow("config", flags: ["--clear", "--summary", "--stdin"], positionals: 3)
     let lib = openLibrary()
     var settings = lib.transcriptionSettings
     func known(_ id: String) -> String {
@@ -399,6 +403,7 @@ case "config":
         let rest = args[0] == "xai-key" ? ["xai"] + args.dropFirst() : Array(args.dropFirst())
         guard let first = rest.first else { fail("snatch config key PROVIDER [--stdin | --clear]") }
         let id = known(first)
+        if Providers.info(id)?.needsKey == false { fail("\(id) needs no key") }
         do {
             if clear { try Credentials.setKey(nil, for: id); print("\(id) key removed") }
             else if stdin || rest.count >= 2 {
@@ -417,23 +422,25 @@ case "config":
         let cap: ProviderInfo.Capability = args[0] == "summary" ? .summary : .transcription
         if let v, !Providers.info(v)!.capabilities.contains(cap) { fail("\(v) doesn't do \(cap.rawValue)") }
         if args[0] == "summary" { settings.summary = v } else { settings.transcription = v }
-        try lib.saveTranscriptionSettings(settings)
+        attempt { try lib.saveTranscriptionSettings(settings) }
         print("\(args[0]): \(v ?? "auto")")
     case "model"?:
         guard args.count >= 3 else { fail("snatch config model PROVIDER MODEL|default [--summary]") }
         let id = known(args[1]), m = args[2] == "default" ? nil : args[2]
+        let cap: ProviderInfo.Capability = summaryModel ? .summary : .transcription
+        guard Providers.info(id)!.capabilities.contains(cap) else { fail("\(id) doesn't do \(cap.rawValue), so it has no \(cap.rawValue) model") }
         if summaryModel { settings.summaryModels[id] = m } else { settings.models[id] = m }
-        try lib.saveTranscriptionSettings(settings)
+        attempt { try lib.saveTranscriptionSettings(settings) }
         print("\(id) \(summaryModel ? "summary" : "transcription") model: \(m ?? "default")")
     case "language"?:
         guard args.count >= 2 else { fail("snatch config language CODE|auto|default") }
         settings.language = args[1] == "default" ? nil : args[1].lowercased()
-        try lib.saveTranscriptionSettings(settings)
+        attempt { try lib.saveTranscriptionSettings(settings) }
         print("language: \(settings.language ?? "default") → \(settings.languageCode ?? "detected by the provider")")
     case "custom-url"?:
         guard args.count >= 2 else { fail("snatch config custom-url URL") }
         do { settings.customBaseURL = args[1] == "none" ? nil : try TranscriptionSettings.validBaseURL(args[1]) } catch { fail("\(error)") }
-        try lib.saveTranscriptionSettings(settings)
+        attempt { try lib.saveTranscriptionSettings(settings) }
         print("custom URL: \(settings.customBaseURL ?? "none")")
     default: fail("snatch config [key|transcription|summary|model|language|custom-url] …")
     }
