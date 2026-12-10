@@ -559,3 +559,53 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     #expect(await mcpCall(mcp, "get_preview_frame", ["source": "no such source", "max_side": json["huge"]!]).text.contains("max_side"))
     #expect(await mcpCall(mcp, "update_scene", ["screen_fps": json["huge"]!]).text.contains("screen_fps"))
 }
+
+@Test func mcpAnswersEveryRequestAndTheRelayFollowsARestartedApp() async throws {
+    let mcp = MCPServer(controller: SnatchController(library: try Library(home: tempDir(), root: tempDir())))
+    func json(_ d: Data?) -> [String: Any]? { d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
+    func code(_ r: [String: Any]?) -> Int? { (r?["error"] as? [String: Any])?["code"] as? Int }
+    func send(_ s: String) async -> [String: Any]? { await mcp.handle(data: Data(s.utf8)) }
+
+    // Conformance: nothing with an id (or unreadable) goes unanswered.
+    #expect(code(await send("{nope")) == -32700)
+    #expect(code(await send(#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#)) == -32600)
+    #expect(code(await send("7")) == -32600)
+    #expect(code(await send(#"{"jsonrpc":"2.0","id":1}"#)) == -32600)
+    #expect(await send(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == nil)
+    #expect(await send(#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#) == nil)
+    #expect(await send(#"{"jsonrpc":"2.0","id":5,"result":{}}"#) == nil)
+    func version(_ v: String) async -> String? { ((await send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"\#(v)"}}"#))?["result"] as? [String: Any])?["protocolVersion"] as? String }
+    #expect(await version("2024-11-05") == "2024-11-05")
+    #expect(await version("1999-01-01") == MCPServer.protocolVersions[0])
+    #expect(code(await send(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_take","arguments":{}}}"#)) == -32602)
+    #expect(code(await send(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rate_take","arguments":{"take":1,"rating":null}}}"#)) == -32602)
+
+    // The relay, against a real listener (not advertised: a running app's endpoint file is left alone).
+    let server = MCPHTTPServer(mcp: mcp)
+    try server.start(advertise: false)
+    defer { server.stop() }
+    let good = MCPEndpoint(port: server.port, token: server.token, pid: getpid())
+    let ping = Data(#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#.utf8)
+    #expect(json(await MCPRelay.forward(ping, Locked(good), refresh: { nil }))?["result"] != nil)
+    // A batch used to be dropped (HTTP 400, nothing on stdout).
+    #expect(code(json(await MCPRelay.forward(Data("[]".utf8), Locked(good), refresh: { nil }))) == -32600)
+    #expect(await MCPRelay.forward(Data(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.utf8), Locked(good), refresh: { nil }) == nil)
+    // The token of an app that has since restarted: an error for the same id when there is nothing newer...
+    let stale = MCPEndpoint(port: server.port, token: "old", pid: getpid())
+    let refused = json(await MCPRelay.forward(ping, Locked(stale), refresh: { nil }))
+    #expect(refused?["id"] as? String == "a" && code(refused) == -32000)
+    // ...and the new endpoint is picked up, for a refused token and for a port nobody listens on any more.
+    for old in [stale, MCPEndpoint(port: 1, token: "old", pid: getpid())] {
+        let endpoint = Locked(old)
+        #expect(json(await MCPRelay.forward(ping, endpoint, refresh: { good }))?["result"] != nil)
+        #expect(endpoint.value.token == server.token && endpoint.value.port == server.port)
+    }
+
+    // The endpoint file is owner-only from the moment it exists.
+    let file = tempDir().appendingPathComponent("mcp-endpoint.json")
+    try good.save(to: file)
+    try MCPEndpoint(port: 2, token: "second", pid: getpid()).save(to: file)   // replacing works too
+    #expect((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int) == 0o600)
+    #expect(MCPEndpoint.stored(at: file)?.token == "second")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path) == ["mcp-endpoint.json"])
+}

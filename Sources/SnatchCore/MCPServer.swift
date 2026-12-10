@@ -2,7 +2,7 @@ import Foundation
 
 /// Model Context Protocol server: every engine feature as a tool, so Claude (or any agent) can set up, record,
 /// check and triage takes. Transport here is stdio (newline-delimited JSON-RPC 2.0); the tool table is
-/// transport-independent so the app can serve the same tools over HTTP later.
+/// transport-independent, and the app serves the same tools over HTTP (MCPHTTPServer).
 struct MCPImage { var data: Data }
 
 public final class MCPServer: @unchecked Sendable {
@@ -10,15 +10,29 @@ public final class MCPServer: @unchecked Sendable {
     var library: Library { controller.library }
     private let out = FileHandle.standardOutput
     private let writeLock = NSLock()
-    private var autoStop: Task<Void, Never>?
+    /// Requests run concurrently (one task per HTTP request or stdin line), so what they share is behind a lock.
+    private struct State {
+        var autoStop: Task<Void, Never>?
+        /// Cancellable tool calls in flight, by request id, for notifications/cancelled.
+        var running: [String: Task<Reply, Never>] = [:]
+    }
+    private struct Reply: @unchecked Sendable { var result: Any }
+    private let state = Locked(State())
+    /// Built once in init and only read afterwards (it was a lazy var, whose first use is not thread-safe).
+    private var tools: [Tool] = []
 
-    public init(controller: SnatchController) { self.controller = controller }
+    public init(controller: SnatchController) {
+        self.controller = controller
+        tools = makeTools()
+    }
 
     struct Tool {
         let name: String
         let description: String
         let properties: [String: [String: Any]]
         var required: [String] = []
+        /// Long and safe to abandon half-way (transcription): notifications/cancelled stops it. Starting or stopping a take is not.
+        var cancellable = false
         let run: ([String: Any]) async throws -> Any
     }
 
@@ -27,17 +41,18 @@ public final class MCPServer: @unchecked Sendable {
     public func run() async {
         // Finish anything a crash left behind before taking requests.
         _ = await controller.recoverAll()
-        do {
-            for try await line in FileHandle.standardInput.bytes.lines {
-                guard let data = line.data(using: .utf8), !data.isEmpty,
-                      let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-                if let reply = await handle(msg) { send(reply) }
+        await withDiscardingTaskGroup { group in
+            do {
+                for try await line in FileHandle.standardInput.bytes.lines where !line.allSatisfy(\.isWhitespace) {
+                    // One task per request: get_status and stop_recording must get through while a transcription runs.
+                    group.addTask { if let reply = await self.handle(data: Data(line.utf8)) { self.send(reply) } }
+                }
+            } catch {
+                FileHandle.standardError.write(Data("mcp: stdin error \(error)\n".utf8))
             }
-        } catch {
-            FileHandle.standardError.write(Data("mcp: stdin error \(error)\n".utf8))
+            // stdin closed: never leave a take running without anyone to stop it (before waiting for slow requests).
+            if controller.isRecording, let s = try? await controller.stop() { controller.processInBackground(folder: s.folder) }
         }
-        // stdin closed: never leave a take running without anyone to stop it.
-        if controller.isRecording, let s = try? await controller.stop() { controller.processInBackground(folder: s.folder) }
         await controller.waitForBackgroundWork()
     }
 
@@ -47,20 +62,41 @@ public final class MCPServer: @unchecked Sendable {
         writeLock.withLock { out.write(data) }
     }
 
+    static func rpcError(id: Any?, _ code: Int, _ message: String) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id ?? NSNull(), "error": ["code": code, "message": message]]
+    }
+
+    /// Newest first. `initialize` answers with the client's version when it is one of these, else with the newest.
+    static let protocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+    /// Handles one message as it came off the wire. Bytes that are not JSON, and batches (not part of MCP since
+    /// 2025-06-18), get a JSON-RPC error instead of silence, so the client is not left waiting.
+    public func handle(data: Data) async -> [String: Any]? {
+        guard let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return Self.rpcError(id: nil, -32700, "parse error: not JSON") }
+        guard let msg = json as? [String: Any] else {
+            return Self.rpcError(id: nil, -32600, json is [Any] ? "batch requests are not supported: send one message at a time" : "invalid request: not an object")
+        }
+        return await handle(msg)
+    }
+
     /// Handles one JSON-RPC message; returns the response, or nil for notifications.
     public func handle(_ msg: [String: Any]) async -> [String: Any]? {
         let id = msg["id"]
-        let method = msg["method"] as? String ?? ""
         let params = msg["params"] as? [String: Any] ?? [:]
+        guard let method = msg["method"] as? String else {
+            // A response to something we never asked is dropped; anything else with an id is told why.
+            return id == nil || msg["result"] != nil || msg["error"] != nil ? nil : Self.rpcError(id: id, -32600, "invalid request: no method")
+        }
+        if method == "notifications/cancelled", let rid = params["requestId"] { state.value.running["\(rid)"]?.cancel() }
         guard let id else { return nil }  // notification (e.g. notifications/initialized)
         func ok(_ result: Any) -> [String: Any] { ["jsonrpc": "2.0", "id": id, "result": result] }
-        func err(_ code: Int, _ message: String) -> [String: Any] { ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]] }
+        func err(_ code: Int, _ message: String) -> [String: Any] { Self.rpcError(id: id, code, message) }
 
         switch method {
         case "initialize":
-            let requested = params["protocolVersion"] as? String
+            let requested = params["protocolVersion"] as? String ?? ""
             return ok([
-                "protocolVersion": requested ?? "2025-06-18",
+                "protocolVersion": Self.protocolVersions.contains(requested) ? requested : Self.protocolVersions[0],
                 "capabilities": ["tools": ["listChanged": false]],
                 "serverInfo": ["name": "snatch-cam", "version": "0.1.0"],
                 "instructions": """
@@ -82,20 +118,34 @@ public final class MCPServer: @unchecked Sendable {
                 return err(-32602, "unknown tool \(params["name"] ?? "")")
             }
             let arguments = params["arguments"] as? [String: Any] ?? [:]
-            do {
-                let result = try await tool.run(arguments)
-                if let img = result as? MCPImage {
-                    return ok(["content": [["type": "image", "data": img.data.base64EncodedString(), "mimeType": "image/jpeg"]], "isError": false])
-                }
-                let json = try Self.jsonString(result)
-                var r: [String: Any] = ["content": [["type": "text", "text": json]], "isError": false]
-                if let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] { r["structuredContent"] = obj }
-                return ok(r)
-            } catch {
-                return ok(["content": [["type": "text", "text": "\(error)"]], "isError": true])
+            if let missing = tool.required.first(where: { arguments[$0] == nil || arguments[$0] is NSNull }) {
+                return err(-32602, "\(name): missing required argument \"\(missing)\"")
             }
+            guard tool.cancellable else { return ok(await call(tool, arguments)) }
+            // Its own task, so notifications/cancelled (another request) can reach it.
+            let key = "\(id)"
+            let work = Task { Reply(result: await self.call(tool, arguments)) }
+            state.mutate { $0.running[key] = work }
+            defer { state.mutate { $0.running[key] = nil } }
+            return ok(await work.value.result)
         default:
             return err(-32601, "method not found: \(method)")
+        }
+    }
+
+    /// Runs a tool and wraps what it returns (or throws) as an MCP tool result.
+    private func call(_ tool: Tool, _ arguments: [String: Any]) async -> [String: Any] {
+        do {
+            let result = try await tool.run(arguments)
+            if let img = result as? MCPImage {
+                return ["content": [["type": "image", "data": img.data.base64EncodedString(), "mimeType": "image/jpeg"]], "isError": false]
+            }
+            let json = try Self.jsonString(result)
+            var r: [String: Any] = ["content": [["type": "text", "text": json]], "isError": false]
+            if let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] { r["structuredContent"] = obj }
+            return r
+        } catch {
+            return ["content": [["type": "text", "text": "\(error)"]], "isError": true]
         }
     }
 
@@ -149,7 +199,7 @@ public final class MCPServer: @unchecked Sendable {
     private static let projectProp: [String: Any] = ["type": "string", "description": "Project name or unique prefix. Default: the current project."]
     private static let takeProp: [String: Any] = ["type": "integer", "description": "Take number within the project (e.g. 7 for take 007)."]
 
-    private lazy var tools: [Tool] = [
+    private func makeTools() -> [Tool] { [
         Tool(name: "list_sources", description: "Lists connected displays, cameras, microphones and system audio, with the names to use in update_scene.",
              properties: [:]) { _ in SourceCatalog.all() },
 
@@ -230,21 +280,23 @@ public final class MCPServer: @unchecked Sendable {
             let max = try Arg.double(a["max_seconds"], "max_seconds", 1...86_400)
             let started = try await controller.start(projectName: a["project"] as? String)
             if let max {
-                autoStop?.cancel()
-                let take = started.take
-                autoStop = Task { [controller] in
+                // The timer belongs to this take, known by its folder: take numbers repeat across projects. If the take
+                // ended some other way (the window's Stop, a crash recovery), whatever is recording when the timer
+                // fires is a different folder and is left alone, so a timer can never outlive its take's effect.
+                let folder = started.folder
+                let timer = Task { [controller] in
                     try? await Task.sleep(for: .seconds(max))
-                    if !Task.isCancelled, controller.status().take == take, let s = try? await controller.stop() {
-                        controller.processInBackground(folder: s.folder)
-                    }
+                    guard !Task.isCancelled, controller.status().folder == folder, let s = try? await controller.stop() else { return }
+                    controller.processInBackground(folder: s.folder)
                 }
+                state.mutate { $0.autoStop?.cancel(); $0.autoStop = timer }
             }
             return started
         },
 
         Tool(name: "stop_recording", description: "Stops the take, finalizes every file and returns the report (durations, drift, problems).",
              properties: [:]) { [unowned self] _ in
-            autoStop?.cancel(); autoStop = nil
+            state.mutate { $0.autoStop?.cancel(); $0.autoStop = nil }
             let s = try await controller.stop()
             controller.processInBackground(folder: s.folder)
             return s
@@ -307,7 +359,7 @@ public final class MCPServer: @unchecked Sendable {
              description: "(Re)runs transcription + summary for a take. Runs automatically after each take; use this to retry or switch provider. Waits until done.",
              properties: ["project": Self.projectProp, "take": Self.takeProp,
                           "provider": ["type": "string", "enum": Providers.transcription.map(\.id), "description": "Default: the provider chosen in Settings (see get_transcription_settings)."]],
-             required: ["take"]) { [unowned self] a in
+             required: ["take"], cancellable: true) { [unowned self] a in
             try await controller.pipeline.process(try take(a), provider: a["provider"] as? String)
         },
 
@@ -382,7 +434,7 @@ public final class MCPServer: @unchecked Sendable {
              description: "Re-detects a take's segments (good attempts, earlier attempts/flubs, chatter, no dialogue) from its existing transcript, with the title provider from Settings (or a word-timing heuristic when none is available). Segments are navigation only: files are never cut.",
              properties: ["project": Self.projectProp, "take": Self.takeProp,
                           "provider": ["type": "string", "enum": Providers.summary.map(\.id)]],
-             required: ["take"]) { [unowned self] a in
+             required: ["take"], cancellable: true) { [unowned self] a in
             try await controller.pipeline.segment(try take(a), model: a["provider"] as? String)
         },
 
@@ -403,5 +455,5 @@ public final class MCPServer: @unchecked Sendable {
 
         Tool(name: "recover_takes", description: "Finishes takes interrupted by a crash or power loss (runs automatically at startup).",
              properties: [:]) { [unowned self] _ in await controller.recoverAll() },
-    ]
+    ] }
 }

@@ -14,18 +14,48 @@ public struct MCPEndpoint: Codable, Sendable {
         return home.appendingPathComponent("mcp-endpoint.json")
     }
 
-    /// The running app's endpoint, if its process is alive.
+    static func stored(at url: URL = url) -> MCPEndpoint? {
+        (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(MCPEndpoint.self, from: $0) }
+    }
+
+    /// The advertised endpoint, if its process is alive. After a crash the file stays and the pid can be reused, so
+    /// this is only a first look: `reachable()` asks the endpoint itself.
     public static func running() -> MCPEndpoint? {
-        guard let d = try? Data(contentsOf: url), let e = try? JSONDecoder().decode(MCPEndpoint.self, from: d) else { return nil }
-        guard kill(e.pid, 0) == 0 else { return nil }
+        guard let e = stored(), kill(e.pid, 0) == 0 else { return nil }
         return e
     }
 
-    func save() throws {
-        try FileManager.default.createDirectory(at: Self.url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(self).write(to: Self.url, options: .atomic)
-        // The token is a credential: owner-only.
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.url.path)
+    /// The running app's endpoint, proven by an authenticated ping.
+    public static func reachable() async -> MCPEndpoint? {
+        guard let e = running() else { return nil }
+        var ping = e.request(Data(#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#.utf8))
+        ping.timeoutInterval = 3
+        return ((try? await URLSession.shared.data(for: ping))?.1 as? HTTPURLResponse)?.statusCode == 200 ? e : nil
+    }
+
+    func request(_ body: Data) -> URLRequest {
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/mcp")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = body
+        return req
+    }
+
+    func save(to url: URL = url) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // The token is a credential: the file is born owner-only next to its final place and renamed over it, so it
+        // never exists with wider permissions, not even for a moment.
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".mcp-endpoint-\(getpid())-\(UUID().uuidString.prefix(8))")
+        let data = try JSONEncoder().encode(self)
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else { throw SnatchError.capture("could not create \(tmp.path): \(String(cString: strerror(errno)))") }
+        let written = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }
+        close(fd)
+        guard written == data.count, rename(tmp.path, url.path) == 0 else {
+            unlink(tmp.path)
+            throw SnatchError.capture("could not write \(url.path): \(String(cString: strerror(errno)))")
+        }
     }
 }
 
@@ -122,7 +152,8 @@ public final class MCPHTTPServer: @unchecked Sendable {
 
     public func stop() {
         listener?.cancel()
-        if advertised { try? FileManager.default.removeItem(at: MCPEndpoint.url) }
+        // Another app instance may have replaced the file with its own endpoint: only ours is removed.
+        if advertised, MCPEndpoint.stored()?.token == token { try? FileManager.default.removeItem(at: MCPEndpoint.url) }
     }
 
     private func serve(_ c: NWConnection) {
@@ -171,9 +202,9 @@ public final class MCPHTTPServer: @unchecked Sendable {
     }
 
     private func respond(_ c: NWConnection, body: Data) {
-        guard let msg = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { Self.send(c, "400 Bad Request", nil); return }
+        // Each request in its own task, so a long tool call doesn't hold up get_status or stop_recording.
         Task {
-            if let reply = await self.mcp.handle(msg), let data = try? JSONSerialization.data(withJSONObject: reply) {
+            if let reply = await self.mcp.handle(data: body), let data = try? JSONSerialization.data(withJSONObject: reply) {
                 Self.send(c, "200 OK", data)
             } else {
                 Self.send(c, "202 Accepted", nil)
@@ -184,29 +215,55 @@ public final class MCPHTTPServer: @unchecked Sendable {
 
 /// `snatch mcp` when the app is running: relays newline-delimited JSON-RPC from stdin to the app and back.
 public enum MCPRelay {
-    public static func run(to e: MCPEndpoint) async {
-        let url = URL(string: "http://127.0.0.1:\(e.port)/mcp")!
-        do {
-            for try await line in FileHandle.standardInput.bytes.lines where !line.isEmpty {
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.timeoutInterval = 600
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.setValue("Bearer \(e.token)", forHTTPHeaderField: "Authorization")
-                req.httpBody = Data(line.utf8)
-                do {
-                    let (data, resp) = try await URLSession.shared.data(for: req)
-                    if (resp as? HTTPURLResponse)?.statusCode == 200 {
-                        FileHandle.standardOutput.write(data + Data([0x0A]))
-                    }
-                } catch {
-                    // The app went away mid-session: answer the request so the client doesn't hang.
-                    if let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let id = obj["id"] {
-                        let reply: [String: Any] = ["jsonrpc": "2.0", "id": id, "error": ["code": -32000, "message": "Snatch Cam app is not reachable: \(error.localizedDescription)"]]
-                        if let d = try? JSONSerialization.data(withJSONObject: reply) { FileHandle.standardOutput.write(d + Data([0x0A])) }
+    /// A tool such as transcribe_take sends nothing until it is done, and URLSession's timeout is an idle timeout: it
+    /// has to outlast the longest call. A quit or crashed app closes the socket, which fails at once, not after this.
+    private static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 6 * 3600
+        c.httpMaximumConnectionsPerHost = 32   // requests overlap; the default of 6 would queue behind slow ones
+        return URLSession(configuration: c)
+    }()
+
+    public static func run(to first: MCPEndpoint) async {
+        let endpoint = Locked(first)
+        let out = Locked(FileHandle.standardOutput)
+        await withDiscardingTaskGroup { group in
+            do {
+                for try await line in FileHandle.standardInput.bytes.lines where !line.allSatisfy(\.isWhitespace) {
+                    // One task per line: the agent can ask for status or stop while a long call is still running.
+                    group.addTask {
+                        if let reply = await forward(Data(line.utf8), endpoint) { out.mutate { $0.write(reply + Data([0x0A])) } }
                     }
                 }
+            } catch {}
+        }
+    }
+
+    /// Sends one message to the app. Returns the line to print: the app's reply, or an error for the same request id
+    /// when there is none, so the client never waits on an answer that will not come. nil for notifications.
+    static func forward(_ body: Data, _ endpoint: Locked<MCPEndpoint>, refresh: () -> MCPEndpoint? = MCPEndpoint.running) async -> Data? {
+        var e = endpoint.value
+        var failure = ""
+        for attempt in 0..<2 {
+            var neverAccepted = false
+            do {
+                let (data, resp) = try await session.data(for: e.request(body))
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 200 { return data }
+                if status == 202 { return nil }
+                failure = "Snatch Cam refused the request (HTTP \(status))"
+                neverAccepted = status == 401
+            } catch {
+                failure = "Snatch Cam app is not reachable: \(error.localizedDescription)"
+                neverAccepted = (error as? URLError)?.code == .cannotConnectToHost
             }
-        } catch {}
+            // The app was restarted since this relay read its endpoint: it has a new port and token. Only a request the
+            // old endpoint never took is sent again.
+            guard attempt == 0, neverAccepted, let fresh = refresh(), fresh.port != e.port || fresh.token != e.token else { break }
+            endpoint.mutate { $0 = fresh }
+            e = fresh
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any], let id = obj["id"] else { return nil }
+        return try? JSONSerialization.data(withJSONObject: MCPServer.rpcError(id: id, -32000, failure))
     }
 }

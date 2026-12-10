@@ -394,7 +394,8 @@ case "recover":
 
 case "mcp":
     // If the app is running, relay to it (one engine, and the window shows what the agent does).
-    if let e = MCPEndpoint.running(), !flag("--standalone") {
+    // The endpoint must answer: a file left by a crashed app would send every request nowhere.
+    if !flag("--standalone"), let e = await MCPEndpoint.reachable() {
         await MCPRelay.run(to: e)
     } else {
         await MCPServer(controller: SnatchController(library: openLibrary())).run()
