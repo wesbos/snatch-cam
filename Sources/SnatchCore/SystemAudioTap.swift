@@ -47,7 +47,6 @@ public final class SystemAudioTap: @unchecked Sendable {
     private let lock = NSLock()
     private var sink: ((CMSampleBuffer) -> Void)?
     public private(set) var channels = 2
-    public private(set) var firstCallbackAt: CMTime?
     /// Host time of the next sample the timeline expects. Gaps before it are filled with generated silence.
     private var nextPTS: CMTime?
     private var silenceTimer: DispatchSourceTimer?
@@ -201,7 +200,7 @@ public final class SystemAudioTap: @unchecked Sendable {
         }
     }
 
-    public func setSink(_ s: ((CMSampleBuffer) -> Void)?) { lock.lock(); sink = s; lock.unlock() }
+    private func setSink(_ s: ((CMSampleBuffer) -> Void)?) { lock.lock(); sink = s; lock.unlock() }
 
     private var sampleRate: CMTimeScale { CMTimeScale(outASBD.mSampleRate) }
 
@@ -246,7 +245,6 @@ public final class SystemAudioTap: @unchecked Sendable {
     public private(set) var callbackCount = 0
     private func handle(_ input: UnsafePointer<AudioBufferList>, _ time: UnsafePointer<AudioTimeStamp>) {
         callbackCount += 1
-        if firstCallbackAt == nil { firstCallbackAt = HostClock.now() }
         guard let format, time.pointee.mFlags.contains(.hostTimeValid) else { return }
         let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         guard let first = list.first, asbd.mBytesPerFrame > 0 else { return }

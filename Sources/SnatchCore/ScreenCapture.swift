@@ -51,7 +51,6 @@ public final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private let stopping = Locked(false)
 
     let tenBit: Bool
-    public var captureFPS: Int32?
     public init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int32 = 60, ntsc: Bool = false, tenBit: Bool = true) {
         self.displayID = displayID; self.width = width; self.height = height; self.fps = fps; self.tenBit = tenBit
         frameDuration = ntsc ? CMTime(value: 1001, timescale: fps * 1000) : CMTime(value: 1, timescale: fps)
@@ -66,8 +65,7 @@ public final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let cfg = SCStreamConfiguration()
         cfg.width = width
         cfg.height = height
-        // captureFPS > fps (e.g. 60 for a 30 fps file) gives each slot the newest frame, at extra GPU cost.
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: max(fps, captureFPS ?? fps))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: fps)
         cfg.pixelFormat = tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         cfg.colorSpaceName = CGColorSpace.itur_709

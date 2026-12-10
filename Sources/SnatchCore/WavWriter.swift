@@ -53,6 +53,7 @@ public final class WavWriter: @unchecked Sendable {
     }
 
     public func append(_ sample: CMSampleBuffer) {
+        nonisolated(unsafe) let sample = sample   // immutable once delivered; only read from here on
         queue.async { [self] in
             guard !finished, failure == nil else { return }
             // The first error ends the file: retrying every buffer would only repeat it, and what is on disk is valid.

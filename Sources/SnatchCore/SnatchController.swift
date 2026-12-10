@@ -168,7 +168,7 @@ public final class SnatchController: @unchecked Sendable {
                 }
                 throw error
             }
-            try? library.indexTake(folder: folder, project: project)
+            _ = try? library.indexTake(folder: folder, project: project)
             try? library.setCurrent(project.id)
             return Started(project: project.name, take: number, folder: folder.path,
                            startTimecode: try? TakeManifest.load(folder).startTimecode, sources: resolutions, startsAt: s.originWall)

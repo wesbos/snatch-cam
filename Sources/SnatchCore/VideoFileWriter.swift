@@ -181,6 +181,8 @@ public final class VideoFileWriter: @unchecked Sendable {
     }
 
     public func appendVideo(_ pixelBuffer: CVPixelBuffer, at pts: CMTime) {
+        // Capture hands the frame over and never touches it again, so crossing to the writer queue is safe.
+        nonisolated(unsafe) let pixelBuffer = pixelBuffer
         _queued.mutate { $0 += 1 }
         queue.async { [self] in
             guard !finished, pts >= origin.host else { _queued.mutate { $0 -= 1 }; return }
@@ -209,6 +211,7 @@ public final class VideoFileWriter: @unchecked Sendable {
     }
 
     public func appendAudio(_ sample: CMSampleBuffer, track: String) {
+        nonisolated(unsafe) let sample = sample   // immutable once delivered; only read from here on
         queue.async { [self] in
             guard !finished, let input = audio[track], stillWriting() else { return }
             let pts = sample.presentationTimeStamp
