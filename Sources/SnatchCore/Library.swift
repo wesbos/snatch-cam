@@ -168,6 +168,11 @@ public final class Library: @unchecked Sendable {
         // A folder that already holds a project (its index was lost, or it came from another Mac) keeps its own scene
         // and gets its takes back. Otherwise a new project starts from the current one's scene, so devices carry over.
         let existing = Self.readProjectFile(dir)
+        // That folder's project keeps its own name: rewriting its project.json under another one would rename a
+        // project behind its back (and anything else using that folder would follow the wrong name).
+        if let existing, !Self.same(existing.name, clean) {
+            throw SnatchError.capture("\(dir.path) already holds project \"\(existing.name)\"; open it under that name")
+        }
         let scene = existing?.scene ?? (try? currentProject())?.scene ?? Scene()
         // The row and "current" together: a failure between them would leave a project that was never switched to.
         let id = try db.transaction {
@@ -278,13 +283,22 @@ public final class Library: @unchecked Sendable {
             guard errno == EEXIST else { throw SnatchError.writer("can't reserve take \(n) in \(p.takesFolder.path): \(String(cString: strerror(errno)))") }
             // Claimed, but no folder yet. A start that failed (ours, or a process that is gone) leaves its marker:
             // reuse the number instead of skipping one each time. A live process is about to use it: take the next.
-            let owner = (try? String(contentsOf: marker(n), encoding: .utf8)).flatMap { Int32($0) } ?? 0
-            if owner == getpid() || owner <= 0 || (kill(owner, 0) != 0 && errno == ESRCH) { break }
+            // The marker is created empty and its pid written a moment later: an empty one that is still fresh is
+            // another process between those two steps, not an abandoned claim.
+            guard let owner = (try? String(contentsOf: marker(n), encoding: .utf8)).flatMap({ Int32($0) }), owner > 0 else {
+                let made = (try? fm.attributesOfItem(atPath: marker(n).path))?[.modificationDate] as? Date
+                if let made, Date().timeIntervalSince(made) < Self.markerGrace { n += 1; continue }
+                break
+            }
+            if owner == getpid() || (kill(owner, 0) != 0 && errno == ESRCH) { break }
             n += 1
         }
         let df = DateFormatter(); df.locale = Locale(identifier: "en_US_POSIX"); df.dateFormat = "yyyy-MM-dd HH.mm.ss"
         return (n, p.takesFolder.appendingPathComponent(String(format: "%03d ", n) + df.string(from: date)))
     }
+
+    /// How long a take-number marker without a pid in it is taken to be one that is still being written.
+    static let markerGrace: TimeInterval = 10
 
     static func takeNumber(_ folderName: String) -> Int? {
         Int(folderName.prefix { $0.isNumber })

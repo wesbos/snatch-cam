@@ -737,6 +737,27 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     #expect(back.name == "Course" && back.scene.audios.map(\.name) == ["MIC"])
     #expect(try lib.takes(project: back.id).map(\.number) == [1])
     #expect(throws: (any Error).self) { try lib.openProject(folder: home) }   // no project.json there
+
+    // Asking for that folder under another name doesn't rename the project in its project.json.
+    try lib.db.run("DELETE FROM projects WHERE id = ?", [back.id])
+    #expect(throws: (any Error).self) { try lib.createProject(name: "Other", folder: URL(fileURLWithPath: a.folder)) }
+    #expect(try lib.openProject(folder: URL(fileURLWithPath: a.folder)).name == "Course")
+}
+
+@Test func agentsCanOnlyPutProjectsInNewEmptyOrProjectFolders() throws {
+    let base = tempDir()
+    let fm = FileManager.default
+    #expect(throws: (any Error).self) { try MCPServer.agentProjectFolder("relative/path") }
+    #expect(try MCPServer.agentProjectFolder(base.path + "/new/../New") == base.appendingPathComponent("New").standardizedFileURL)
+    try fm.createDirectory(at: base.appendingPathComponent("Empty"), withIntermediateDirectories: true)
+    try Data().write(to: base.appendingPathComponent("Empty/.DS_Store"))
+    #expect((try? MCPServer.agentProjectFolder(base.appendingPathComponent("Empty").path)) != nil)
+    try fm.createDirectory(at: base.appendingPathComponent("Documents"), withIntermediateDirectories: true)
+    try Data("tax".utf8).write(to: base.appendingPathComponent("Documents/2026.pdf"))
+    #expect(throws: (any Error).self) { try MCPServer.agentProjectFolder(base.appendingPathComponent("Documents").path) }
+    #expect(throws: (any Error).self) { try MCPServer.agentProjectFolder(base.appendingPathComponent("Documents/2026.pdf").path) }
+    try Data("{}".utf8).write(to: base.appendingPathComponent("Documents/project.json"))
+    #expect((try? MCPServer.agentProjectFolder(base.appendingPathComponent("Documents").path)) != nil)
 }
 
 @Test func takeNumbersAreReservedOnDisk() throws {
@@ -757,6 +778,19 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     #expect(try lib.newTakeFolder(in: p).number == 3)
     #expect(try FileManager.default.contentsOfDirectory(atPath: p.takesFolder.path).filter { $0.hasPrefix(".take-") } == [".take-3"])
+
+    // Another process has just created the marker and not written its pid yet: that number is taken.
+    try Data().write(to: p.takesFolder.appendingPathComponent(".take-4"))
+    let fresh = try lib.newTakeFolder(in: p)
+    #expect(fresh.number == 3)   // our own claim on 3 is reused
+    try FileManager.default.createDirectory(at: fresh.folder, withIntermediateDirectories: true)
+    #expect(try lib.newTakeFolder(in: p).number == 5)
+    // An empty marker that has stayed empty is from a process that died in between: its number is reused.
+    try Data().write(to: p.takesFolder.appendingPathComponent(".take-6"))
+    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-Library.markerGrace - 1)],
+                                          ofItemAtPath: p.takesFolder.appendingPathComponent(".take-4").path)
+    try FileManager.default.removeItem(at: p.takesFolder.appendingPathComponent(".take-5"))
+    #expect(try lib.newTakeFolder(in: p).number == 4)
 }
 
 @Test func legacyRecorderFolderIsOnlyMovedWhenItIsOurs() throws {

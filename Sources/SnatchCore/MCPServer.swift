@@ -194,6 +194,22 @@ public final class MCPServer: @unchecked Sendable {
         return u
     }
 
+    /// A project folder an agent asked for. It gets takes/ and project.json written into it, so it must be a new
+    /// or empty folder, or one that already holds a project: not ~/Documents or any other folder that has a life of its own.
+    static func agentProjectFolder(_ path: String) throws -> URL {
+        guard path.hasPrefix("/") else { throw SnatchError.capture("folder must be an absolute path, got \"\(path)\"") }
+        let dir = URL(fileURLWithPath: path).standardizedFileURL
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dir.path, isDirectory: &isDir) else { return dir }
+        guard isDir.boolValue else { throw SnatchError.capture("\(dir.path) is a file, not a folder") }
+        let names = try fm.contentsOfDirectory(atPath: dir.path).filter { $0 != ".DS_Store" }
+        guard names.isEmpty || names.contains("project.json") else {
+            throw SnatchError.permission("\(dir.path) already has other files in it. Use a new or empty folder, or one that already holds a Snatch Cam project; the user can pick any folder in the app or with `snatch project new NAME --folder PATH`.")
+        }
+        return dir
+    }
+
     struct ProjectSummary: Encodable { var name: String; var folder: String; var current: Bool; var takes: Int; var scene: Scene }
 
     private static let sourcesProp: [String: Any] = ["description": "A device name, a list of device names, or \"none\".",
@@ -214,9 +230,9 @@ public final class MCPServer: @unchecked Sendable {
 
         Tool(name: "create_project", description: "Creates a project folder (default ~/Movies/Snatch Cam/NAME) and makes it current. It starts with the current project's scene. A folder that already holds a project (it has a project.json) is added back with its own scene and takes instead.",
              properties: ["name": ["type": "string", "description": "Also the folder name: no / and no leading dot."],
-                          "folder": ["type": "string", "description": "Optional absolute folder path."]],
+                          "folder": ["type": "string", "description": "Optional absolute folder path: a new or empty folder, or one that already holds a project."]],
              required: ["name"]) { [unowned self] a in
-            try library.createProject(name: a["name"] as? String ?? "", folder: (a["folder"] as? String).map { URL(fileURLWithPath: $0) })
+            try library.createProject(name: a["name"] as? String ?? "", folder: try (a["folder"] as? String).map(Self.agentProjectFolder))
         },
 
         Tool(name: "switch_project", description: "Makes a project current. Accepts a unique prefix or substring of the name.",
