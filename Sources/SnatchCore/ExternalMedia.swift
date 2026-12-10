@@ -155,6 +155,14 @@ public enum ExternalMedia {
 
     static func key(_ c: Clip) -> String { "\(c.name)|\(c.size)" }
 
+    /// A take problem when a clip's clock drifts by more than a frame (at 30 fps) over the overlap, else nil.
+    static func driftWarning(clip: String, drift: Double, overlap: Double) -> String? {
+        let apart = abs(drift) * overlap
+        guard apart > 1.0 / 30 else { return nil }
+        return String(format: "%@: its clock drifts %+.0f ppm against the take's mic, so it is in sync at the start and %.0f ms %@ by the end", clip,
+                      drift * 1e6, apart * 1000, drift > 0 ? "early" : "late")
+    }
+
     // MARK: Copying
 
     /// Copies a clip (and its proxy) into the take's `external/<camera>/` folder, or the project's when it matches no
@@ -197,9 +205,17 @@ public enum ExternalMedia {
             // The cameras' clocks get within a second or two; the take's mic pins it to the sample.
             let files = try TakeManifest.load(folder).files
             let mic = files.first { $0.kind == "audio" && $0.source?.kind == .microphone }?.name ?? files.first { $0.kind == "audio" }?.name
+            var driftNote: String?
             if let mic, let clock = s.offset {
-                let r = await ExternalSync.align(clip: placed.url, takeAudio: folder.appendingPathComponent(mic), clockOffset: clock, window: clockTolerance)
+                let micURL = folder.appendingPathComponent(mic)
+                let r = await ExternalSync.align(clip: placed.url, takeAudio: micURL, clockOffset: clock, window: clockTolerance)
                 f.offset = r.offset; f.syncMethod = r.method
+                // The offset is exact where it was measured; over a long overlap the two clocks part.
+                if r.method == "audio", let clipLength = s.clip.duration, let takeLength = try TakeManifest.load(folder).durationSeconds,
+                   let d = await ExternalSync.drift(clip: placed.url, takeAudio: micURL, offset: r.offset, clipDuration: clipLength, takeDuration: takeLength) {
+                    f.driftPPM = (d * 1e6).rounded()
+                    driftNote = driftWarning(clip: rel, drift: d, overlap: min(clipLength, takeLength - r.offset) - max(0, -r.offset))
+                }
             } else {
                 f.offset = s.offset; f.syncMethod = "clock"
             }
@@ -209,6 +225,10 @@ public enum ExternalMedia {
                 // By full path: a clip with the same file name from another camera or shot folder is a different file.
                 m.files.removeAll { $0.external != nil && ($0.name == rel || $0.name == replaced) }
                 m.files.append(f)
+                var report = m.report ?? TakeReport()
+                report.problems.removeAll { $0.hasPrefix(rel + ": ") && $0.contains("drifts") }
+                if let driftNote { report.problems.append(driftNote) }
+                m.report = report
             }
             _ = try library.indexTake(folder: folder, project: project)
         }

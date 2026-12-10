@@ -90,13 +90,15 @@ public enum ExternalSync {
     /// Finds where `clip` sits in the take by matching its sound to the take's mic, searching ±`window` seconds around
     /// the clocks' guess. Falls back to the clock offset when the match isn't clear.
     /// `window` must cover how wrong the clocks can be (ExternalMedia.clockTolerance when matching by clock).
-    public static func align(clip: URL, takeAudio: URL, clockOffset: Double, window: Double = 15) async -> SyncResult {
+    /// `clipFrom` (clip seconds) is where to look, by default where the take begins; `excerpt` how much to look at.
+    public static func align(clip: URL, takeAudio: URL, clockOffset: Double, window: Double = 15,
+                             clipFrom: Double? = nil, excerpt: Double = 180) async -> SyncResult {
         let fallback = SyncResult(offset: clockOffset, method: "clock", confidence: 0)
         let rate = 8_000.0, hop = 40                       // 200 envelope frames per second (5 ms)
         // Up to 3 minutes of the overlap is plenty to lock on.
-        let overlapStart = max(0, -clockOffset)            // clip time where the take begins
-        guard let c = try? await monoSamples(clip, rate: rate, start: overlapStart, duration: 180),
-              let m = try? await monoSamples(takeAudio, rate: rate, start: max(0, clockOffset + overlapStart - window), duration: 180 + 2 * window),
+        let overlapStart = clipFrom ?? max(0, -clockOffset)  // clip time where the take begins
+        guard let c = try? await monoSamples(clip, rate: rate, start: overlapStart, duration: excerpt),
+              let m = try? await monoSamples(takeAudio, rate: rate, start: max(0, clockOffset + overlapStart - window), duration: excerpt + 2 * window),
               c.count > Int(rate) * 3, m.count > Int(rate) * 3 else { return fallback }
         let ec = onsets(c, hop: hop), em = onsets(m, hop: hop)
         // lag (frames) of clip within the mic excerpt; the clock guess is at `window` seconds into the excerpt.
@@ -129,6 +131,23 @@ public enum ExternalSync {
         // Clip sample 0 (at clip time overlapStart) ↔ mic excerpt sample `lag`.
         let offset = micExcerptStart + Double(lag) / rate - overlapStart
         return SyncResult(offset: offset, method: "audio", confidence: conf)
+    }
+
+    /// How fast the clip's clock runs against the take's (seconds gained per second; +68e-6 is +68 ppm), measured by
+    /// lining up a short excerpt near each end of the overlap. One offset is exact only where it was measured: two
+    /// free-running clocks part by a frame every few minutes at camera-typical rates. nil when the overlap is shorter
+    /// than `minSpan` seconds or either end has no clear match.
+    public static func drift(clip: URL, takeAudio: URL, offset: Double, clipDuration: Double, takeDuration: Double,
+                             minSpan: Double = 300) async -> Double? {
+        let excerpt = 30.0
+        let first = max(0, -offset)                                    // clip time where the overlap begins
+        let last = min(clipDuration, takeDuration - offset) - excerpt  // the overlap's last `excerpt` seconds
+        guard last - first >= minSpan else { return nil }
+        // ±2 s covers the worst clocks (500 ppm) over an hour.
+        let a = await align(clip: clip, takeAudio: takeAudio, clockOffset: offset, window: 2, clipFrom: first, excerpt: excerpt)
+        let b = await align(clip: clip, takeAudio: takeAudio, clockOffset: offset, window: 2, clipFrom: last, excerpt: excerpt)
+        guard a.method == "audio", b.method == "audio" else { return nil }
+        return (b.offset - a.offset) / (last - first)
     }
 
     // MARK: Shot type

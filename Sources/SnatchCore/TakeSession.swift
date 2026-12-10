@@ -59,6 +59,9 @@ public struct TakeManifest: Codable, Sendable {
         public var syncMethod: String?
         /// "talking-head", "angle" or "b-roll".
         public var shot: String?
+        /// For external clips synced by audio: how fast the clip's clock ran against the take's, in parts per million
+        /// (measured at both ends of the overlap). `offset` holds at the start; it is out by `driftPPM` µs per second later.
+        public var driftPPM: Double?
 
         public init(name: String, kind: String, source: SourceInfo? = nil, embeddedAudio: [String] = []) {
             self.name = name; self.kind = kind; self.source = source; self.embeddedAudio = embeddedAudio
@@ -74,6 +77,7 @@ public struct TakeManifest: Codable, Sendable {
             offset = try c.decodeIfPresent(Double.self, forKey: .offset)
             syncMethod = try c.decodeIfPresent(String.self, forKey: .syncMethod)
             shot = try c.decodeIfPresent(String.self, forKey: .shot)
+            driftPPM = try c.decodeIfPresent(Double.self, forKey: .driftPPM)
         }
     }
     public var version = 1

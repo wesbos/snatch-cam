@@ -1006,6 +1006,46 @@ private func mcpCall(_ s: MCPServer, _ tool: String, _ args: [String: Any]) asyn
     #expect(abs(r.offset - 4.0) < 0.005, "offset \(r.offset)")
 }
 
+@Test func clipDriftIsMeasuredAtBothEndsOfTheOverlap() async throws {
+    var rng = SeededRNG(seed: 9)
+    let rate = 8_000, seconds = 420
+    var signal = [Float](repeating: 0, count: seconds * rate)
+    var i = 0
+    while i < signal.count {
+        let len = Int.random(in: rate / 10...rate / 2, using: &rng), gap = Int.random(in: rate / 20...rate / 3, using: &rng)
+        let amp = Float.random(in: 0.1...0.6, using: &rng)
+        for j in i..<min(signal.count, i + len) { signal[j] = amp * Float.random(in: -1...1, using: &rng) }
+        i += len + gap
+    }
+    func write(_ x: [Float], _ url: URL) throws {
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
+        let f = try AVAudioFile(forWriting: url, settings: fmt.settings)
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(x.count))!
+        b.frameLength = b.frameCapacity
+        x.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: x.count) }
+        try f.write(from: b)
+    }
+    let dir = tempDir()
+    let mic = dir.appendingPathComponent("MIC.wav"), clip = dir.appendingPathComponent("clip.wav")
+    try write(signal, mic)
+    // The clip starts 5 s into the take and its clock runs 300 ppm fast: clip second t is take second 5 + t·(1 + 300e-6).
+    let d = 300e-6, clipLength = 400.0
+    let clipSamples = (0..<Int(clipLength) * rate).map { k -> Float in
+        let x = (5 + Double(k) / Double(rate) * (1 + d)) * Double(rate)
+        let k0 = Int(x), frac = Float(x - Double(k0))
+        guard k0 + 1 < signal.count else { return 0 }
+        return (signal[k0] * (1 - frac) + signal[k0 + 1] * frac) * 0.5 + Float.random(in: -0.01...0.01, using: &rng)
+    }
+    try write(clipSamples, clip)
+    let measured = try #require(await ExternalSync.drift(clip: clip, takeAudio: mic, offset: 5, clipDuration: clipLength, takeDuration: Double(seconds)))
+    #expect(abs(measured - d) < 20e-6, "measured \(measured * 1e6) ppm")
+    // Too short an overlap to tell drift from noise: no figure at all.
+    #expect(await ExternalSync.drift(clip: clip, takeAudio: mic, offset: 5, clipDuration: 200, takeDuration: Double(seconds)) == nil)
+    // A frame or more apart by the end is worth a note on the take; a few milliseconds is not.
+    #expect(ExternalMedia.driftWarning(clip: "a.mov", drift: 300e-6, overlap: 395) == "a.mov: its clock drifts +300 ppm against the take's mic, so it is in sync at the start and 118 ms early by the end")
+    #expect(ExternalMedia.driftWarning(clip: "a.mov", drift: 20e-6, overlap: 600) == nil)
+}
+
 // MARK: - Recovery outcomes
 
 @Test func recoveryOnlyMarksATakeRecoveredWhenItWas() async throws {
