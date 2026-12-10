@@ -80,7 +80,12 @@ identity="${identity:--}"
 sign=(--force --sign "$identity")
 # A Developer ID build is one to hand out: notarization wants the hardened runtime, a secure timestamp and, with
 # the hardened runtime, entitlements for the camera and microphone. (Notarizing itself is not done here.)
-case "$identity" in
+# SIGN_IDENTITY may also be the identity's SHA-1 hash: look up its name to tell.
+identity_name="$identity"
+if [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+  identity_name="$(security find-identity -v -p codesigning 2>/dev/null | awk -v h="$identity" 'toupper($2) == toupper(h) { split($0, q, "\""); print q[2]; exit }' || true)"
+fi
+case "$identity_name" in
   "Developer ID Application"*) sign+=(--options runtime --timestamp --entitlements scripts/SnatchCam.entitlements) ;;
 esac
 codesign "${sign[@]}" "$app/Contents/MacOS/snatch"
@@ -90,5 +95,5 @@ mkdir -p dist
 rm -rf "dist/Snatch Cam.app"
 mv "$app" "dist/Snatch Cam.app"
 echo "built dist/Snatch Cam.app $version ($build)"
-echo "  signed: $([ "$identity" = - ] && echo "ad hoc — permissions reset on every rebuild" || echo "$identity")"
+echo "  signed: $([ "$identity" = - ] && echo "ad hoc — permissions reset on every rebuild" || echo "${identity_name:-$identity}")"
 echo "  error reports: $([ -n "$dsn" ] && echo "Sentry project ${dsn##*@} (DSN from $dsn_from)" || echo "Sentry Local on this Mac only (no DSN)")"
