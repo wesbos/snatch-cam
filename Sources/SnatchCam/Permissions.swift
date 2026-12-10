@@ -39,9 +39,6 @@ enum Permission: String, CaseIterable, Identifiable {
         case .speech: "Transcribe takes on this Mac (optional)"
         }
     }
-    /// Recording can't start without these.
-    var required: Bool { self != .speech && self != .systemAudio }
-
     private var settingsAnchor: String {
         switch self {
         case .screen: "Privacy_ScreenCapture"
@@ -108,9 +105,6 @@ enum Permission: String, CaseIterable, Identifiable {
             NSWorkspace.shared.open(url)
         }
     }
-
-    /// Everything recording needs is granted.
-    static var requiredGranted: Bool { allCases.filter(\.required).allSatisfy { $0.status == .granted } }
 }
 
 /// Onboarding: one row per permission with its live status and one button that asks or opens Settings.
@@ -143,11 +137,14 @@ struct PermissionsView: View {
             HStack(spacing: 8) {
                 if screenNeedsRelaunch {
                     Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Theme.amber)
-                    Text("Screen Recording takes effect after reopening").font(Theme.ui(12)).foregroundStyle(Theme.amber)
-                    Button("Reopen") { model.showPermissions = false; Self.relaunch() }.controlSize(.small)
+                    // Reopening quits the app, which would end the take: not offered until it is stopped and saved.
+                    let taking = model.recording || model.busy || model.controller.isRecording
+                    Text(taking ? "Screen Recording takes effect after reopening — stop the take first" : "Screen Recording takes effect after reopening")
+                        .font(Theme.ui(12)).foregroundStyle(Theme.amber)
+                    Button("Reopen") { model.showPermissions = false; Self.relaunch(model) }.controlSize(.small).disabled(taking)
                 }
                 Spacer()
-                Button(Permission.requiredGranted ? "Done" : "Later") { close() }
+                Button(model.neededPermissions.allSatisfy { (statuses[$0] ?? $0.status) == .granted } ? "Done" : "Later") { close() }
                     .keyboardShortcut(.defaultAction)
                     .controlSize(.large)
             }
@@ -217,8 +214,12 @@ struct PermissionsView: View {
 
     /// Screen Recording is only picked up by a fresh process. A helper shell waits for this process to exit, then
     /// opens the app again. Quitting waits a moment for the sheet to close (AppKit refuses, with a beep, while a
-    /// sheet is up), and exits outright if quitting still doesn't happen.
-    static func relaunch() {
+    /// sheet is up), and exits outright if quitting still doesn't happen. Never with a take in progress: the button
+    /// is disabled then, and a take that an agent starts in the meantime is left to the normal quit, which waits
+    /// for it to be saved.
+    static func relaunch(_ model: AppModel) {
+        let controller = model.controller
+        guard !model.busy, !controller.isRecording else { return }
         let path = Bundle.main.bundleURL.path
         let pid = ProcessInfo.processInfo.processIdentifier
         let task = Process()
@@ -228,7 +229,7 @@ struct PermissionsView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             for w in NSApp.windows { if let s = w.attachedSheet { w.endSheet(s) } }
             NSApp.terminate(nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { exit(0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { if !controller.isRecording { exit(0) } }
         }
     }
 }

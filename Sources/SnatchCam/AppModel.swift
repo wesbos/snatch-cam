@@ -25,9 +25,9 @@ final class AppModel {
     let controller: SnatchController
 
     var projects: [Project] = []
-    var project: Project?
-    var catalog: [SourceInfo] = []
-    var takes: [TakeRecord] = []
+    var project: Project? { didSet { projectEpoch += 1; resolveScene() } }
+    var catalog: [SourceInfo] = [] { didSet { resolveScene() } }
+    var takes: [TakeRecord] = [] { didSet { takesEpoch += 1 } }
 
     var recording = false
     /// Frame zero has passed: the files are really recording. Red UI only shows when this is true.
@@ -41,20 +41,29 @@ final class AppModel {
     /// Armed mics that haven't heard anything yet (no peak above `heardLevel` since they started). Quiet stretches
     /// are normal; a mic that has never picked up a voice is the wrong one, muted, or has no gain.
     var unheardMics: [(name: String, device: String)] = []
-    /// Mic output names that have heard something since monitoring (re)started.
+    /// Mic output names that have heard something since their captures were opened (monitoring included: a take
+    /// that reuses the monitoring captures keeps what they heard).
     @ObservationIgnored private var heard: Set<String> = []
-    @ObservationIgnored private var heardSession: ObjectIdentifier?
+    /// The session `heard` is about. Weak, not an ObjectIdentifier: a new session can be allocated at the address of
+    /// the one just closed, and would inherit "heard".
+    @ObservationIgnored private weak var heardSession: TakeSession?
     /// A voice near a mic peaks well above this; room noise and a far-off voice stay below it.
     static let heardLevel = -40.0
 
     private func updateUnheardMics() {
-        guard let session = controller.liveSession else { if !unheardMics.isEmpty { unheardMics = [] }; return }
-        // New devices (scene change, restart): start over.
-        if heardSession != ObjectIdentifier(session) { heardSession = ObjectIdentifier(session); heard = [] }
+        guard controller.liveSession != nil else { if !unheardMics.isEmpty { unheardMics = [] }; return }
         let list = connectedScene.audios.filter { $0.kind == .microphone && !heard.contains($0.name) }
             .map { (name: $0.name, device: SourceRow.shortName(resolved[$0.key]?.source ?? $0.source)) }
         if list.map(\.name) != unheardMics.map(\.name) { unheardMics = list }
     }
+
+    /// Says it through VoiceOver: the countdown and the silent-mic banner are otherwise only drawn.
+    private func announce(_ text: String) {
+        guard NSWorkspace.shared.isVoiceOverEnabled else { return }
+        AccessibilityNotification.Announcement(text).post()
+    }
+    @ObservationIgnored private var announcedCount: Int?
+    @ObservationIgnored private var announcedSilentMic = false
 
     /// Between pressing Record and the engine having frame zero (opening devices, waiting for every source).
     var starting = false
@@ -99,14 +108,22 @@ final class AppModel {
         get { takesPlacement != .hidden }
         set { takesPlacement = newValue ? (takesPrefersWindow ? .window : .drawer) : .hidden }
     }
+    /// The main window is on screen (it holds the drawer). False after it is closed: the app lives on in the menu bar
+    /// while a take, an import or a transcription is running.
+    var mainWindowOpen = false
+    /// Takes are really on screen: a drawer only counts while there is a main window to hold it.
+    var takesVisible: Bool { takesPlacement == .window || (takesPlacement == .drawer && mainWindowOpen) }
+    /// Work that closing the last window must not cut off.
+    var hasBackgroundWork: Bool { recording || busy || controller.isRecording || importProgress != nil || anyTranscribing }
     /// A take waiting for the user to confirm it goes to the Trash.
     var pendingTrash: TakeRecord?
     var showProjects = false
     var showPermissions = false
     /// Headless snapshot runs never show sheets.
     var snapshotting = CommandLine.arguments.contains("--snapshot")
-    /// Re-read each tick so the header shield reflects changes made in System Settings.
-    var permissionsMissing = !Permission.requiredGranted
+    /// An armed source's permission is not granted (the header shield). Re-read every second, so it follows changes
+    /// made in System Settings and to what is armed.
+    var permissionsMissing = false
 
     /// MCP for agents, served by the app so agents and the window share one engine.
     private var mcpHTTP: MCPHTTPServer?
@@ -127,6 +144,7 @@ final class AppModel {
         library = try Library()
         controller = SnatchController(library: library)
         reload()
+        permissionsMissing = !missingPermissions.isEmpty
     }
 
     // MARK: Data
@@ -194,8 +212,10 @@ final class AppModel {
         // Ask for permissions in one place first; starting the captures would fire the prompts in random order.
         let firstRun = !UserDefaults.standard.bool(forKey: "onboarded")
         if !snapshotting { UserDefaults.standard.set(true, forKey: "onboarded") }
-        if !Permission.requiredGranted || (firstRun && !snapshotting) { showPermissions = true }
-        if Permission.requiredGranted { await restartMonitoring() }
+        // Only what the armed sources need: a screen-and-mic setup is never asked for the camera.
+        let missing = !missingPermissions.isEmpty
+        if missing || (firstRun && !snapshotting) { showPermissions = true }
+        if !missing { await restartMonitoring() }
         startTicker()
         applyMCPSetting()
     }
@@ -249,17 +269,37 @@ final class AppModel {
 
     func restartMonitoring(force: Bool = false) async {
         guard !recording else { return }
-        catalog = SourceCatalog.all()
+        setCatalog(SourceCatalog.all())
         // Opening a capture without its permission makes macOS show its prompt again on every retry. Only the
         // permissions screen asks.
-        let blocked = neededPermissions.filter { $0.status != .granted }
+        let blocked = missingPermissions
+        if permissionsMissing != !blocked.isEmpty { permissionsMissing = !blocked.isEmpty }
         if !blocked.isEmpty {
             await controller.stopMonitoring()
-            permissionsMissing = true
-            monitorError = "\(blocked.map(\.title).joined(separator: ", ")) not allowed — open Permissions (shield icon or File › Permissions…)"
+            // Not retried on a timer: the once-a-second permission check restarts monitoring when it is granted.
+            setMonitorError("\(blocked.map(\.title).joined(separator: ", ")) not allowed — open Permissions (shield icon or File › Permissions…)", retry: false)
             return
         }
-        do { try await controller.startMonitoring(force: force); monitorError = nil } catch is CancellationError {} catch { monitorError = "\(error)"; Telemetry.capture(error, "monitor") }
+        do { try await controller.startMonitoring(force: force); setMonitorError(nil, retry: false) } catch is CancellationError {} catch {
+            // Reported once per failure, not once per retry.
+            if monitorError != "\(error)" { Telemetry.capture(error, "monitor") }
+            setMonitorError("\(error)", retry: true)
+        }
+    }
+
+    /// Records why monitoring isn't running and when to try again: soon at first, then every minute at most (each
+    /// try opens the devices, and one that another app holds takes seconds to give up).
+    private func setMonitorError(_ text: String?, retry: Bool) {
+        if monitorError != text { monitorError = text }
+        if text == nil, monitorErrorDismissed != nil { monitorErrorDismissed = nil }
+        monitorRetryDelay = retry ? min(60, max(4, monitorRetryDelay * 2)) : 0
+        monitorRetryAt = retry ? Date().addingTimeInterval(monitorRetryDelay) : nil
+    }
+
+    /// The Retry button: now, and the wait between tries starts over.
+    func retryMonitoring() {
+        monitorErrorDismissed = nil; monitorRetryDelay = 0; monitorRetryAt = nil
+        Task { await restartMonitoring() }
     }
 
     func disarm(_ key: String) {
@@ -281,13 +321,36 @@ final class AppModel {
         return p
     }
 
-    /// Why monitoring isn't running (e.g. a scene device is unplugged). Retried as devices come and go.
+    /// The ones of those that are not granted: nothing is opened (monitoring or a take) until they are.
+    var missingPermissions: [Permission] { neededPermissions.filter { $0.status != .granted } }
+
+    /// Why monitoring isn't running (a device another app holds, a missing permission). It stays set until monitoring
+    /// runs again: closing the message bar only hides the text. Retried as devices come and go, and on a timer.
     var monitorError: String?
+    /// The error whose bar the user closed. A different error shows again.
+    var monitorErrorDismissed: String?
+    var monitorErrorShown: String? { monitorError == monitorErrorDismissed ? nil : monitorError }
+    @ObservationIgnored private var monitorRetryAt: Date?
+    @ObservationIgnored private var monitorRetryDelay = 0.0
+
+    /// Armed outputs whose device is not here now: they are skipped until it returns.
+    var awayOutputs: [SceneOutput] { scene.outputs.filter { !isConnected($0) } }
 
     // MARK: Sources
 
-    /// Which connected device each output is using now.
-    var resolved: [String: SnatchCore.Scene.Match] { scene.resolve(catalog: catalog) }
+    /// Which connected device each output is using now. Worked out when the project or the devices change, not on
+    /// each read: rows, tiles and the footer read it many times per redraw, and resolving matches every output
+    /// against every device.
+    private(set) var resolved: [String: SnatchCore.Scene.Match] = [:]
+
+    private func resolveScene() {
+        var sc = scene
+        resolved = sc.resolve(catalog: catalog)
+        let away = Set(sc.outputs.filter { !isConnected($0) }.map(\.key))
+        sc.outputs.removeAll { away.contains($0.key) }
+        for i in sc.outputs.indices { sc.outputs[i].audio.removeAll { away.contains($0) } }
+        connectedScene = sc
+    }
 
     /// Asks for a folder (for new projects).
     static func chooseFolder(prompt: String, from start: URL?) -> URL? {
@@ -383,13 +446,7 @@ final class AppModel {
     }
 
     /// The scene as it will record now: only devices that are here.
-    var connectedScene: SnatchCore.Scene {
-        var sc = scene
-        let away = Set(sc.outputs.filter { !isConnected($0) }.map(\.key))
-        sc.outputs.removeAll { away.contains($0.key) }
-        for i in sc.outputs.indices { sc.outputs[i].audio.removeAll { away.contains($0) } }
-        return sc
-    }
+    private(set) var connectedScene = SnatchCore.Scene()
 
     /// Whether an armed output's device is here now (away ones are skipped and hidden until they return).
     func isConnected(_ o: SceneOutput) -> Bool { o.kind == .systemAudio || resolved[o.key] != nil }
@@ -460,7 +517,7 @@ final class AppModel {
         guard !recording else { message = "Stop recording first"; return }
         do { try library.setCurrent(p.id) } catch { fail(error, "project") }
         reload()
-        frames = [:]
+        clearFrames()
         Task { await restartMonitoring() }
     }
 
@@ -477,6 +534,19 @@ final class AppModel {
 
     func toggleRecording() {
         guard !busy else { return }
+        // Starting would open the captures and put the system prompt up mid-start, and the start then fails after
+        // 5 s as "no samples". Only the permissions screen asks.
+        if !recording {
+            let blocked = missingPermissions
+            if !blocked.isEmpty {
+                permissionsMissing = true
+                message = "\(blocked.map(\.title).joined(separator: ", ")) not allowed: nothing was recorded. Allow \(blocked.count == 1 ? "it" : "them") in Permissions, then press Record again."
+                lastProblems = []
+                // The hot key works from any app: bring the sheet to the front.
+                if !snapshotting { showPermissions = true; NSApp.activate() }
+                return
+            }
+        }
         busy = true
         Task {
             defer { busy = false }
@@ -527,64 +597,173 @@ final class AppModel {
         }
     }
 
+    /// Twelve times a second. Everything it publishes is assigned only when it changed: an assignment redraws every
+    /// view that reads the property, changed or not.
     private func onTick() {
         tick += 1
         syncWithController()
         if let start = recordStart {
             let t = Date().timeIntervalSince(start)
-            elapsed = max(0, t)
+            // Whole seconds: the timer text is all that shows it, so the footer and the menu bar redraw once a second.
+            let seconds = max(0, t).rounded(.down)
+            if seconds != elapsed { elapsed = seconds }
             let isLive = t >= 0
-            if isLive != live { live = isLive }
-            countdown = isLive ? nil : -t
-        } else { elapsed = 0; if live { live = false }; countdown = nil }
-        if previewsOn, let s = controller.liveSession {
-            // Smaller previews when there are many tiles: each is converted 12 times a second.
-            let width: CGFloat = scene.videos.count > 2 ? 960 : 1280
-            for v in scene.videos where !previewOff.contains(v.key) {
-                if let pb = s.latestFrame(v.name) { frames[v.key] = image(pb, maxWidth: width) }
+            if isLive != live {
+                live = isLive
+                if isLive { announce("Recording"); announcedCount = nil; announcedSilentMic = false }
             }
+            // The numbers the big countdown shows, as they change.
+            if !isLive, countdownSetting > 0, -t > 0.9, announcedCount != Int((-t).rounded(.up)) {
+                announcedCount = Int((-t).rounded(.up))
+                announce("\(announcedCount ?? 0)")
+            }
+            // The red banner over the previews.
+            if isLive, t >= 10, !announcedSilentMic, let m = unheardMics.first {
+                announcedSilentMic = true
+                announce("\(m.device), \(m.name), hasn't heard anything yet. Wrong mic, muted, or gain down?")
+            }
+            // Tenths, rounded up: what reads it flips at 0.9 and at whole seconds, so nothing shows differently.
+            let left: Double? = isLive ? nil : (-t * 10).rounded(.up) / 10
+            if left != countdown { countdown = left }
+        } else {
+            if elapsed != 0 { elapsed = 0 }
+            if live { live = false }
+            if countdown != nil { countdown = nil }
         }
+        let session = controller.liveSession
+        // Not when nothing can show them: previews off, or every window closed, minimised or covered.
+        if previewsOn, let session, windowShowing { convertPreviews(session) }
+        // New captures (scene change, restart, none): what the old ones heard says nothing about these.
+        if heardSession !== session { heardSession = session; heard = [] }
         // Meters: fast, with a ~20 dB/s fall so peaks stay readable.
-        if let peaks = controller.liveSession?.meterPeaks() {
-            for (k, v) in peaks { meters[k] = max(v, (meters[k] ?? -120) - 20.0 / 12) }
+        if let peaks = session?.meterPeaks() {
+            var m = meters
+            for (k, v) in peaks { m[k] = max(v, (m[k] ?? -120) - 20.0 / 12) }
             for (k, v) in peaks where v > Self.heardLevel { heard.insert(k) }
-        } else { meters = [:] }
+            if m != meters { meters = m }
+        } else if !meters.isEmpty { meters = [:] }
         if tick % 6 == 0 { updateUnheardMics() }
         // Health is cumulative-delta based: read it once a second.
         if tick % 12 == 0 {
-            let missing = !Permission.requiredGranted
-            if missing != permissionsMissing { permissionsMissing = missing }
-            health = controller.liveSession?.health()
+            let missing = !missingPermissions.isEmpty
+            if missing != permissionsMissing {
+                permissionsMissing = missing
+                // Allowed in System Settings with the sheet closed: the previews start without another click.
+                if !missing, !recording { Task { await restartMonitoring() } }
+            }
+            // Whatever held the device may have let go (the catalog does not change when another app quits).
+            if let at = monitorRetryAt, monitorError != nil, !recording, !busy, Date() >= at {
+                monitorRetryAt = nil
+                Task { await restartMonitoring() }
+            }
+            let h = session?.health()
+            if h != nil || health != nil { health = h }
             // Skip the first second: a read just before t0 measures 0 fps and would drag the average down.
-            if let h = health, h.elapsedSeconds > 1 {
+            if let h, h.elapsedSeconds > 1 {
                 for v in h.video { fps[v.name] = fps[v.name].map { $0 * 0.5 + v.writtenFPS * 0.5 } ?? v.writtenFPS }
             }
-            if !recording { fps = [:] }
+            if !recording, !fps.isEmpty { fps = [:] }
             if !recording && anyTranscribing { refreshTakes() }
             if tick % 36 == 0 || diskFree == nil {
-                diskFree = HealthMonitor.diskFree(project.map { URL(fileURLWithPath: $0.folder) } ?? library.root)
+                let free = HealthMonitor.diskFree(project.map { URL(fileURLWithPath: $0.folder) } ?? library.root)
+                if free != diskFree { diskFree = free }
             }
-            if tick % 36 == 0 {
-                let now = SourceCatalog.all()
-                let changed = now.map(\.id) != catalog.map(\.id)
-                catalog = now
-                if !recording {
-                    takes = project.flatMap { try? library.takes(project: $0.id) } ?? takes
-                    // An agent switched project or edited the scene: follow it.
-                    if let p = try? library.currentProject(), p.id != project?.id || p.scene.fingerprint != scene.fingerprint {
-                        reload(); frames = [:]
-                        Task { await restartMonitoring() }
-                    }
-                    // A device came or went (or a display woke): monitor what is connected now. Record reuses the
-                    // monitoring captures, so a device plugged in after launch is only recorded if they follow.
-                    // Nothing happens when the scene resolves to the same devices as before.
-                    if changed { Task { await restartMonitoring() } }
+            if tick % 36 == 0 { poll() }
+        }
+    }
+
+    // MARK: Devices and library, every 3 s
+
+    /// Bumped whenever `takes` or `project` is assigned: a poll that read the library before that is out of date.
+    @ObservationIgnored private var takesEpoch = 0
+    @ObservationIgnored private var projectEpoch = 0
+    @ObservationIgnored private var polling = false
+    /// The takes the last poll read, and the epoch they were current at: the same rows again are not published.
+    @ObservationIgnored private var polledTakes: (epoch: Int, data: Data)?
+
+    /// Reads the connected devices (two capture discovery sessions and a display query), this project's takes and
+    /// the current project off the main thread, then publishes what differs.
+    private func poll() {
+        guard !polling else { return }
+        polling = true
+        let library = library, projectID = project?.id, takesEpoch = takesEpoch, projectEpoch = projectEpoch
+        Task.detached(priority: .utility) { [weak self] in
+            let devices = SourceCatalog.all()
+            let takes = projectID.flatMap { try? library.takes(project: $0) }
+            let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
+            let takesData = takes.flatMap { try? enc.encode($0) }
+            let current = try? library.currentProject()
+            await MainActor.run {
+                guard let self else { return }
+                self.polling = false
+                let changed = devices.map(\.id) != self.catalog.map(\.id)
+                self.setCatalog(devices)
+                guard !self.recording else { return }
+                // Rated, trashed or imported while this was reading: the list is already newer than what was read.
+                if let takes, let takesData, self.takesEpoch == takesEpoch, !(self.polledTakes?.epoch == takesEpoch && self.polledTakes?.data == takesData) {
+                    self.takes = takes
+                    self.polledTakes = (self.takesEpoch, takesData)
+                }
+                // An agent switched project or edited the scene: follow it.
+                if self.projectEpoch == projectEpoch, let p = current, p.id != self.project?.id || p.scene.fingerprint != self.scene.fingerprint {
+                    self.reload(); self.clearFrames()
+                    Task { await self.restartMonitoring() }
+                }
+                // A device came or went (or a display woke): monitor what is connected now. Record reuses the
+                // monitoring captures, so a device plugged in after launch is only recorded if they follow.
+                // Nothing happens when the scene resolves to the same devices as before.
+                if changed { Task { await self.restartMonitoring() } }
+            }
+        }
+    }
+
+    /// Publishes the device list only when something the window shows about it changed.
+    private func setCatalog(_ devices: [SourceInfo]) {
+        func shown(_ list: [SourceInfo]) -> [String] { list.map { "\($0.kind.rawValue)|\($0.id)|\($0.name)|\($0.detail)|\($0.unavailable ?? "")|\($0.fingerprint.exactID ?? "")|\($0.fingerprint.vendorModel ?? "")" } }
+        if shown(devices) != shown(catalog) { catalog = devices }
+    }
+
+    // MARK: Previews
+
+    /// A window that could show the previews is on screen (not closed, minimised or fully covered).
+    private var windowShowing: Bool {
+        snapshotting || NSApp.windows.contains { $0.canBecomeMain && $0.occlusionState.contains(.visible) }
+    }
+
+    @ObservationIgnored private var converting = false
+    /// Bumped when the frames are thrown away (another project): a conversion that was under way is dropped.
+    @ObservationIgnored private var frameGeneration = 0
+    private let previewQueue = DispatchQueue(label: "app.previews", qos: .userInitiated)
+
+    private func clearFrames() { frames = [:]; frameGeneration += 1 }
+
+    /// Turns each tile's newest frame into an image off the main thread. One round at a time: a tick that comes
+    /// while the last round is still converting is skipped, where it used to hold up the window.
+    private func convertPreviews(_ session: TakeSession) {
+        guard !converting else { return }
+        // Smaller previews when there are many tiles: each is converted 12 times a second.
+        let width: CGFloat = scene.videos.count > 2 ? 960 : 1280
+        let jobs = scene.videos.filter { !previewOff.contains($0.key) }.compactMap { v in session.latestFrame(v.name).map { (key: v.key, buffer: $0) } }
+        guard !jobs.isEmpty else { return }
+        converting = true
+        let generation = frameGeneration
+        let work = Unchecked((jobs: jobs, ci: ci))
+        previewQueue.async { [weak self] in
+            let done = Unchecked(work.value.jobs.compactMap { j in Self.image(j.buffer, maxWidth: width, work.value.ci).map { (key: j.key, image: $0) } })
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.converting = false
+                    guard generation == self.frameGeneration else { return }
+                    var f = self.frames
+                    for d in done.value { f[d.key] = d.image }
+                    self.frames = f
                 }
             }
         }
     }
 
-    private func image(_ pb: CVPixelBuffer, maxWidth: CGFloat) -> CGImage? {
+    private nonisolated static func image(_ pb: CVPixelBuffer, maxWidth: CGFloat, _ ci: CIContext) -> CGImage? {
         var img = CIImage(cvPixelBuffer: pb)
         let scale = min(1, maxWidth / img.extent.width)
         if scale < 1 { img = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) }
