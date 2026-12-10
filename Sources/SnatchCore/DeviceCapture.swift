@@ -209,7 +209,13 @@ public final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
     public func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === videoOut {
-            _camera.mutate { $0.framesDelivered += 1 }
+            let size = sb.imageBuffer.map { (CVPixelBufferGetWidth($0), CVPixelBufferGetHeight($0)) }
+            _camera.mutate { s in
+                s.framesDelivered += 1
+                // The format chosen at setup is what was asked for; the frames are what the camera really sends (a
+                // session preset or another app sharing the device can change it). The take's movie is sized from this.
+                if let (w, h) = size, w > 0, h > 0, w != s.width || h != s.height { s.width = w; s.height = h }
+            }
             if let pb = sb.imageBuffer { _latestFrame.mutate { $0 = pb } }
             let now = HostClock.now(), pts = toHost(sb.presentationTimeStamp)
             _activity.mutate { if $0.firstVideoAt == nil { $0.firstVideoAt = now }; $0.lastVideoAt = now; $0.lastVideoPTS = pts }
