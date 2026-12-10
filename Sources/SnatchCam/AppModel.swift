@@ -183,6 +183,16 @@ final class AppModel {
         do { try await controller.startMonitoring(); monitorError = nil } catch is CancellationError {} catch { monitorError = "\(error)"; Telemetry.capture(error, "monitor") }
     }
 
+    func disarm(_ key: String) {
+        guard !recording, var p = project else { return }
+        p.scene.remove(key)
+        do {
+            try library.updateScene(p.scene, project: p.id)
+            project = p
+            Task { await restartMonitoring() }
+        } catch { fail(error) }
+    }
+
     /// The permissions the armed sources need.
     var neededPermissions: [Permission] {
         var p: [Permission] = []
@@ -199,6 +209,18 @@ final class AppModel {
 
     /// Which connected device each output is using now.
     var resolved: [String: SnatchCore.Scene.Match] { scene.resolve(catalog: catalog) }
+
+    /// The scene as it will record now: only devices that are here.
+    var connectedScene: SnatchCore.Scene {
+        var sc = scene
+        let away = Set(sc.outputs.filter { !isConnected($0) }.map(\.key))
+        sc.outputs.removeAll { away.contains($0.key) }
+        for i in sc.outputs.indices { sc.outputs[i].audio.removeAll { away.contains($0) } }
+        return sc
+    }
+
+    /// Whether an armed output's device is here now (away ones are skipped and hidden until they return).
+    func isConnected(_ o: SceneOutput) -> Bool { o.kind == .systemAudio || resolved[o.key] != nil }
 
     /// The scene output recording this device, if it is armed.
     func output(for s: SourceInfo) -> SceneOutput? {

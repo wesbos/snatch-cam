@@ -406,7 +406,9 @@ public struct Scene: Codable, Sendable {
     }
 
     /// Builds a TakeConfig for `folder` from the devices connected now. Throws if a source is missing.
-    public func makeConfig(folder: URL, catalog: [SourceInfo] = SourceCatalog.all()) throws -> (TakeConfig, [Resolution]) {
+    /// The take config for the devices connected now. Armed devices that are away (unplugged, lid closed) are skipped
+    /// and stay in the scene, so they come back by themselves; `strict` fails instead (ad-hoc CLI takes).
+    public func makeConfig(folder: URL, catalog: [SourceInfo] = SourceCatalog.all(), strict: Bool = false) throws -> (TakeConfig, [Resolution]) {
         var cfg = TakeConfig(folder: folder)
         var res: [Resolution] = []
         var missing: [String] = []
@@ -423,13 +425,16 @@ public struct Scene: Codable, Sendable {
                 v.codec = o.codec; v.bitrate = o.bitrate
                 v.fps = o.fps; v.maxLongEdge = o.maxLongEdge; v.tenBit = o.tenBit
                 if let s = o.size, s.count == 2 { v.size = (s[0], s[1]) }
-                v.audio = o.audio.compactMap { self[$0]?.name }
+                v.audio = o.audio.filter { found[$0] != nil }.compactMap { self[$0]?.name }
                 cfg.videos.append(v)
             } else {
                 cfg.audios.append(TakeConfig.Audio(name: o.name, source: m.source))
             }
         }
-        guard missing.isEmpty else { throw SnatchError.notFound("not connected: " + missing.joined(separator: ", ")) }
+        if strict, !missing.isEmpty { throw SnatchError.notFound("not connected: " + missing.joined(separator: ", ")) }
+        if !outputs.isEmpty, cfg.videos.isEmpty, cfg.audios.isEmpty {
+            throw SnatchError.notFound("none of the armed sources are connected: " + missing.joined(separator: ", "))
+        }
         return (cfg, res)
     }
 }

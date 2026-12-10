@@ -131,8 +131,11 @@ struct SourceRow: View {
                 .accessibilityLabel("\(armed ? "Disarm" : "Arm") \(source.name)")
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(shortName).font(Theme.ui(13, .medium)).foregroundStyle(armed ? Theme.text : Theme.muted)
+                    Text(shortName).font(Theme.ui(13, .medium)).foregroundStyle(armed ? Theme.text : source.unavailable != nil ? Theme.faint : Theme.muted)
                         .lineLimit(1).truncationMode(.tail)
+                    if let why = source.unavailable {
+                        Text(why).font(Theme.ui(10)).foregroundStyle(armed ? Theme.amber : Theme.faint).lineLimit(1)
+                    }
                     // The file it records to, once armed (several of a kind are told apart by this).
                     if let o = output {
                         Text(o.name + (o.isVideo ? ".mov" : ".wav")).font(Theme.mono(10)).foregroundStyle(Theme.faint).lineLimit(1)
@@ -156,6 +159,7 @@ struct SourceRow: View {
                 }
             }
             .frame(minHeight: 32)
+            .help(source.unavailable.map { "\($0): it's listed, but sends no video until it's open" } ?? "")
             if let o = output, o.isVideo, !model.scene.audios.isEmpty {
                 AudioRoute(model: model, video: o).padding(.leading, 28).padding(.bottom, 6)
             }
@@ -267,7 +271,7 @@ struct Previews: View {
     }
 
     /// Cameras first, then displays.
-    var activeTiles: [SceneOutput] { model.scene.outputs(.camera) + model.scene.outputs(.display) }
+    var activeTiles: [SceneOutput] { (model.scene.outputs(.camera) + model.scene.outputs(.display)).filter(model.isConnected) }
 
     /// The column count that makes 16:9 tiles largest.
     static func layout(count: Int, in size: CGSize) -> (cols: Int, width: CGFloat) {
@@ -389,7 +393,7 @@ struct Footer: View {
     var body: some View {
         HStack(spacing: 20) {
             VStack(spacing: model.scene.audios.count > 2 ? 4 : 7) {
-                ForEach(model.scene.audios.prefix(4)) { a in
+                ForEach(model.scene.audios.filter(model.isConnected).prefix(4)) { a in
                     meter(a.kind == .systemAudio ? "desktopcomputer" : "mic", label: SourceRow.shortName(a.source), a.name)
                         .help("\(SourceRow.shortName(a.source)) → \(a.name).wav")
                 }
@@ -417,7 +421,7 @@ struct Footer: View {
             }
             Spacer()
             HStack(spacing: 14) {
-                let load = model.scene.encoderLoad
+                let load = model.connectedScene.encoderLoad
                 if load > 0 {
                     stat("cpu", "\(Int((load * 100).rounded()))%", tip: Self.loadTip(load),
                          color: load >= 1 ? Theme.red : load > 0.85 ? Theme.amber : Theme.muted)
@@ -440,7 +444,7 @@ struct Footer: View {
 
     /// Before recording: the size of 10 minutes of every armed output, against free space.
     @ViewBuilder var estimate: some View {
-        let perSec = model.scene.estimatedBytesPerSecond
+        let perSec = model.connectedScene.estimatedBytesPerSecond
         let tenMin = perSec * 600
         let minutesLeft = model.diskFree.map { Double($0) / max(perSec, 1) / 60 }
         let color = minutesLeft.map { $0 < 10 ? Theme.red : $0 < 30 ? Theme.amber : Theme.muted } ?? Theme.muted
@@ -449,7 +453,7 @@ struct Footer: View {
 
     func estimateTip(_ perSec: Double, _ minutesLeft: Double?) -> String {
         var lines = ["Estimated size of 10 minutes with the current outputs:"]
-        for b in model.scene.estimatedBreakdown {
+        for b in model.connectedScene.estimatedBreakdown {
             lines.append("  \(b.name)  \(Scene.formatBytes(b.bytesPerSecond * 600))")
         }
         lines.append("Total ≈ \(Scene.formatBytes(perSec * 600)) per 10 min, \(Scene.formatBytes(perSec * 3600)) per hour")

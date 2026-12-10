@@ -1,4 +1,5 @@
 import AppKit
+import IOKit
 import AVFoundation
 import CoreGraphics
 import Foundation
@@ -13,6 +14,10 @@ public struct SourceInfo: Codable, Sendable {
     public var name: String
     public var detail: String
     public var fingerprint: DeviceFingerprint
+    /// Listed, but won't send anything now (e.g. a virtual camera whose app isn't running). Not saved with scenes.
+    public var unavailable: String? = nil
+
+    enum CodingKeys: String, CodingKey { case kind, id, name, detail, fingerprint }
 }
 
 public struct DeviceFingerprint: Codable, Sendable, Hashable {
@@ -64,7 +69,8 @@ public enum SourceCatalog {
         let s = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.external, .builtInWideAngleCamera, .continuityCamera, .deskViewCamera],
             mediaType: .video, position: .unspecified)
-        return s.devices.map { d in
+        // A built-in camera with the lid closed is "suspended" and sends nothing: leave it out, like other apps do.
+        return s.devices.filter { !$0.isSuspended }.map { d in
             let dims: [CMVideoDimensions] = d.formats.map { CMVideoFormatDescriptionGetDimensions($0.formatDescription) }
             let best: CMVideoDimensions? = dims.max { a, b in Int(a.width) * Int(a.height) < Int(b.width) * Int(b.height) }
             var parts: [String] = []
@@ -73,8 +79,37 @@ public enum SourceCatalog {
             return SourceInfo(
                 kind: .camera, id: d.uniqueID, name: d.localizedName,
                 detail: parts.joined(separator: " · "),
-                fingerprint: DeviceFingerprint(exactID: d.uniqueID, vendorModel: d.modelID, name: d.localizedName))
+                fingerprint: DeviceFingerprint(exactID: d.uniqueID, vendorModel: d.modelID, name: d.localizedName),
+                unavailable: virtualCameraAppMissing(d.localizedName))
         }
+    }
+
+    /// Whether the MacBook's lid is closed (its built-in camera and mic are then off).
+    public static var lidClosed: Bool {
+        let entry = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        defer { IOObjectRelease(entry) }
+        return (IORegistryEntryCreateCFProperty(entry, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool) ?? false
+    }
+
+    /// Virtual cameras are always "connected" but only send frames while their app runs.
+    static let virtualCameraApps: [(match: String, app: String, bundles: [String])] = [
+        ("OBS", "OBS", ["com.obsproject.obs-studio"]),
+        ("Elgato", "Camera Hub", ["com.elgato.CameraHub"]),
+        ("Insta360", "Insta360 Link Controller", ["com.insta360.linkcontroller", "com.insta360.InsightStudio"]),
+        ("Camo", "Camo", ["com.reincubate.macos.cam"]),
+        ("mmhmm", "mmhmm", ["app.mmhmm.app"]),
+        ("Snap Camera", "Snap Camera", ["com.snap.SnapCamera"]),
+        ("Ecamm", "Ecamm Live", ["com.ecamm.EcammLive"]),
+    ]
+
+    static func virtualCameraAppMissing(_ name: String) -> String? {
+        guard name.localizedCaseInsensitiveContains("virtual") || virtualCameraApps.contains(where: { name.hasPrefix($0.match) && name != "Insta360 Link" }),
+              let entry = virtualCameraApps.first(where: { name.localizedCaseInsensitiveContains($0.match) }) else { return nil }
+        let running = NSWorkspace.shared.runningApplications
+        let found = running.contains { app in
+            entry.bundles.contains(app.bundleIdentifier ?? "") || (app.localizedName ?? "").localizedCaseInsensitiveContains(entry.match)
+        }
+        return found ? nil : "\(entry.app) isn't running"
     }
 
     public static func microphones() -> [SourceInfo] {

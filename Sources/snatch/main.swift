@@ -140,7 +140,7 @@ case "record":
         applySceneOptions(&scene)
         guard !scene.isEmpty else { fail("choose at least one source") }
         let cfg: TakeConfig
-        do { cfg = try scene.makeConfig(folder: URL(fileURLWithPath: out)).0 } catch { fail("\(error)") }
+        do { cfg = try scene.makeConfig(folder: URL(fileURLWithPath: out), strict: true).0 } catch { fail("\(error)") }
         print(describe(scene))
         let session = TakeSession(config: cfg)
         do { try await session.start() } catch { fail("\(error)") }

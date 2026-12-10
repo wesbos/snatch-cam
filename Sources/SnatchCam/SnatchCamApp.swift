@@ -179,9 +179,26 @@ enum Snapshot {
 /// Menu bar item: a record dot when idle, the elapsed time while recording.
 struct MenuBarLabel: View {
     var model: AppModel?
+
+    /// A red dot and the elapsed time, in the menu bar's text colour.
+    static func recordingImage(_ elapsed: String) -> NSImage {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let text = NSAttributedString(string: elapsed, attributes: [.font: font, .foregroundColor: dark ? NSColor.white : NSColor.black])
+        let size = NSSize(width: 14 + text.size().width, height: 16)
+        let img = NSImage(size: size, flipped: false) { _ in
+            NSColor.systemRed.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 0, y: 3, width: 10, height: 10)).fill()
+            text.draw(at: NSPoint(x: 14, y: (16 - text.size().height) / 2))
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
     var body: some View {
         if let model, model.recording {
-            Text("● " + model.elapsedText)
+            // Menu bar images are drawn as one-colour templates; a non-template image keeps the dot red.
+            Image(nsImage: Self.recordingImage(model.elapsedText))
         } else {
             Image(systemName: "record.circle")
         }
