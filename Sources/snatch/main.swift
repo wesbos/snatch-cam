@@ -13,6 +13,7 @@ snatch — multi-source recorder
 
   snatch project new NAME [--folder PATH]      create and switch to a project
   snatch project list | use NAME | show        NAME can be a unique prefix
+  snatch project open PATH                     add back a project folder that is already on disk (reads its project.json)
   snatch scene [show]                          the current project's sources and settings
   snatch scene set [SOURCE/ENCODING OPTIONS]   change them (devices are remembered by fingerprint)
 
@@ -103,6 +104,12 @@ case "project":
             print("✓ \(p.name)  →  \(p.folder)")
             print(describe(p.scene))
         } catch { fail("\(error)") }
+    case "open":
+        guard let path = args.first else { fail("snatch project open PATH") }
+        do {
+            let p = try lib.openProject(folder: URL(fileURLWithPath: path))
+            print("✓ \(p.name)  →  \(p.folder)  (\((try? lib.takes(project: p.id).count) ?? 0) takes)")
+        } catch { fail("\(error)") }
     case "list":
         let current = (try? lib.currentProject())?.id
         for p in (try? lib.projects()) ?? [] {
@@ -117,7 +124,7 @@ case "project":
         let p = projectArg(lib)
         print("● \(p.name)  \(p.folder)")
         print(describe(p.scene))
-    default: fail("snatch project new|list|use|show")
+    default: fail("snatch project new|open|list|use|show")
     }
 
 case "scene":

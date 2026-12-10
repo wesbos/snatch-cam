@@ -147,8 +147,9 @@ public final class MCPServer: @unchecked Sendable {
                                                                takes: try library.takes(project: $0.id).count, scene: $0.scene) }
         },
 
-        Tool(name: "create_project", description: "Creates a project folder (default ~/Movies/Snatch Cam/NAME) and makes it current. It starts with the current project's scene.",
-             properties: ["name": ["type": "string"], "folder": ["type": "string", "description": "Optional absolute folder path."]],
+        Tool(name: "create_project", description: "Creates a project folder (default ~/Movies/Snatch Cam/NAME) and makes it current. It starts with the current project's scene. A folder that already holds a project (it has a project.json) is added back with its own scene and takes instead.",
+             properties: ["name": ["type": "string", "description": "Also the folder name: no / and no leading dot."],
+                          "folder": ["type": "string", "description": "Optional absolute folder path."]],
              required: ["name"]) { [unowned self] a in
             try library.createProject(name: a["name"] as? String ?? "", folder: (a["folder"] as? String).map { URL(fileURLWithPath: $0) })
         },

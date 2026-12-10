@@ -440,3 +440,89 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     #expect(try lib.search("banana OR roll", raw: true).count == 1)
     #expect(throws: (any Error).self) { try lib.search("re-take", raw: true) }
 }
+
+// MARK: - Projects
+
+@Test func projectNamesStayInsideTheProjectsFolder() throws {
+    let home = tempDir()
+    let lib = try Library(home: home, root: home.appendingPathComponent("Projects"))
+    for bad in ["..", ".", ".hidden", "a/b", "../up", "  ", "new\nline"] {
+        #expect(throws: (any Error).self, "name \(bad.debugDescription)") { try lib.createProject(name: bad) }
+    }
+    #expect(try lib.projects().isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent("takes").path))   // what ".." used to create
+    // The same name in another case or Unicode form is the same folder on a Mac.
+    _ = try lib.createProject(name: "Caf\u{E9}")
+    #expect(throws: (any Error).self) { try lib.createProject(name: "CAFE\u{301}") }
+    #expect(throws: (any Error).self) { try lib.createProject(name: "Other", folder: lib.root.appendingPathComponent("CAF\u{C9}")) }
+    #expect(try lib.project(named: "cafe\u{301}") != nil)
+}
+
+@Test func projectFolderIsEnoughToGetAProjectBack() throws {
+    let home = tempDir()
+    let lib = try Library(home: home, root: home.appendingPathComponent("Projects"))
+    let a = try lib.createProject(name: "Course")
+    var scene = Scene()
+    try scene.apply(["mic": "Volt"], catalog: fakeCatalog())
+    try lib.updateScene(scene, project: a.id)
+    let (_, folder) = try lib.newTakeFolder(in: a)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, durationSeconds: 3, files: []).save(to: folder)
+    _ = try lib.createProject(name: "Empty")   // a different current project, with a different (empty) scene
+    try lib.updateScene(Scene(), project: lib.currentProject()!.id)
+
+    // One row whose scene this build can't decode doesn't hide the others; its scene comes from project.json.
+    try lib.db.run("UPDATE projects SET scene = '{\"outputs\": 7}' WHERE id = ?", [a.id])
+    #expect(try lib.projects().count == 2)
+    #expect(try lib.project(id: a.id)?.scene.audios.map(\.name) == ["MIC"])
+
+    // The database is lost: the folder alone brings back the name, the scene and the takes.
+    try lib.db.run("DELETE FROM projects")
+    let back = try lib.openProject(folder: URL(fileURLWithPath: a.folder))
+    #expect(back.name == "Course" && back.scene.audios.map(\.name) == ["MIC"])
+    #expect(try lib.takes(project: back.id).map(\.number) == [1])
+    #expect(throws: (any Error).self) { try lib.openProject(folder: home) }   // no project.json there
+}
+
+@Test func takeNumbersAreReservedOnDisk() throws {
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    try Data().write(to: p.takesFolder.appendingPathComponent("2026 notes.txt"))   // a file, not take 2026
+    #expect(try lib.newTakeFolder(in: p).number == 1)
+    // That start failed (no folder was made): the same process gets the number again instead of skipping it.
+    #expect(try lib.newTakeFolder(in: p).number == 1)
+    // Another live process holds 1 (launchd stands in for it): this one gets 2.
+    try "1".write(to: p.takesFolder.appendingPathComponent(".take-1"), atomically: true, encoding: .utf8)
+    let (n, folder) = try lib.newTakeFolder(in: p)
+    #expect(n == 2)
+    // A marker left by a process that is gone doesn't hold its number.
+    try "999999".write(to: p.takesFolder.appendingPathComponent(".take-2"), atomically: true, encoding: .utf8)
+    #expect(try lib.newTakeFolder(in: p).number == 2)
+    // Once the take exists, its marker (and older ones) are cleaned up by the next reservation.
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    #expect(try lib.newTakeFolder(in: p).number == 3)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: p.takesFolder.path).filter { $0.hasPrefix(".take-") } == [".take-3"])
+}
+
+@Test func legacyRecorderFolderIsOnlyMovedWhenItIsOurs() throws {
+    let fm = FileManager.default
+    // Someone else's ~/Movies/Recorder stays where it is.
+    var base = tempDir()
+    try fm.createDirectory(at: base.appendingPathComponent("Movies/Recorder/Screen grabs"), withIntermediateDirectories: true)
+    Library.moveLegacyFolders(home: base.appendingPathComponent("AS/Snatch Cam"), root: base.appendingPathComponent("Movies/Snatch Cam"))
+    #expect(fm.fileExists(atPath: base.appendingPathComponent("Movies/Recorder").path))
+    // Ours (project folders with takes/) moves.
+    base = tempDir()
+    try fm.createDirectory(at: base.appendingPathComponent("Movies/Recorder/Course/takes"), withIntermediateDirectories: true)
+    Library.moveLegacyFolders(home: base.appendingPathComponent("AS/Snatch Cam"), root: base.appendingPathComponent("Movies/Snatch Cam"))
+    #expect(fm.fileExists(atPath: base.appendingPathComponent("Movies/Snatch Cam/Course/takes").path))
+
+    // Stored paths follow, however often it runs, and `_` in the path is not a wildcard.
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let now = Date()
+    for (name, folder) in [("A", "/Users/w_b/Movies/Recorder/A"), ("B", "/Users/wxb/Movies/Recorder/B")] {
+        try lib.db.run("INSERT INTO projects (name, folder, scene, created) VALUES (?, ?, '{}', ?)", [name, folder, now])
+    }
+    for _ in 0..<2 { try lib.rewriteFolders(from: "/Users/w_b/Movies/Recorder", to: "/Users/w_b/Movies/Snatch Cam") }
+    #expect(try lib.projects().map(\.folder).sorted() == ["/Users/w_b/Movies/Snatch Cam/A", "/Users/wxb/Movies/Recorder/B"])
+}

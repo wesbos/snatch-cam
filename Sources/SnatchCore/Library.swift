@@ -45,20 +45,20 @@ public final class Library: @unchecked Sendable {
         let defaultRoot = fm.urls(for: .moviesDirectory, in: .userDomainMask)[0].appendingPathComponent("Snatch Cam")
         let home = home ?? env ?? defaultHome
         self.root = root ?? env?.appendingPathComponent("Projects") ?? defaultRoot
-        var movedRoot: (from: String, to: String)?
-        if home == defaultHome, self.root == defaultRoot { movedRoot = Self.moveLegacyFolders(home: home, root: self.root) }
+        let legacy = home == defaultHome && self.root == defaultRoot
+        if legacy { Self.moveLegacyFolders(home: home, root: self.root) }
         db = try Database(path: home.appendingPathComponent("snatch.sqlite").path)
         try Self.migrate(db)
-        if let m = movedRoot {
-            for table in ["projects", "takes"] {
-                _ = try db.run("UPDATE \(table) SET folder = ? || substr(folder, ?) WHERE folder LIKE ? || '/%'", [m.to, m.from.count + 1, m.from])
-            }
+        // On every launch, not only the one that moved the folder: if that launch failed before getting here, the
+        // stored paths would point at the old name for good.
+        let oldRoot = self.root.deletingLastPathComponent().appendingPathComponent("Recorder")
+        if legacy, !fm.fileExists(atPath: oldRoot.path), fm.fileExists(atPath: self.root.path) {
+            try rewriteFolders(from: oldRoot.path, to: self.root.path)
         }
     }
 
     /// The app was called "Recorder" before 0.2: move its library and projects to the new names, once.
-    /// Returns the old and new projects root when the projects folder moved, so stored paths can follow.
-    static func moveLegacyFolders(home: URL, root: URL) -> (from: String, to: String)? {
+    static func moveLegacyFolders(home: URL, root: URL) {
         let fm = FileManager.default
         let oldHome = home.deletingLastPathComponent().appendingPathComponent("Recorder")
         let oldRoot = root.deletingLastPathComponent().appendingPathComponent("Recorder")
@@ -68,10 +68,22 @@ public final class Library: @unchecked Sendable {
                 try? fm.moveItem(at: home.appendingPathComponent("recorder.sqlite" + ext), to: home.appendingPathComponent("snatch.sqlite" + ext))
             }
         }
-        if !fm.fileExists(atPath: root.path), fm.fileExists(atPath: oldRoot.path), (try? fm.moveItem(at: oldRoot, to: root)) != nil {
-            return (oldRoot.path, root.path)
+        // "Recorder" is a name anything could have used: only take the folder if it holds our projects.
+        let ours = ((try? fm.contentsOfDirectory(at: oldRoot, includingPropertiesForKeys: nil)) ?? []).contains {
+            fm.fileExists(atPath: $0.appendingPathComponent("project.json").path) || fm.fileExists(atPath: $0.appendingPathComponent("takes").path)
         }
-        return nil
+        if ours, !fm.fileExists(atPath: root.path) { try? fm.moveItem(at: oldRoot, to: root) }
+    }
+
+    /// Points stored project and take folders under `from` at `to`. Safe to repeat. (substr, not LIKE: `_` and `%`
+    /// in a path are ordinary characters. SQLite counts code points.)
+    func rewriteFolders(from: String, to: String) throws {
+        let n = from.unicodeScalars.count + 1
+        try db.transaction {
+            for table in ["projects", "takes"] {
+                try db.run("UPDATE OR IGNORE \(table) SET folder = ? || substr(folder, ?) WHERE substr(folder, 1, ?) = ?", [to, n, n, from + "/"])
+            }
+        }
     }
 
     /// Schema steps, in order. Each runs once, in its own transaction together with its version bump.
@@ -125,14 +137,35 @@ public final class Library: @unchecked Sendable {
 
     // MARK: Projects
 
+    /// The name is also the folder name: nothing that escapes the projects folder ("..", "a/b") or hides in it (".x").
+    /// Returned trimmed and in one Unicode form, so the same name typed two ways is the same name.
+    public static func validProjectName(_ name: String) throws -> String {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        guard !clean.isEmpty else { throw SnatchError.capture("a project needs a name") }
+        guard !clean.hasPrefix("."), !clean.contains("/"), !clean.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            throw SnatchError.capture("invalid project name \"\(clean)\": it can't start with a dot or contain /")
+        }
+        return clean
+    }
+
+    /// Whether two names (or paths) are the same to a Mac's file system: case and Unicode form don't matter.
+    static func same(_ a: String, _ b: String) -> Bool {
+        a.precomposedStringWithCanonicalMapping.caseInsensitiveCompare(b.precomposedStringWithCanonicalMapping) == .orderedSame
+    }
+
     public func createProject(name: String, folder: URL? = nil) throws -> Project {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !clean.contains("/") else { throw SnatchError.capture("invalid project name") }
-        if try project(named: clean) != nil { throw SnatchError.capture("project \"\(clean)\" already exists") }
-        let dir = folder ?? projectsFolder.appendingPathComponent(clean)
+        let clean = try Self.validProjectName(name)
+        let dir = (folder ?? projectsFolder.appendingPathComponent(clean)).standardizedFileURL
+        let all = try projects()
+        if all.contains(where: { Self.same($0.name, clean) }) { throw SnatchError.capture("project \"\(clean)\" already exists") }
+        if let other = all.first(where: { Self.same(URL(fileURLWithPath: $0.folder).standardizedFileURL.path, dir.path) }) {
+            throw SnatchError.capture("\(dir.path) is already the folder of project \"\(other.name)\"")
+        }
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("takes"), withIntermediateDirectories: true)
-        // A new project starts from the current project's scene, so devices carry over.
-        let scene = (try? currentProject())?.scene ?? Scene()
+        // A folder that already holds a project (its index was lost, or it came from another Mac) keeps its own scene
+        // and gets its takes back. Otherwise a new project starts from the current one's scene, so devices carry over.
+        let existing = Self.readProjectFile(dir)
+        let scene = existing?.scene ?? (try? currentProject())?.scene ?? Scene()
         // The row and "current" together: a failure between them would leave a project that was never switched to.
         let id = try db.transaction {
             let id = try db.run("INSERT INTO projects (name, folder, scene, created, last_used) VALUES (?, ?, ?, ?, ?)",
@@ -142,7 +175,16 @@ public final class Library: @unchecked Sendable {
         }
         let p = try project(id: Int(id))!
         try writeProjectFile(p)
+        if existing != nil { _ = try? rescan(project: p) }
         return p
+    }
+
+    /// Adds a project folder that is already on disk (after a lost database, or copied from another Mac): its name and
+    /// scene come from project.json, its takes from their take.json files.
+    public func openProject(folder: URL) throws -> Project {
+        let dir = folder.standardizedFileURL
+        guard let file = Self.readProjectFile(dir) else { throw SnatchError.notFound("no readable project.json in \(dir.path)") }
+        return try createProject(name: file.name, folder: dir)
     }
 
     public func projects() throws -> [Project] {
@@ -154,7 +196,7 @@ public final class Library: @unchecked Sendable {
     }
 
     public func project(named name: String) throws -> Project? {
-        try db.query("SELECT * FROM projects WHERE name = ? COLLATE NOCASE", [name]).first.map(projectFrom)
+        try projects().first { Self.same($0.name, name) }
     }
 
     /// Exact name, then unique prefix, then unique substring (case-insensitive): fast switching from CLI/MCP.
@@ -185,28 +227,58 @@ public final class Library: @unchecked Sendable {
         if let p = try project(id: id) { try writeProjectFile(p) }
     }
 
+    private struct ProjectFile: Codable { var name: String; var scene: Scene }
+
     private func writeProjectFile(_ p: Project) throws {
-        struct File: Codable { var name: String; var scene: Scene }
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try enc.encode(File(name: p.name, scene: p.scene)).write(to: URL(fileURLWithPath: p.folder).appendingPathComponent("project.json"), options: .atomic)
+        try enc.encode(ProjectFile(name: p.name, scene: p.scene)).write(to: URL(fileURLWithPath: p.folder).appendingPathComponent("project.json"), options: .atomic)
     }
 
-    private func projectFrom(_ r: Database.Row) throws -> Project {
-        Project(id: r["id"]!.int!, name: r["name"]!.text!, folder: r["folder"]!.text!,
-                scene: try JSONDecoder().decode(Scene.self, from: Data(r["scene"]!.text!.utf8)),
-                lastUsed: r["last_used"]?.double.map { Date(timeIntervalSince1970: $0) })
+    private static func readProjectFile(_ folder: URL) -> ProjectFile? {
+        (try? Data(contentsOf: folder.appendingPathComponent("project.json"))).flatMap { try? JSONDecoder().decode(ProjectFile.self, from: $0) }
+    }
+
+    private func projectFrom(_ r: Database.Row) -> Project {
+        let folder = r["folder"]!.text!
+        // One scene this build can't read (written by a newer one, or damaged) must not hide every project: use the
+        // copy in the folder's project.json, else an empty scene.
+        let scene = (try? JSONDecoder().decode(Scene.self, from: Data(r["scene"]!.text!.utf8)))
+            ?? Self.readProjectFile(URL(fileURLWithPath: folder))?.scene ?? Scene()
+        return Project(id: r["id"]!.int!, name: r["name"]!.text!, folder: folder, scene: scene,
+                       lastUsed: r["last_used"]?.double.map { Date(timeIntervalSince1970: $0) })
     }
 
     // MARK: Takes
 
-    /// Reserves the next take number and its folder ("007 2026-12-08 14.22.10").
+    /// Reserves the next take number and names its folder ("007 2026-12-08 14.22.10"). The number is claimed on disk
+    /// with a hidden marker created exclusively, so the app and `snatch record` starting together get different ones.
     public func newTakeFolder(in p: Project, at date: Date = Date()) throws -> (number: Int, folder: URL) {
         let fm = FileManager.default
         try fm.createDirectory(at: p.takesFolder, withIntermediateDirectories: true)
-        // Highest number in the DB or on disk, so a take copied in by hand never gets overwritten.
+        // Highest number in the DB or on disk, so a take copied in by hand never gets overwritten. Only folders
+        // count: "2026 notes.txt" in takes/ is not take 2026.
         let dbMax = try db.query("SELECT MAX(number) AS n FROM takes WHERE project_id = ?", [p.id]).first?["n"]?.int ?? 0
-        let diskMax = ((try? fm.contentsOfDirectory(atPath: p.takesFolder.path)) ?? []).compactMap(Self.takeNumber).max() ?? 0
-        let n = max(dbMax, diskMax) + 1
+        let names = (try? fm.contentsOfDirectory(atPath: p.takesFolder.path)) ?? []
+        let diskMax = names.filter { (try? p.takesFolder.appendingPathComponent($0).resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+            .compactMap(Self.takeNumber).max() ?? 0
+        var n = max(dbMax, diskMax) + 1
+        func marker(_ k: Int) -> URL { p.takesFolder.appendingPathComponent(".take-\(k)") }
+        // Markers for numbers that have a take by now have done their job.
+        for name in names where name.hasPrefix(".take-") { if let k = Int(name.dropFirst(6)), k < n { try? fm.removeItem(at: marker(k)) } }
+        while true {
+            let fd = open(marker(n).path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+            if fd >= 0 {
+                _ = "\(getpid())".withCString { write(fd, $0, strlen($0)) }
+                close(fd)
+                break
+            }
+            guard errno == EEXIST else { throw SnatchError.writer("can't reserve take \(n) in \(p.takesFolder.path): \(String(cString: strerror(errno)))") }
+            // Claimed, but no folder yet. A start that failed (ours, or a process that is gone) leaves its marker:
+            // reuse the number instead of skipping one each time. A live process is about to use it: take the next.
+            let owner = (try? String(contentsOf: marker(n), encoding: .utf8)).flatMap { Int32($0) } ?? 0
+            if owner == getpid() || owner <= 0 || (kill(owner, 0) != 0 && errno == ESRCH) { break }
+            n += 1
+        }
         let df = DateFormatter(); df.locale = Locale(identifier: "en_US_POSIX"); df.dateFormat = "yyyy-MM-dd HH.mm.ss"
         return (n, p.takesFolder.appendingPathComponent(String(format: "%03d ", n) + df.string(from: date)))
     }
