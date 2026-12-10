@@ -41,11 +41,16 @@ public final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @u
     /// The newest frame (for previews). Safe from any thread.
     public var latestFrame: CVPixelBuffer? { _latestPublic.value }
     public var stats: ScreenCaptureStats { _stats.value }
-    public var onError: ((Error) -> Void)?
-    public private(set) var firstFrameAt: CMTime?
+    private let _failure = Locked<String?>(nil)
+    /// Why the stream stopped on its own ("Stop sharing" in the menu bar, the display unplugged or asleep). From
+    /// then on the pacer can only repeat the last picture.
+    public var failure: String? { _failure.value }
+    private let _firstFrameAt = Locked<CMTime?>(nil)
+    public var firstFrameAt: CMTime? { _firstFrameAt.value }
+    /// Set while we stop the stream ourselves, so that is not mistaken for a failure.
+    private let stopping = Locked(false)
 
     let tenBit: Bool
-    public var captureFPS: Int32?
     public init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int32 = 60, ntsc: Bool = false, tenBit: Bool = true) {
         self.displayID = displayID; self.width = width; self.height = height; self.fps = fps; self.tenBit = tenBit
         frameDuration = ntsc ? CMTime(value: 1001, timescale: fps * 1000) : CMTime(value: 1, timescale: fps)
@@ -60,8 +65,7 @@ public final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let cfg = SCStreamConfiguration()
         cfg.width = width
         cfg.height = height
-        // captureFPS > fps (e.g. 60 for a 30 fps file) gives each slot the newest frame, at extra GPU cost.
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: max(fps, captureFPS ?? fps))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: fps)
         cfg.pixelFormat = tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         cfg.colorSpaceName = CGColorSpace.itur_709
@@ -100,7 +104,7 @@ public final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @u
               SCFrameStatus(rawValue: raw) == .complete,
               let pb = sb.imageBuffer else { return }
         _stats.mutate { $0.framesDelivered += 1 }
-        if firstFrameAt == nil { firstFrameAt = HostClock.now() }
+        _firstFrameAt.mutate { if $0 == nil { $0 = HostClock.now() } }
         let frame = copyOut(pb) ?? pb
         _latestPublic.mutate { $0 = frame }
         // Slots strictly before this frame's time get the previous image.
@@ -153,8 +157,18 @@ public final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @u
         }
     }
 
+    /// Stops writing without stopping the stream (a take that failed to start: monitoring carries on).
+    public func detach() {
+        queue.sync {
+            timer?.cancel(); timer = nil
+            sink = nil; origin = nil
+            lastEmitted = nil
+        }
+    }
+
     /// Stops writing at `end` (filling any remaining slots) and stops the stream.
     public func stop(at end: CMTime) async {
+        stopping.mutate { $0 = true }
         queue.sync {
             emit(upTo: end - CMTime(value: 1, timescale: 1_000_000))
             timer?.cancel(); timer = nil
@@ -169,6 +183,10 @@ public final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @u
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        onError?(error)
+        guard !stopping.value else { return }
+        let ns = error as NSError
+        // -3817: the user chose "Stop sharing" in the menu bar.
+        let why = ns.domain == SCStreamErrorDomain && ns.code == -3817 ? "screen sharing was stopped from the menu bar" : "screen capture stopped (\(ns.localizedDescription))"
+        _failure.mutate { if $0 == nil { $0 = why } }
     }
 }

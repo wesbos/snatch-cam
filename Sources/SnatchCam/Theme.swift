@@ -116,6 +116,27 @@ struct MaybeScroll<Content: View>: View {
     }
 }
 
+// MARK: - Cursors
+
+extension View {
+    /// Shows `cursor` while the pointer is over the view. `NSCursor.push()` and `pop()` straight from `.onHover`
+    /// go out of step when the view goes away under the pointer (no exit is sent), and the cursor then sticks.
+    func hoverCursor(_ cursor: NSCursor) -> some View { modifier(HoverCursor(cursor: cursor)) }
+}
+
+private struct HoverCursor: ViewModifier {
+    let cursor: NSCursor
+    @State private var pushed = false
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                if inside, !pushed { cursor.push(); pushed = true } else if !inside { release() }
+            }
+            .onDisappear(perform: release)
+    }
+    private func release() { if pushed { NSCursor.pop(); pushed = false } }
+}
+
 // MARK: - Tooltips
 
 extension View {
@@ -218,4 +239,11 @@ final class Tooltip {
         p.setFrame(NSRect(origin: origin, size: box.frame.size), display: true)
         p.orderFront(nil)
     }
+}
+
+/// Carries a value the compiler cannot check to another thread, for values that are safe there (pixel buffers and
+/// images handed over, not shared).
+struct Unchecked<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
 }

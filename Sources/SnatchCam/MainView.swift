@@ -7,6 +7,11 @@ struct MainView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
+    @State private var windowHeight: CGFloat = 0
+
+    /// The tallest the drawer may be in this window: the header, footer and a strip of previews stay. The saved
+    /// height is the user's choice and is kept; a small window only shows less of it.
+    var drawerLimit: Double { windowHeight > 0 ? max(220, Double(windowHeight) - 38 - 64 - 9 - 180) : 900 }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -16,23 +21,30 @@ struct MainView: View {
                 VStack(spacing: 0) {
                     Previews(model: model)
                     if !model.cards.isEmpty { CardBanner(model: model) }
+                    // Its own bar: "Take 003 saved" must not cover it. Closing it hides the text, not the problem.
+                    if let err = model.monitorErrorShown, !model.recording {
+                        MessageBar(text: "Previews and meters are off: \(err)", problems: [], warning: true,
+                                   retry: model.permissionsMissing ? nil : { model.retryMonitoring() }) { model.monitorErrorDismissed = err }
+                    }
                     if let msg = model.message { MessageBar(text: msg, problems: model.lastProblems) { model.message = nil } }
-                    else if let err = model.monitorError, !model.recording { MessageBar(text: err, problems: []) { model.monitorError = nil } }
                 }
             }
             if model.takesPlacement == .drawer {
-                DrawerHandle(height: $model.drawerHeight)
-                TakesView(model: model, placement: .drawer).frame(height: model.drawerHeight)
+                DrawerHandle(height: $model.drawerHeight, limit: drawerLimit)
+                TakesView(model: model, placement: .drawer).frame(height: min(model.drawerHeight, drawerLimit))
             }
             Footer(model: model)
         }
         .background(Theme.bg)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
         .ignoresSafeArea(.container, edges: .top)   // the header is the title bar
         .onChange(of: model.takesPlacement) { old, new in
             if new == .window { openWindow(id: "takes"); model.takesPrefersWindow = true }
             if new == .drawer { model.takesPrefersWindow = false }
             if old == .window && new != .window { dismissWindow(id: "takes") }
         }
+        .onAppear { model.mainWindowOpen = true }
+        .onDisappear { model.mainWindowOpen = false }
         .task {
             let a = CommandLine.arguments
             if let i = a.firstIndex(of: "--open"), i + 1 < a.count, a[i + 1] == "settings" { openSettings() }
@@ -177,7 +189,7 @@ struct SourceRow: View {
                     // The file it records to, once armed (several of a kind are told apart by this).
                     if let o = output {
                         Text(o.name + (o.isVideo ? ".mov" : ".wav")).font(Theme.mono(10)).foregroundStyle(Theme.faint).lineLimit(1)
-                        if o.isAudio { LevelBar(dbfs: model.meters[o.name], height: 2).padding(.top, 3).padding(.bottom, 2) }
+                        if o.isAudio { MeterBar(model: model, name: o.name, height: 2).padding(.top, 3).padding(.bottom, 2) }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -186,14 +198,19 @@ struct SourceRow: View {
                         .tooltip("Device moved; found again by \(tier == .vendorModel ? "model" : "name")")
                 }
                 Text(spec).font(Theme.mono(11)).foregroundStyle(Theme.muted)
-                if let o = output, (hover || showSettings) && !model.recording {
-                    Button { showSettings = true } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.muted)
-                            .frame(width: 22, height: 22).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .tooltip("\(source.name) settings")
-                    .popover(isPresented: $showSettings, arrowEdge: .trailing) { SourceSettings(model: model, key: o.key) }
+                // Always there (only brighter under the pointer): a control that exists only on hover cannot be reached
+                // from the keyboard or by VoiceOver.
+                if let o = output, !model.recording {
+                    Button { showSettings = true } label: { more }
+                        .buttonStyle(.plain)
+                        .tooltip("\(source.name) settings")
+                        .accessibilityLabel("\(shortName) settings")
+                        .popover(isPresented: $showSettings, arrowEdge: .trailing) { SourceSettings(model: model, key: o.key) }
+                } else if output == nil {
+                    Menu { Button("Hide \(shortName)") { model.setHidden(source, true) } } label: { more }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .tooltip("More for \(source.name)")
+                        .accessibilityLabel("More for \(shortName)")
                 }
             }
             .frame(minHeight: 32)
@@ -211,6 +228,11 @@ struct SourceRow: View {
         .background(RoundedRectangle(cornerRadius: 6).fill(hover ? Theme.rowHover : .clear))
         .padding(.horizontal, 6)
         .onHover { hover = $0 }
+    }
+
+    var more: some View {
+        Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).foregroundStyle(hover || showSettings ? Theme.muted : Theme.faint)
+            .frame(width: 22, height: 22).contentShape(Rectangle())
     }
 
     var shortName: String { Self.shortName(source) }
@@ -296,7 +318,7 @@ struct Previews: View {
                     HStack(spacing: 10) {
                         Image(systemName: "mic.slash.fill").font(.system(size: 16, weight: .semibold))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(m.device) (\(m.name)) hasn't heard anything since this take started").font(Theme.ui(13, .semibold))
+                            Text("\(m.device) (\(m.name)) hasn't heard anything yet").font(Theme.ui(13, .semibold))
                             Text("Wrong mic, muted, or gain down?").font(Theme.ui(11))
                         }
                     }
@@ -305,6 +327,7 @@ struct Previews: View {
                     .background(RoundedRectangle(cornerRadius: 10).fill(Theme.red))
                     .padding(.top, 12)
                     .allowsHitTesting(false)
+                    .accessibilityElement(children: .combine)
                 }
             }
             .overlay {
@@ -318,6 +341,8 @@ struct Previews: View {
                     .padding(40)
                     .background(RoundedRectangle(cornerRadius: 24).fill(Color.black.opacity(0.55)))
                     .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(c > 0.9 ? "Recording starts in \(Int(c.rounded(.up)))" : "Recording starts")
                 }
             }
     }
@@ -374,13 +399,8 @@ struct PreviewTile: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 10).fill(Theme.tile)
-            if visible, let img = model.frames[key] {
-                Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit)
-                    .overlay { if isCamera { GridOverlay(mode: model.grid) } }
-            } else if !visible {
+            if visible { TilePicture(model: model, key: key, isCamera: isCamera) } else {
                 Image(systemName: "eye.slash").font(.system(size: 26, weight: .light)).foregroundStyle(Theme.faint).accessibilityLabel("Preview off")
-            } else {
-                ProgressView().controlSize(.small)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -404,6 +424,7 @@ struct PreviewTile: View {
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .tooltip("Overlay: \(model.grid.title)")
+                    .accessibilityLabel("Preview overlay").accessibilityValue(model.grid.title)
                 }
                 IconButton(symbol: model.previewOff.contains(key) ? "eye.slash" : "eye", label: "Preview", tint: Theme.chipText) {
                     if model.previewOff.contains(key) { model.previewOff.remove(key) } else { model.previewOff.insert(key) }
@@ -433,7 +454,8 @@ struct PreviewTile: View {
             let cam = model.resolved[o.key]?.source
             return "\(cam.map { SourceRow.resolution(Self.longEdge($0.detail)) } ?? "") · \(codec)"
         }
-        let size = o.size.map { "\($0[0])×\($0[1])" } ?? (o.maxLongEdge.map { "≤\($0)" } ?? "native")
+        // A stored size of the wrong length is ignored (as the encoder does), not indexed.
+        let size = o.size.flatMap { $0.count == 2 ? "\($0[0])×\($0[1])" : nil } ?? (o.maxLongEdge.map { "≤\($0)" } ?? "native")
         return "\(size) · \(o.fps) · \(codec)"
     }
 
@@ -441,6 +463,31 @@ struct PreviewTile: View {
         let n = detail.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
         return n.count >= 2 ? max(n[0], n[1]) : 0
     }
+}
+
+/// The live picture in a tile. Its own view: a new frame (12 a second) redraws this and not the tile's chips, menu
+/// and border.
+struct TilePicture: View {
+    let model: AppModel
+    let key: String
+    let isCamera: Bool
+    var body: some View {
+        if let img = model.frames[key] {
+            Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit)
+                .overlay { if isCamera { GridOverlay(mode: model.grid) } }
+        } else {
+            ProgressView().controlSize(.small)
+        }
+    }
+}
+
+/// A live level bar. Its own view for the same reason: the meters change 12 times a second, the row or footer
+/// around the bar does not.
+struct MeterBar: View {
+    let model: AppModel
+    let name: String
+    var height: CGFloat = 4
+    var body: some View { LevelBar(dbfs: model.meters[name], height: height) }
 }
 
 struct GridOverlay: View {
@@ -509,7 +556,7 @@ struct Footer: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.busy || model.project == nil || model.scene.isEmpty)
-                .tooltip(model.live ? "Stop recording ⌥⌘R" : model.recording ? "Cancel before it starts ⌥⌘R" : "Start recording ⌥⌘R")
+                .tooltip((model.live ? "Stop recording" : model.recording ? "Cancel before it starts" : "Start recording") + (model.hotKeyWorks ? " ⌥⌘R" : ""))
                 .accessibilityLabel(model.recording ? "Stop recording" : "Start recording")
                 Group {
                     if model.stopping {
@@ -581,7 +628,7 @@ struct Footer: View {
             Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Theme.muted).frame(width: 14)
             Text(label).font(Theme.ui(11)).foregroundStyle(model.unheardMics.contains { $0.name == name } ? Theme.amber : Theme.chipText)
                 .lineLimit(1).truncationMode(.tail).frame(width: 96, alignment: .leading)
-            LevelBar(dbfs: model.meters[name])
+            MeterBar(model: model, name: name)
         }
     }
 
@@ -596,7 +643,19 @@ struct Footer: View {
             stat("exclamationmark.triangle", "\(warnings.count)", tip: warnings.joined(separator: "\n"), color: Theme.amber)
         } else if model.recording {
             let dropped = model.health?.video.map(\.dropped).reduce(0, +) ?? 0
-            stat("checkmark.circle", "\(dropped) drop", tip: "No dropped frames, encoders keeping up", color: dropped == 0 ? Theme.green : Theme.red)
+            stat(dropped == 0 ? "checkmark.circle" : "exclamationmark.circle", "\(dropped) drop",
+                 tip: dropped == 0 ? "No dropped frames, encoders keeping up" : "\(dropped) frame\(dropped == 1 ? "" : "s") dropped in this take so far (each file's count is on its preview tile)",
+                 color: dropped == 0 ? Theme.green : Theme.red)
+        } else if model.permissionsMissing {
+            stat("lock.shield", "Not allowed", tip: "\(model.missingPermissions.map(\.title).joined(separator: ", ")) not allowed: open Permissions (shield icon or File › Permissions…)", color: Theme.amber)
+        } else if let err = model.monitorError {
+            stat("exclamationmark.triangle", "Not monitoring", tip: "Previews and meters are off; Record will try to open the devices itself.\n\(err)", color: Theme.amber)
+        } else if model.scene.isEmpty {
+            stat("circle.dashed", "No sources", tip: "Arm a display, camera or microphone on the left")
+        } else if !model.awayOutputs.isEmpty {
+            let away = model.awayOutputs
+            stat("exclamationmark.triangle", "\(away.count) away",
+                 tip: "Not connected, so not recorded until \(away.count == 1 ? "it is" : "they are") back:\n" + away.map { "  \($0.name) (\($0.source.name))" }.joined(separator: "\n"), color: Theme.amber)
         } else {
             stat("checkmark.circle", "Ready", tip: "All sources matched", color: Theme.green)
         }
@@ -606,12 +665,14 @@ struct Footer: View {
 struct MessageBar: View {
     let text: String
     let problems: [String]
+    var warning = false
+    var retry: (() -> Void)? = nil
     let dismiss: () -> Void
     @State private var copied = false
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: problems.isEmpty ? "info.circle" : "exclamationmark.triangle")
-                .foregroundStyle(problems.isEmpty ? Theme.muted : Theme.amber)
+            Image(systemName: problems.isEmpty && !warning ? "info.circle" : "exclamationmark.triangle")
+                .foregroundStyle(problems.isEmpty && !warning ? Theme.muted : Theme.amber)
             VStack(alignment: .leading, spacing: 3) {
                 Text(text).font(Theme.ui(12))
                 ForEach(problems.prefix(4), id: \.self) { Text($0).font(Theme.ui(11)).foregroundStyle(Theme.muted) }
@@ -621,6 +682,7 @@ struct MessageBar: View {
             }
             .textSelection(.enabled)
             Spacer()
+            if let retry { Button("Retry", action: retry).controlSize(.small) }
             IconButton(symbol: copied ? "checkmark" : "doc.on.doc", label: copied ? "Copied" : "Copy to clipboard", action: copy)
             IconButton(symbol: "xmark", label: "Dismiss", action: dismiss)
         }
@@ -647,6 +709,8 @@ struct MessageBar: View {
 /// Drag to resize the takes drawer.
 struct DrawerHandle: View {
     @Binding var height: Double
+    /// What fits in the window now.
+    var limit: Double = 900
     @State private var start: Double?
     var body: some View {
         ZStack {
@@ -656,11 +720,12 @@ struct DrawerHandle: View {
         .frame(height: 9).frame(maxWidth: .infinity)
         .background(Theme.panel)
         .contentShape(Rectangle())
-        .onHover { $0 ? NSCursor.resizeUpDown.push() : NSCursor.pop() }
+        .hoverCursor(.resizeUpDown)
         .gesture(DragGesture(coordinateSpace: .global)
             .onChanged { g in
-                if start == nil { start = height }
-                height = min(900, max(220, (start ?? height) - g.translation.height))
+                // From the height on screen, which a small window may have made less than the saved one.
+                if start == nil { start = min(height, limit) }
+                height = min(900, limit, max(220, (start ?? height) - g.translation.height))
             }
             .onEnded { _ in start = nil })
         .tooltip("Drag to resize")
@@ -684,6 +749,7 @@ struct ProjectTabs: View {
             }
             .buttonStyle(.plain)
             .tooltip("Open or create a project ⌘P")
+            .accessibilityLabel("Open or create a project")
             .popover(isPresented: $model.showProjects, arrowEdge: .bottom) { ProjectSwitcher(model: model) }
             // ⌘1…⌘9
             ForEach(0..<9, id: \.self) { i in
@@ -698,9 +764,18 @@ struct ProjectTabs: View {
         let current = p.id == model.project?.id
         let recordingHere = current && model.recording
         return HStack(spacing: 6) {
-            if recordingHere { Circle().fill(model.live ? Theme.red : Theme.amber).frame(width: 6, height: 6) }
-            Text(p.name.count > 28 ? p.name.prefix(27) + "…" : p.name).font(Theme.ui(12, current ? .medium : .regular)).lineLimit(1)
-                .foregroundStyle(current ? Theme.text : Theme.muted)
+            // A button, so the tab can take keyboard focus and VoiceOver knows which one is current.
+            Button { if !current { model.switchProject(p) } } label: {
+                HStack(spacing: 6) {
+                    if recordingHere { Circle().fill(model.live ? Theme.red : Theme.amber).frame(width: 6, height: 6) }
+                    Text(p.name.count > 28 ? p.name.prefix(27) + "…" : p.name).font(Theme.ui(12, current ? .medium : .regular)).lineLimit(1)
+                        .foregroundStyle(current ? Theme.text : Theme.muted)
+                }
+                .padding(.leading, 12).frame(height: 38).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Project \(p.name)").accessibilityValue(recordingHere ? "recording" : "")
+            .accessibilityAddTraits(current ? .isSelected : [])
             Button { model.closeTab(p.id) } label: {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.muted)
                     .frame(width: 16, height: 16)
@@ -710,8 +785,9 @@ struct ProjectTabs: View {
             .opacity(model.openProjectIDs.count > 1 && (hover == p.id || current) ? 1 : 0)
             .disabled(recordingHere || model.openProjectIDs.count < 2)
             .tooltip("Close tab (the project stays on disk)")
+            .accessibilityLabel("Close tab \(p.name)")
         }
-        .padding(.leading, 12).padding(.trailing, 6)
+        .padding(.trailing, 6)
         .frame(height: 38)
         .fixedSize()
         .background(current ? Theme.bg : (hover == p.id ? Theme.rowHover : Theme.panel))

@@ -5,6 +5,7 @@ import SQLite3
 public final class Database: @unchecked Sendable {
     private var db: OpaquePointer?
     private let lock = NSRecursiveLock()
+    private var depth = 0
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     public enum Value: Sendable, Equatable {
@@ -72,15 +73,20 @@ public final class Database: @unchecked Sendable {
         return rows
     }
 
+    /// Runs `f` in one write transaction (all or nothing). Nested calls join the outer transaction.
     public func transaction<T>(_ f: () throws -> T) throws -> T {
         lock.lock(); defer { lock.unlock() }
+        if depth > 0 { return try f() }
+        // IMMEDIATE: take the write lock now, so what `f` reads can't change under it (another process waits).
         try exec("BEGIN IMMEDIATE")
+        depth += 1; defer { depth -= 1 }
         do { let r = try f(); try exec("COMMIT"); return r } catch { try? exec("ROLLBACK"); throw error }
     }
 
-    public var userVersion: Int {
-        let v = try? query("PRAGMA user_version").first?["user_version"]?.int
-        return (v ?? nil) ?? 0
+    /// Throws when the read fails: treating that as version 0 would re-run every migration.
+    public func userVersion() throws -> Int {
+        guard let v = try query("PRAGMA user_version").first?["user_version"]?.int else { throw SnatchError.writer("sql: can't read the schema version") }
+        return v
     }
 
     private func prepare(_ sql: String, _ params: [Any?]) throws -> OpaquePointer? {

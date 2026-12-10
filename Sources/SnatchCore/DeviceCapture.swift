@@ -35,8 +35,25 @@ public final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var corrector: DriftCorrector?
     public var micDrift: DriftStats? { audioQueue.sync { corrector?.stats } }
 
-    public private(set) var firstVideoAt: CMTime?
-    public private(set) var firstAudioAt: CMTime?
+    /// When samples arrived, on the host clock. Written on the capture queues, read from anywhere.
+    public struct Activity: Sendable {
+        public var firstVideoAt: CMTime?
+        public var lastVideoAt: CMTime?
+        /// Timestamp of the newest camera frame.
+        public var lastVideoPTS: CMTime?
+        public var firstAudioAt: CMTime?
+        public var lastAudioAt: CMTime?
+        /// Where the corrected mic stream handed to the sinks ends.
+        public var lastAudioEnd: CMTime?
+    }
+    private let _activity = Locked(Activity())
+    public var activity: Activity { _activity.value }
+    public var firstVideoAt: CMTime? { activity.firstVideoAt }
+    public var firstAudioAt: CMTime? { activity.firstAudioAt }
+    private let _failure = Locked<String?>(nil)
+    /// Why the device stopped on its own (unplugged, taken by another app, a session error), once it has.
+    public var failure: String? { _failure.value }
+    private var observers: [NSObjectProtocol] = []
     private let lock = NSLock()
     private var videoSink: ((CVPixelBuffer, CMTime) -> Void)?
     private var audioSink: ((CMSampleBuffer) -> Void)?
@@ -68,12 +85,21 @@ public final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBuffer
         if let cameraID {
             guard let d = AVCaptureDevice(uniqueID: cameraID) else { throw SnatchError.notFound("camera \(cameraID)") }
             camera = d
-            var cs = CameraStats()
-            try Self.selectBestFormat(d, stats: &cs)
-            _camera.mutate { $0 = cs }
             let input = try AVCaptureDeviceInput(device: d)
             guard session.canAddInput(input) else { throw SnatchError.capture("cannot add camera input") }
             session.addInput(input)
+            // Choose the format once the device is in the session: a format set before that can be replaced by the
+            // session's preset. Then read back what the device really runs at; the writer is sized from it.
+            var cs = CameraStats()
+            try Self.selectBestFormat(d, stats: &cs)
+            let dims = CMVideoFormatDescriptionGetDimensions(d.activeFormat.formatDescription)
+            cs.width = Int(dims.width); cs.height = Int(dims.height)
+            let frame = d.activeVideoMinFrameDuration
+            if frame.isValid, frame.value > 0 { cs.fps = Double(frame.timescale) / Double(frame.value) }
+            guard cs.fps >= 1, cs.width > 0, cs.height > 0 else {
+                throw SnatchError.capture("\(d.localizedName) reports no usable format (\(cs.width)×\(cs.height) at \(cs.fps) fps)")
+            }
+            _camera.mutate { $0 = cs }
             videoOut.alwaysDiscardsLateVideoFrames = false
             videoOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
             videoOut.setSampleBufferDelegate(self, queue: videoQueue)
@@ -123,7 +149,9 @@ public final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBuffer
         guard let best else { return }
         try d.lockForConfiguration()
         d.activeFormat = best
-        if let range = best.videoSupportedFrameRateRanges.filter({ $0.maxFrameRate <= 60.01 }).max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
+        // The fastest rate up to 60; a format that only runs faster (a 120 fps-only mode) uses its slowest range.
+        let ranges = best.videoSupportedFrameRateRanges
+        if let range = ranges.filter({ $0.maxFrameRate <= 60.01 }).max(by: { $0.maxFrameRate < $1.maxFrameRate }) ?? ranges.min(by: { $0.maxFrameRate < $1.maxFrameRate }) {
             d.activeVideoMinFrameDuration = range.minFrameDuration
             d.activeVideoMaxFrameDuration = range.minFrameDuration
             stats.fps = range.maxFrameRate
@@ -133,12 +161,42 @@ public final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBuffer
         stats.width = Int(dims.width); stats.height = Int(dims.height)
     }
 
-    public func start() { session.startRunning() }
+    public func start() {
+        observe()
+        session.startRunning()
+    }
+
     public func stop() {
+        // Our own stop is not a failure: stop listening first.
+        let nc = NotificationCenter.default
+        lock.lock(); let obs = observers; observers = []; lock.unlock()
+        obs.forEach { nc.removeObserver($0) }
         _latestFrame.mutate { $0 = nil }
         setSinks(video: nil, audio: nil)
         session.stopRunning()
     }
+
+    /// A device that dies mid-take just stops calling the delegate. These are the only signs of it.
+    private func observe() {
+        let nc = NotificationCenter.default
+        var obs: [NSObjectProtocol] = []
+        obs.append(nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] n in
+            let e = n.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            self?.fail("capture stopped (\(e?.localizedDescription ?? "runtime error"))")
+        })
+        obs.append(nc.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: nil) { [weak self] _ in
+            self?.fail("capture was interrupted (another app took the device?)")
+        })
+        for d in [camera, mic].compactMap({ $0 }) {
+            let name = d.localizedName
+            obs.append(nc.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: d, queue: nil) { [weak self] _ in
+                self?.fail("\(name) was disconnected")
+            })
+        }
+        lock.lock(); observers = obs; lock.unlock()
+    }
+
+    private func fail(_ why: String) { _failure.mutate { if $0 == nil { $0 = why } } }
 
     public func setSinks(video: ((CVPixelBuffer, CMTime) -> Void)?, audio: ((CMSampleBuffer) -> Void)?) {
         lock.lock(); videoSink = video; audioSink = audio; lock.unlock()
@@ -151,13 +209,21 @@ public final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
     public func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === videoOut {
-            _camera.mutate { $0.framesDelivered += 1 }
+            let size = sb.imageBuffer.map { (CVPixelBufferGetWidth($0), CVPixelBufferGetHeight($0)) }
+            _camera.mutate { s in
+                s.framesDelivered += 1
+                // The format chosen at setup is what was asked for; the frames are what the camera really sends (a
+                // session preset or another app sharing the device can change it). The take's movie is sized from this.
+                if let (w, h) = size, w > 0, h > 0, w != s.width || h != s.height { s.width = w; s.height = h }
+            }
             if let pb = sb.imageBuffer { _latestFrame.mutate { $0 = pb } }
-            if firstVideoAt == nil { firstVideoAt = HostClock.now() }
+            let now = HostClock.now(), pts = toHost(sb.presentationTimeStamp)
+            _activity.mutate { if $0.firstVideoAt == nil { $0.firstVideoAt = now }; $0.lastVideoAt = now; $0.lastVideoPTS = pts }
             lock.lock(); let sink = videoSink; lock.unlock()
-            if let sink, let pb = sb.imageBuffer { sink(pb, toHost(sb.presentationTimeStamp)) }
+            if let sink, let pb = sb.imageBuffer { sink(pb, pts) }
         } else {
-            if firstAudioAt == nil { firstAudioAt = HostClock.now() }
+            let now = HostClock.now()
+            _activity.mutate { if $0.firstAudioAt == nil { $0.firstAudioAt = now }; $0.lastAudioAt = now }
             let host = toHost(sb.presentationTimeStamp)
             var input = sb
             if host != sb.presentationTimeStamp {
@@ -167,9 +233,14 @@ public final class DeviceCapture: NSObject, AVCaptureVideoDataOutputSampleBuffer
                       let out else { return }
                 input = out
             }
-            guard let corrected = corrector?.process(input) else { return }
+            guard let corrected = corrector?.process(input) else {
+                if corrector?.unsupportedFormat == true { fail("delivers audio in a format that cannot be read") }
+                return
+            }
+            let end = corrected.presentationTimeStamp + CMTime(value: CMTimeValue(CMSampleBufferGetNumSamples(corrected)), timescale: 48_000)
             lock.lock(); let sink = audioSink; lock.unlock()
             sink?(corrected)
+            _activity.mutate { $0.lastAudioEnd = end }
         }
     }
 

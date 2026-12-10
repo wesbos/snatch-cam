@@ -17,7 +17,124 @@ func fail(_ msg: String) -> Never {
     FileHandle.standardError.write(Data("error: \(msg)\n".utf8)); exit(1)
 }
 
+/// A secret from standard input: one line when piped (`pbpaste | snatch config key openai --stdin`), else typed
+/// at a prompt with echo off. Never an argument, which would sit in the shell history and in `ps`.
+func readSecret(prompt: String) -> String {
+    guard isatty(STDIN_FILENO) != 0 else { return readLine() ?? "" }
+    FileHandle.standardError.write(Data(prompt.utf8))
+    var old = termios()
+    tcgetattr(STDIN_FILENO, &old)
+    var quiet = old
+    quiet.c_lflag &= ~tcflag_t(ECHO)
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet)
+    defer { tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); FileHandle.standardError.write(Data("\n".utf8)) }
+    return readLine() ?? ""
+}
+
 func require<T>(_ v: T?, _ msg: String) -> T { guard let v else { fail(msg) }; return v }
+
+/// Runs a throwing step and turns its error into a message and exit 1. A bare `try` at the top level traps
+/// ("Error raised at top level", exit 133, a crash report) instead.
+func attempt<T>(_ f: () throws -> T) -> T { do { return try f() } catch { fail("\(error)") } }
+func attemptAsync<T>(_ f: () async throws -> T) async -> T { do { return try await f() } catch { fail("\(error)") } }
+
+/// With --json or --status-json, stdout carries only JSON; lines for people go to stderr.
+nonisolated(unsafe) var machineOutput = false
+func say(_ s: String) {
+    if machineOutput { FileHandle.standardError.write(Data((s + "\n").utf8)) } else { print(s) }
+}
+
+/// Exit status for commands that did their job but have something to report (a take saved with problems,
+/// some items of a batch failed).
+nonisolated(unsafe) var exitStatus: Int32 = 0
+
+let sceneOptions = ["--display", "--camera", "--mic", "--screen-fps", "--screen-size", "--screen-long-edge", "--screen-codec", "--screen-mbps",
+                    "--camera-mbps", "--camera-codec", "--screen-name", "--camera-name", "--mic-name", "--audio-in"]
+let sceneFlags = ["--system", "--no-system", "--screen-8bit", "--screen-10bit"]
+
+/// Checks the arguments of a command before it does anything: every `-x` must be one it knows, every option must
+/// have a value, and there may be at most `positionals` other words. Nothing is consumed. Without this a typo
+/// (`--sytem`) or `--help` is silently ignored and the command runs anyway.
+func allow(_ command: String, flags: [String] = [], options: [String] = [], scene: Bool = false, positionals: Int = 0) {
+    let flags = flags + (scene ? sceneFlags : []), options = options + (scene ? sceneOptions : [])
+    var i = 0, words: [String] = []
+    while i < args.count {
+        let a = args[i]
+        if a == "-h" || a == "--help" { print(usage); exit(0) }
+        if options.contains(a) {
+            guard i + 1 < args.count, !flags.contains(args[i + 1]), !options.contains(args[i + 1]) else { fail("\(a) needs a value") }
+            i += 2
+        } else if flags.contains(a) {
+            i += 1
+        } else if a.hasPrefix("-"), a.count > 1, Double(a) == nil {
+            fail("unknown option \(a) for `snatch \(command)` (run `snatch --help`)")
+        } else {
+            words.append(a); i += 1
+        }
+    }
+    if words.count > positionals {
+        fail("unexpected argument \"\(words[positionals])\" for `snatch \(command)` (quote names that contain spaces)")
+    }
+}
+
+/// `--seconds N`: a positive number, or the command fails. A value that does not parse must never mean "no limit":
+/// an unattended script would record until the disk is full.
+func secondsOption() -> Double? {
+    guard let raw = option("--seconds") else { return nil }
+    guard let v = Double(raw), v.isFinite, v > 0, v <= 7 * 86_400 else { fail("--seconds needs a positive number of seconds, got \"\(raw)\"") }
+    return v
+}
+
+/// Stop requests for a running take: Ctrl-C, `kill` (SIGTERM), the terminal closing (SIGHUP), the `--seconds`
+/// timer, or stdout going away. Installed before the devices open, so a signal during the start is kept and
+/// stops the take as soon as it has started, rather than killing the process with the take half-made.
+enum StopSignals {
+    nonisolated(unsafe) private static var sources: [DispatchSourceSignal] = []
+    nonisolated(unsafe) private static var continuation: AsyncStream<Void>.Continuation?
+    static let stream = AsyncStream<Void> { continuation = $0 }
+    static let signals = [SIGINT, SIGTERM, SIGHUP]
+
+    static func install() {
+        _ = stream
+        // A reader that exits (`snatch record --status-json | head`) must not kill the recorder mid-write.
+        signal(SIGPIPE, SIG_IGN)
+        for s in signals {
+            signal(s, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: s, queue: .main)
+            src.setEventHandler { continuation?.yield() }
+            src.resume()
+            sources.append(src)
+        }
+    }
+
+    static func request() { continuation?.yield() }
+
+    /// Back to the defaults once the take is safe: Ctrl-C then interrupts what follows (transcription).
+    static func restore() {
+        sources.forEach { $0.cancel() }
+        sources = []
+        for s in signals { signal(s, SIG_DFL) }
+    }
+}
+
+/// A folder that already holds a take (or its files). Recording into it would delete them.
+func holdsATake(_ dir: URL) -> String? {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+    return names.first { $0 == "take.json" || ["mov", "wav"].contains(($0 as NSString).pathExtension.lowercased()) }
+}
+
+/// Moves a take's files (take.json, movies, WAVs and the hidden files a take keeps) to the Trash, leaving anything else.
+func trashTakeFiles(in dir: URL) throws {
+    let fm = FileManager.default
+    for name in try fm.contentsOfDirectory(atPath: dir.path) where isTakeFile(name) {
+        try fm.trashItem(at: dir.appendingPathComponent(name), resultingItemURL: nil)
+    }
+}
+
+func isTakeFile(_ name: String) -> Bool {
+    ["take.json", "transcript.json", "transcript.txt", "summary.md", "segments.json", ".recovery.json", ".recovery.lock"].contains(name)
+        || ["mov", "wav"].contains((name as NSString).pathExtension.lowercased())
+}
 
 func printJSON<T: Encodable>(_ v: T) {
     let enc = JSONEncoder()
@@ -57,7 +174,7 @@ func describe(_ scene: Scene) -> String {
     for o in scene.outputs {
         switch o.kind {
         case .display:
-            let size = o.size.map { "\($0[0])×\($0[1])" } ?? (o.maxLongEdge.map { "≤\($0) wide" } ?? "native")
+            let size = o.size.map { "\($0[0])×\($0[1])" } ?? (o.maxLongEdge.map { "long edge ≤\($0)" } ?? "native")
             let rate = o.isProRes ? "" : ", \(o.bitrate / 1_000_000) Mb/s"
             lines.append("  \(o.name).mov  ← \(o.source.name)  \(size) @ \(o.fps) fps, \(o.codec.rawValue)\(rate)\(o.tenBit ? " 10-bit" : "")")
         case .camera:
@@ -79,30 +196,31 @@ func describe(_ scene: Scene) -> String {
     return lines.isEmpty ? "  (no sources)" : lines.joined(separator: "\n")
 }
 
-/// Waits for Ctrl-C or `seconds`, printing a live status line each second.
-func waitWhileRecording(seconds: Double?, statusJSON: Bool, health: @escaping @Sendable () -> TakeHealth?) async {
-    signal(SIGINT, SIG_IGN)
-    let stopped = AsyncStream<Void> { cont in
-        let src = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-        src.setEventHandler { cont.yield() }
-        src.resume()
-        if let seconds { DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { cont.yield() } }
-        cont.onTermination = { _ in src.cancel() }
+/// Waits for a stop request or until `seconds` after `from` (the take's frame zero, so the take is `seconds`
+/// long, not that minus the lead), printing a live status line each second.
+func waitWhileRecording(seconds: Double?, from: Date? = nil, statusJSON: Bool, health: @escaping @Sendable () -> TakeHealth?) async {
+    if let seconds {
+        let wait = max(0, (from ?? Date()).addingTimeInterval(seconds).timeIntervalSinceNow)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { StopSignals.request() }
     }
-    let tty = isatty(STDOUT_FILENO) != 0
+    let tty = isatty(STDOUT_FILENO) != 0 && !machineOutput
     let statusTask = Task {
         let enc = JSONEncoder()
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(1))
             if Task.isCancelled { break }
             guard let h = health() else { continue }
-            if statusJSON { print(String(decoding: try! enc.encode(h), as: UTF8.self)); continue }
-            let line = statusLine(h)
-            if tty { print("\r\u{1B}[2K" + line, terminator: ""); fflush(stdout) }
-            else if Int(h.elapsedSeconds) % 5 == 0 || !h.warnings.isEmpty { print(line) }
+            if statusJSON { print(String(decoding: try! enc.encode(h), as: UTF8.self)) }
+            else {
+                let line = statusLine(h)
+                if tty { print("\r\u{1B}[2K" + line, terminator: "") }
+                else if Int(h.elapsedSeconds) % 5 == 0 || !h.warnings.isEmpty { say(line) }
+            }
+            // Whoever was reading stdout has gone: end the take properly instead of recording to nobody.
+            if fflush(stdout) != 0 { StopSignals.request(); break }
         }
     }
-    for await _ in stopped { break }
+    for await _ in StopSignals.stream { break }
     statusTask.cancel()
     if tty { print("") }
 }
@@ -118,7 +236,8 @@ func statusLine(_ h: TakeHealth) -> String {
 
 func printReport(_ r: TakeReport, json: Bool) {
     if json { printJSON(r) }
-    print(r.problems.isEmpty ? "✓ no problems detected" : "✗ problems:\n  " + r.problems.joined(separator: "\n  "))
+    say(r.problems.isEmpty ? "✓ no problems detected" : "✗ problems:\n  " + r.problems.joined(separator: "\n  "))
+    if !r.problems.isEmpty { exitStatus = 3 }
 }
 
 func formatTake(_ t: TakeRecord) -> String {

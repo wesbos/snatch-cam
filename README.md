@@ -7,8 +7,8 @@ A multi-source video recorder for macOS, for people who make videos and can't af
 - Record any number of displays, cameras, microphones and system audio at once. Each source goes to its own file, all on one clock, with a shared timecode.
 - Choose which audio is embedded in which movie. Every mic also gets its own WAV.
 - Files are playable at every moment, even after a crash or power cut (fragmented MOV). Audio drift is corrected onto the host clock.
-- Projects and takes with ratings and markers; transcripts and summaries (xAI / Grok or Apple on-device); search by what was said.
-- Everything is scriptable: the `snatch` CLI and an MCP server expose every feature to agents.
+- Projects and takes with ratings and markers; transcripts and summaries (ten providers, see below, or Apple on-device); search by what was said.
+- Scriptable: the `snatch` CLI and an MCP server cover recording, takes, scenes, transcription and search. A few things are in one place only: markers are in the app and MCP (`add_marker`), camera-card import in the app and CLI (`snatch import`), and the projects folder in the app.
 - Built for editing in DaVinci Resolve.
 
 Requires macOS 26 or later, on Apple silicon. Status: early, works on the author's machine.
@@ -18,7 +18,7 @@ The repo has the engine (`SnatchCore`), the `snatch` CLI and MCP server, and the
 ## The app
 
 ```sh
-scripts/build-app.sh            # → dist/Snatch Cam.app (release, ad-hoc signed)
+scripts/build-app.sh            # → dist/Snatch Cam.app (release; signed with your Apple Development or Developer ID identity, else ad hoc)
 open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + system audio permission
 ```
 
@@ -33,7 +33,7 @@ open "dist/Snatch Cam.app"        # first record asks for camera, mic, screen + 
 | Shortcut | Action |
 |---|---|
 | ⌥⌘R | Record / stop (works system-wide) |
-| ⌥⌘B | Stop and mark the take bad |
+| ⌥⌘B | Stop and mark the take bad (it is not sent for transcription) |
 | ⌥⌘M | Add a marker |
 | ⌘P | Open a project in a new tab (type to filter; Return creates a new project) |
 | (⌘P) “New project … in…” | Create the project in a folder you pick; Settings › Recording sets the default folder |
@@ -60,6 +60,9 @@ The app also hosts the MCP server (the plug icon in the header). `snatch mcp` re
 swift build -c release          # use release for real recordings (debug uses ~2× the CPU)
 .build/release/snatch permissions --request   # once; grants go to the terminal app running it
 ```
+
+The examples below write `snatch`: nothing installs it on your `PATH`, so either use `.build/release/snatch` or link it
+once, e.g. `ln -s "$PWD/.build/release/snatch" /usr/local/bin/snatch`.
 
 ## Everyday use
 
@@ -101,10 +104,10 @@ MCP: `update_scene` with `"display": ["RD280U", "RD320UA"]` and `"audio_in_video
 **Encoder limit.** The footer's chip icon shows the estimated video encoder load. On the M1 Max, two
 3840-wide screens with a 4K camera is too much (frames queue up and motion stutters); one screen at 3840 plus one at
 2560 plus the 4K camera ran clean (≈93%). A display added past the limit starts at 2560. ProRes screens use separate
-engines and always keep up, at about 150 GB/h each.
+engines and always keep up; at 3840×2160 30 fps expect about 80 GB/h each for ProRes Proxy and 185 GB/h for ProRes LT (the app's own estimate, from Apple's published ProRes rates).
 
 Defaults:
-- **Screen:** 30 fps, scaled to ≤ 3840 wide (`--screen-size native` for full 5K, which may stutter on M1 Max alongside a 4K camera).
+- **Screen:** 30 fps, scaled so its long edge is ≤ 3840 (a portrait display is limited by its height) (`--screen-size native` for full 5K, which may stutter on M1 Max alongside a 4K camera).
 - **Camera:** HEVC 45 Mb/s.
 - **Audio:** 48 kHz 24-bit.
 
@@ -128,12 +131,14 @@ Choose the services in **Settings (⌘,)**, with `snatch config`, or over MCP (`
 | Custom | ✓ | ✓ | Any OpenAI-compatible base URL (self-hosted Whisper, proxies) |
 
 - **Automatic** (the default) uses the first provider with a key, else Apple on-device.
-- Keys live in the login Keychain, one item per provider, readable by the app and the CLI. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
+- Keys live in the login Keychain, one item per provider, readable by the app and the CLI (a key saved by a `snatch` built somewhere else, such as `.build/release/snatch`, can make the bundled app ask for Keychain access once). A key saved or removed by one is seen by the other without a relaunch. Environment variables override them (`XAI_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, …).
 - Every model can be overridden per provider.
+- **Language:** this Mac's language by default; pick another, or "Detect automatically", in Settings › Transcription (`snatch config language fr|auto|default`).
+- Uploads are streamed from disk, and a rate limit, server error or dropped connection is retried three times before a take fails.
 
 ```sh
 snatch config                                   # what's chosen, which keys are set
-snatch config key deepgram KEY                  # or --clear
+snatch config key deepgram --stdin              # asks for the key (or pipe it in: pbpaste | snatch config key deepgram --stdin); --clear removes it
 snatch config transcription deepgram            # or auto
 snatch config summary anthropic
 snatch config model openai gpt-4o-transcribe    # --summary for the summary model
@@ -183,7 +188,7 @@ Plug in a camera or its card. A banner names the camera (an Insta360 card says w
 - Copies are verified with SHA-256 and the camera's `.lrv` proxy comes along.
 - **The card is only read**: nothing on it is renamed, marked or deleted. What's been imported is remembered in the library.
 
-`snatch import` lists the clips; `snatch import --matched` copies the ones that match takes, and `snatch import NAME…` copies named clips.
+`snatch import` lists the newest 12 clips on each card (`--all` for every clip); `snatch import --matched` copies the ones that match takes, and `snatch import NAME…` copies named clips.
 
 ## MCP (Claude Code and other agents)
 
@@ -209,29 +214,43 @@ When Snatch Cam.app is running, `snatch mcp` relays to it over 127.0.0.1. The en
 | One clock | Everything is timestamped on the host clock. t0 is set 0.5 s in the future, after every source is delivering, so every file starts at exactly 0. |
 | Audio drift | Each audio device is resampled onto the host clock (`DriftCorrector`). The Volt 1 runs at −68 ppm, which would otherwise slip ~245 ms per hour. |
 | Constant frame rate | Screen frames are paced onto exact 1/fps slots. When the screen is idle, the last frame is repeated. |
-| Crash safety | Movies are fragmented every 2 s and WAV headers are patched every second. `snatch recover` (automatic in MCP) finishes interrupted takes. |
+| Crash safety | Movies are fragmented every 2 s and WAV headers are patched every second. `snatch recover` (automatic in the app and in MCP, in the background) finishes interrupted takes; one it cannot finish stays interrupted, says why, and is retried. |
 | Frame rate match | If the camera runs at 29.97 or 59.94, the screen is paced at the same NTSC rate, and timecode tracks carry the matching frame duration. One rate per take means Resolve never drops or repeats frames. |
-| Sleep | While recording, the Mac and its displays are kept awake. Sleeping displays are woken before a take, because a sleeping display disappears from the display list. |
+| Sleep | While recording, the Mac and its displays are kept awake. Sleeping displays are woken before a take, because a sleeping display disappears from the display list. A forced sleep (lid closed, Apple menu › Sleep) during a take is marked in it, in the app and `snatch record` alike: the files have a cut there. |
 | System audio timing | Tap timestamps are shifted by the output device's latency (28 ms on MacBook speakers), so SYSTEM.wav lines up with when sound is heard. Measured mic vs. system: 0.3 ms. |
 | Health | `snatch record` shows each source's fps, encoder backlog, peaks and disk time left, with warnings. They are saved into the take's `problems`. |
 
 ## Dev tools
 
-- `snatch selftest-drift [--clicks] [--ppm -68]`: runs the resampler against a simulated drifting device.
+- `snatch selftest-drift [--clicks] [--ppm -68] [--jitter-ms 0.3] [--no-dropout]`: runs the resampler against a simulated drifting device; prints PASS or FAIL and exits 1 outside its limits.
 - `snatch tap-probe`: counts system-audio callbacks per 250 ms.
 - `scripts/verify-take.sh DIR`: checks per-file duration, frames, gaps and timecode.
-- `scripts/crash-test.sh DIR SECS -- …`: runs a take and `kill -9`s it after SECS seconds.
+- `scripts/crash-test.sh DIR SECS -- …`: runs a take and `kill -9`s it after SECS seconds, then verifies it.
 - `scripts/unique-frames.sh FILE`: counts frames whose content actually changed (true content fps).
-- `SNATCH_HOME=/tmp/x snatch …`: uses a throwaway library.
+- `scripts/make-avsync.sh OUT.mov`: writes a 20 s test video with a white flash and a beep at every whole second.
+- `scripts/avsync-test.sh DIR OUT.mov -- …`: records while that video plays and has `scripts/av-sync.py` measure how
+  far each recorded beep lands from its flash. `scripts/frame-counter.html` is a page that shows a running frame
+  number, to record and count.
+
+The scripts use the release build of `snatch` if there is one, else the debug build. They need `ffmpeg` (with
+libx264), `ffprobe` and `ffplay`, plus `python3` with `numpy` for `av-sync.py`. `crash-test.sh` and `avsync-test.sh`
+reuse DIR: they delete it first, but only if it holds a `take.json` and nothing but a take's files.
+- `SNATCH_HOME=/tmp/x snatch …`: uses a throwaway library. API keys still come from the login Keychain, read-only: such a run cannot replace or remove a saved key (set the provider's environment variable to use another).
 
 ## Error reporting (Sentry)
 
 The app reports crashes, app hangs, and every error shown in the bottom message bar (`Sources/SnatchCam/Telemetry.swift`). Where they go depends on the build:
-- **With a DSN:** put your Sentry project's DSN in `SENTRY_DSN` or a `.sentry-dsn` file (git-ignored) before running `scripts/build-app.sh`. The DSN is written into the app's Info.plist, and the app reports there.
+- **With a DSN:** put your Sentry project's DSN in a `.sentry-dsn` file (git-ignored; `#` comment lines are fine) or in `SNATCH_SENTRY_DSN` before running `scripts/build-app.sh`. The DSN is written into the app's Info.plist, the script prints where it came from, and the app reports there. A plain `SENTRY_DSN` is ignored at build time, since it may belong to another project.
 - **Without one:** the app reports only to Sentry Local on this Mac (`sentry local serve --open`, localhost:8969), and nothing leaves the machine.
 
 ```
 open "dist/Snatch Cam.app" --args --sentry-test   # send a test error
 ```
 
-`SENTRY_DSN` in the environment overrides the built-in DSN; `SENTRY_DEBUG=1` shows SDK logs. The message bar's copy button copies the error with the app and macOS versions.
+Before anything is sent, home-folder paths, volume and device names, the user and computer name and anything key-shaped are removed from the text; errors that are the app working as intended (a project name already taken, a missing key or permission) are not reported; network breadcrumbs are off. **Settings › Privacy › Send crash and error reports** switches all reporting off.
+
+`SENTRY_DSN` in the environment overrides the built-in DSN (an empty value counts as not set); `SENTRY_SPOTLIGHT` is honoured only for a localhost URL; `SENTRY_DEBUG=1` shows SDK logs. The message bar's copy button copies the error with the app and macOS versions.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

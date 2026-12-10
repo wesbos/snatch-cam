@@ -21,9 +21,28 @@ public struct TakeOrigin: Sendable {
         return wall.timeIntervalSince(cal.startOfDay(for: wall))
     }
 
-    /// Non-drop-frame timecode string at the given integer rate.
-    public func timecodeString(fps: Int) -> String {
-        let total = Int((secondsSinceMidnight * Double(fps)).rounded(.down))
+    /// The exact rate behind a nominal one: 29.97 and 59.94 are 30000/1001 and 60000/1001, not their rounded decimals.
+    public static func exactRate(_ fps: Double) -> Double {
+        TakeSession.isNTSC(fps) ? (fps * 1.001).rounded() * 1000 / 1001 : fps
+    }
+
+    /// Frames since midnight at `rate` real frames per second. At an NTSC rate this is seconds × 30000/1001, so the
+    /// non-drop label it makes runs 0.1% behind the wall clock, as every 29.97 timecode does.
+    public func timecodeFrame(rate: Double) -> Int {
+        Int((secondsSinceMidnight * Self.exactRate(rate) + 1e-6).rounded(.down))
+    }
+
+    /// Real seconds since midnight at the start of the timecode frame. Audio files carry this (as samples), so an
+    /// editor converting it back to frames lands on the same label as the movies.
+    public func timeReferenceSeconds(rate: Double) -> Double {
+        let r = Self.exactRate(rate)
+        return r > 0 ? Double(timecodeFrame(rate: rate)) / r : secondsSinceMidnight
+    }
+
+    /// Non-drop-frame timecode string for a rate (29.97 counts 30 frames per label second).
+    public func timecodeString(rate: Double) -> String {
+        let fps = max(1, Int(rate.rounded()))
+        let total = timecodeFrame(rate: rate)
         let f = total % fps, s = (total / fps) % 60, m = (total / fps / 60) % 60, h = (total / fps / 3600) % 24
         return String(format: "%02d:%02d:%02d:%02d", h, m, s, f)
     }
