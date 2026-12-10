@@ -32,7 +32,8 @@ snatch — multi-source recorder
   snatch import [--matched | NAME…]            camera cards (Insta360…): list clips, copy the ones that match takes,
                                               or named clips (the card is only read, never changed)
   snatch preview screen|camera|NAME [--out F]  JPEG of what a source sees now
-  snatch search QUERY [--project NAME]         search what was said across takes
+  snatch search QUERY [--project NAME] [--raw] search what was said across takes: all the words, "exact phrase", prefix*
+                                              (--raw: SQLite FTS5 syntax, e.g. intro OR outro)
   snatch config                                show providers, keys and models
   snatch config key PROVIDER KEY | --clear     store an API key in the Keychain (xai, openai, groq, deepgram,
                                               assemblyai, elevenlabs, google, anthropic, custom)
@@ -302,8 +303,10 @@ case "import":
 case "search":
     let lib = openLibrary()
     let pid = option("--project").map { require(try? lib.findProject($0), "no project matches \"\($0)\"").id }
+    let raw = flag("--raw")
     guard !args.isEmpty else { fail("snatch search QUERY") }
-    let hits = try lib.search(args.joined(separator: " "), project: pid)
+    let hits: [Library.SearchHit]
+    do { hits = try lib.search(args.joined(separator: " "), project: pid, raw: raw) } catch { fail("\(error)") }
     if hits.isEmpty { print("no matches") }
     for h in hits { print(String(format: "%@ %@ take %03d  %@", h.rating == .good ? "✓" : h.rating == .bad ? "✗" : "·", h.project, h.take, h.snippet)) }
 

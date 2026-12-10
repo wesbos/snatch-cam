@@ -365,11 +365,12 @@ public final class MCPServer: @unchecked Sendable {
             try await controller.pipeline.segment(try take(a), model: a["provider"] as? String)
         },
 
-        Tool(name: "search_transcripts", description: "Full-text search over what was said in every take (FTS5: words, \"exact phrase\", OR, prefix*).",
-             properties: ["query": ["type": "string"], "project": ["type": "string", "description": "Limit to one project."]],
+        Tool(name: "search_transcripts", description: "Full-text search over what was said in every take: takes containing all the words; \"exact phrase\" and prefix* work, punctuation is fine.",
+             properties: ["query": ["type": "string"], "project": ["type": "string", "description": "Limit to one project."],
+                          "raw": ["type": "boolean", "description": "Treat query as SQLite FTS5 syntax (OR, NOT, NEAR). Default false."]],
              required: ["query"]) { [unowned self] a in
             let pid = try (a["project"] as? String).map { try project(["project": $0]).id }
-            return try library.search(a["query"] as? String ?? "", project: pid)
+            return try library.search(a["query"] as? String ?? "", project: pid, raw: a["raw"] as? Bool == true)
         },
 
         Tool(name: "get_preview_frame",

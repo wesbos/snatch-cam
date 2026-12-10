@@ -330,6 +330,8 @@ public final class Library: @unchecked Sendable {
     }
 
     public struct SearchHit: Codable, Sendable {
+        /// The take's id in the library (numbers repeat across projects).
+        public var id: Int
         public var project: String
         public var take: Int
         public var folder: String
@@ -337,16 +339,52 @@ public final class Library: @unchecked Sendable {
         public var snippet: String
     }
 
-    /// Full-text search over every take's transcript and summary (SQLite FTS5 syntax: words, "phrases", OR, prefix*).
-    public func search(_ query: String, project: Int? = nil, limit: Int = 50) throws -> [SearchHit] {
-        let rows = try db.query("""
-            SELECT p.name AS project, t.number AS number, t.folder AS folder, t.rating AS rating,
-                   snippet(transcripts_fts, 0, '«', '»', '…', 14) AS snip
-            FROM transcripts_fts f JOIN takes t ON t.id = f.take_id JOIN projects p ON p.id = t.project_id
-            WHERE transcripts_fts MATCH ? AND (? IS NULL OR t.project_id = ?)
-            ORDER BY rank LIMIT ?
-            """, [query, project, project, limit])
-        return rows.map { SearchHit(project: $0["project"]?.text ?? "", take: $0["number"]?.int ?? 0, folder: $0["folder"]?.text ?? "",
+    /// Turns what someone typed into an FTS5 query that can never be a syntax error: every word is matched as text
+    /// (so don't, re-take, c++, 10:30 and AND are just words), "quoted phrases" stay phrases and word* stays a prefix.
+    /// nil when there is nothing to search for (only punctuation).
+    public static func ftsQuery(_ text: String) -> String? {
+        var terms: [String] = []
+        func add(_ t: Substring, prefix: Bool) {
+            guard t.contains(where: { $0.isLetter || $0.isNumber }) else { return }
+            terms.append("\"" + t.replacingOccurrences(of: "\"", with: "\"\"") + "\"" + (prefix ? "*" : ""))
+        }
+        var rest = Substring(text)
+        while let c = rest.first {
+            if c.isWhitespace { rest.removeFirst(); continue }
+            if c == "\"", let close = rest.dropFirst().firstIndex(of: "\"") {
+                let phrase = rest[rest.index(after: rest.startIndex)..<close]
+                rest = rest[rest.index(after: close)...]
+                let prefix = rest.first == "*"
+                if prefix { rest.removeFirst() }
+                add(phrase, prefix: prefix)
+                continue
+            }
+            // An unbalanced quote ends up here too, as part of a word.
+            let word = rest.prefix { !$0.isWhitespace }
+            rest = rest.dropFirst(word.count)
+            let prefix = word.count > 1 && word.hasSuffix("*")
+            add(prefix ? word.dropLast() : word, prefix: prefix)
+        }
+        return terms.isEmpty ? nil : terms.joined(separator: " ")
+    }
+
+    /// Full-text search over every take's transcript and summary: all the words, "exact phrases", prefix*.
+    /// `raw` passes the text to SQLite as FTS5 syntax instead (OR, NOT, NEAR, column filters); a mistake there throws.
+    public func search(_ query: String, project: Int? = nil, limit: Int = 50, raw: Bool = false) throws -> [SearchHit] {
+        guard let match = raw ? query : Self.ftsQuery(query) else { return [] }
+        let rows: [Database.Row]
+        do {
+            rows = try db.query("""
+                SELECT t.id AS id, p.name AS project, t.number AS number, t.folder AS folder, t.rating AS rating,
+                       snippet(transcripts_fts, 0, '«', '»', '…', 14) AS snip
+                FROM transcripts_fts f JOIN takes t ON t.id = f.take_id JOIN projects p ON p.id = t.project_id
+                WHERE transcripts_fts MATCH ? AND (? IS NULL OR t.project_id = ?)
+                ORDER BY rank LIMIT ?
+                """, [match, project, project, limit])
+        } catch where raw {
+            throw SnatchError.capture("search: \"\(query)\" is not valid FTS5 syntax (\(error))")
+        }
+        return rows.map { SearchHit(id: $0["id"]?.int ?? 0, project: $0["project"]?.text ?? "", take: $0["number"]?.int ?? 0, folder: $0["folder"]?.text ?? "",
                                     rating: $0["rating"]?.text.flatMap(TakeRating.init), snippet: $0["snip"]?.text ?? "") }
     }
 

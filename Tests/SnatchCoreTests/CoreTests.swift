@@ -414,3 +414,29 @@ private func spoken(_ phrases: [(Double, String)]) -> [Transcript.Word] {
     // Opening again (as a second process would) is a no-op.
     #expect(try Library(home: home, root: home.appendingPathComponent("Projects")).projects().isEmpty)
 }
+
+// MARK: - Search
+
+@Test func searchTreatsPunctuationAsText() throws {
+    #expect(Library.ftsQuery("don't re-take") == #""don't" "re-take""#)
+    #expect(Library.ftsQuery(#"say "exact phrase" scre*"#) == #""say" "exact phrase" "scre"*"#)
+    #expect(Library.ftsQuery(#"an "unbalanced quote"#) == #""an" """unbalanced" "quote""#)
+    #expect(Library.ftsQuery(" ? * -- ") == nil)
+
+    let lib = try Library(home: tempDir(), root: tempDir())
+    let p = try lib.createProject(name: "P")
+    let (_, folder) = try lib.newTakeFolder(in: p)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try TakeManifest(status: "complete", startedAt: Date(), startTimecode: "", originHostSeconds: 0, files: []).save(to: folder)
+    let t = try lib.indexTake(folder: folder, project: p)
+    let said = "Don't re-take this: what is C++ and why? Meet at 10:30, rock AND roll."
+    try lib.saveTranscript(Transcript(provider: "test", source: "MIC.wav", text: said, words: []), summary: nil, take: t.id)
+    // Every one of these was an FTS5 syntax error (or "no such column") when passed through as typed.
+    for q in ["don't", "re-take", "what?", "c++", "10:30", "AND", "\"rock", "rock AND roll", "(why", "take:", "ro*", "\"re-take this\""] {
+        #expect(try lib.search(q).map(\.id) == [t.id], "query \(q)")
+    }
+    #expect(try lib.search("banana").isEmpty && lib.search("?").isEmpty)
+    // FTS5 syntax is still there when asked for, and a mistake in it is an error rather than "no results".
+    #expect(try lib.search("banana OR roll", raw: true).count == 1)
+    #expect(throws: (any Error).self) { try lib.search("re-take", raw: true) }
+}

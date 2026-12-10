@@ -11,7 +11,9 @@ struct TakesView: View {
     @State private var filter: TakeFilter = .all
     @State private var selectedID: Int?
     @State private var search = ""
+    /// Take ids matching the submitted search (nil: not searching), and what went wrong if it couldn't run.
     @State private var hits: Set<Int>?
+    @State private var searchError: String?
 
     var filtered: [TakeRecord] {
         model.takes.reversed().filter { t in
@@ -21,9 +23,10 @@ struct TakesView: View {
             case .bad: t.rating == .bad
             case .unrated: t.rating == nil
             }
-        }.filter { hits == nil || hits!.contains($0.number) }
+        }.filter { hits == nil || hits!.contains($0.id) }
     }
-    var selected: TakeRecord? { model.takes.first { $0.id == selectedID } ?? filtered.first }
+    /// Always a take that is in the list: G and B never rate one the filter or search has hidden.
+    var selected: TakeRecord? { filtered.first { $0.id == selectedID } ?? filtered.first }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,7 +38,7 @@ struct TakesView: View {
                     Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
                     TextField("Search what you said", text: $search).textFieldStyle(.plain).font(Theme.ui(12))
                         .onSubmit(runSearch)
-                        .onChange(of: search) { if search.isEmpty { hits = nil } }
+                        .onChange(of: search) { if search.isEmpty { hits = nil; searchError = nil } }
                 }
                 .padding(.horizontal, 8).frame(width: 260, height: 28)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Theme.bg))
@@ -53,7 +56,9 @@ struct TakesView: View {
             HStack(spacing: 0) {
                 list
                 if let t = selected { TakeDetail(model: model, take: t).id(t.id) } else {
-                    Text("No takes yet").font(Theme.ui(12)).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text(searchError ?? (hits != nil ? "No take says “\(search)”" : model.takes.isEmpty ? "No takes yet" : "No takes here"))
+                        .font(Theme.ui(12)).foregroundStyle(searchError != nil ? Theme.amber : Theme.muted)
+                        .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -70,6 +75,8 @@ struct TakesView: View {
         }
         .foregroundStyle(Theme.text)
         .preferredColorScheme(.dark)
+        // The hits belong to the project that was searched.
+        .onChange(of: model.project?.id) { search = ""; hits = nil; searchError = nil; selectedID = nil }
         .onKeyPress("g") { if let t = selected { model.rate(t, .good) }; return .handled }
         .onKeyPress("b") { if let t = selected { model.rate(t, .bad) }; return .handled }
     }
@@ -150,8 +157,13 @@ struct TakesView: View {
 
     func runSearch() {
         let q = search.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { hits = nil; return }
-        hits = Set(((try? model.library.search(q, project: model.project?.id)) ?? []).map(\.take))
+        guard !q.isEmpty else { hits = nil; searchError = nil; return }
+        do {
+            hits = Set(try model.library.search(q, project: model.project?.id, limit: 1000).map(\.id))
+            searchError = nil
+        } catch {
+            hits = []; searchError = "Search failed: \(error)"
+        }
     }
 }
 
