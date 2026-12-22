@@ -15,10 +15,15 @@ public struct TakeOrigin: Sendable {
 
     public static func now() -> TakeOrigin { TakeOrigin(host: HostClock.now(), wall: Date()) }
 
-    /// Seconds since local midnight at the take's start.
-    public var secondsSinceMidnight: Double {
-        let cal = Calendar.current
-        return wall.timeIntervalSince(cal.startOfDay(for: wall))
+    /// Seconds since local midnight at the take's start, as the clock reads: on the day the clocks change, 10:00 is
+    /// 10 hours in, not the 9 or 11 that have passed since midnight.
+    public var secondsSinceMidnight: Double { secondsSinceMidnight(in: .current) }
+
+    func secondsSinceMidnight(in cal: Calendar) -> Double {
+        // The clock's fields from the whole second, so a time just short of the next second is not rounded up into it.
+        let t = wall.timeIntervalSinceReferenceDate, whole = t.rounded(.down)
+        let c = cal.dateComponents([.hour, .minute, .second], from: Date(timeIntervalSinceReferenceDate: whole))
+        return Double(c.hour! * 3600 + c.minute! * 60 + c.second!) + (t - whole)
     }
 
     /// The exact rate behind a nominal one: 29.97 and 59.94 are 30000/1001 and 60000/1001, not their rounded decimals.
