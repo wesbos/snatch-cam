@@ -38,6 +38,24 @@ struct MovieRecoveryTests {
         #expect(try TakeManifest.load(dir).status == "recovered")
     }
 
+    /// A clip imported from a camera is a finished file with its own length, not one of the take's own movies.
+    @Test func importedClipIsNotRecoveredAsTheTakesMovie() async throws {
+        let dir = tempDir()
+        try Data("fragments".utf8).write(to: dir.appendingPathComponent("CAMERA.mov"))
+        let name = "external/Insta360 Luna Ultra/angle/VID_20261216_101500_00_001.mp4"
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent(name).deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("imported".utf8).write(to: dir.appendingPathComponent(name))
+        var clip = TakeManifest.File(name: name, kind: "video")
+        clip.external = "Insta360 Luna Ultra"; clip.shot = "angle"; clip.offset = 20
+        var m = TakeManifest(status: "recording", startedAt: Date(), startTimecode: "", originHostSeconds: 0,
+                             files: [.init(name: "CAMERA.mov", kind: "video"), clip])
+        m.pid = 999_999
+        try m.save(to: dir)
+        let r = try await Recovery.recover(dir, force: false) { url in url.lastPathComponent == "CAMERA.mov" ? 60 : 5 }
+        #expect(r.files == ["CAMERA.mov": 60])
+        #expect(r.durationSeconds == 60)
+    }
+
     /// What a take leaves that is cut off before its first fragment: sample data of open length, and no index. It can never
     /// be opened, so it must not hold up the take's other files at every launch.
     private static let cutOff: Data = {

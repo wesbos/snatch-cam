@@ -165,7 +165,8 @@ public enum Recovery {
         var done = (try? JSONDecoder().decode([String: Double].self, from: Data(contentsOf: progressFile))) ?? [:]
         var failed: [String] = []
 
-        for f in manifest.files {
+        // A clip imported from a camera is already a finished file, with its own length and start.
+        for f in manifest.files where f.external == nil {
             let url = folder.appendingPathComponent(f.name)
             guard fm.fileExists(atPath: url.path) else {
                 result.notes.append("\(f.name): missing (the take stopped before it was written)")
